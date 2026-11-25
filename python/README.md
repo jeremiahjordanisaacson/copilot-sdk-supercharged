@@ -2495,12 +2495,12 @@ Install [uv](https://docs.astral.sh/uv/) and a supported [Node.js version](../no
 
 ```bash
 cd nodejs
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash
 cd test/harness
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash

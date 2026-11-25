@@ -54,6 +54,10 @@ separate; no protected-resource checks are bypassed.
 
 ## Focused E2Es with the existing record/replay harness
 
+> **Note for this repository:** the Node SDK's test suite is not included here, and `npm test` must not be run
+> in `nodejs/` (see [CONTRIBUTING.md](../../CONTRIBUTING.md)). The runtime-host scenarios below are covered by
+> `python/e2e/test_runtime_host_e2e.py` and `go/internal/e2e/runtime_host_e2e_test.go`.
+
 ```sh
 mkdir -p .runtime-host-test-work
 export TMPDIR="$PWD/.runtime-host-test-work"

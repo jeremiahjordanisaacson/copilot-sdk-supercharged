@@ -36,7 +36,7 @@ We are generally **not** looking for:
 - Refactors or architectural changes
 - Integrations with external tools or services
 - Additional documentation
-- **SDKs for other languages** — if you want to create a Copilot SDK for another language, we'd love to hear from you and may offer to link to your SDK from our repo. However we do not plan to add further language-specific SDKs to this repo in the short term, since we need to retain our maintenance capacity for moving forwards quickly with the existing language set. For other languages, please consider running your own external project.
+- **New language SDKs without prior discussion**: this repository already ships SDKs for 40 languages, and every one of them must keep full feature parity and pass CI against the real Copilot CLI. Open an issue to propose a new language before writing code.
 
 ## Prerequisites for Running and Testing Code
 

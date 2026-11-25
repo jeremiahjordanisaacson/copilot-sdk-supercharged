@@ -32,8 +32,8 @@ Try the interactive chat sample (from the repo root):
 
 ```bash
 cd nodejs
-npm ci
-export COPILOT_CLI_PATH="$(npm run --silent prepare:runtime -- --print-path)"
+npm install --ignore-scripts
+export COPILOT_CLI_PATH="$PWD/node_modules/.bin/copilot"
 cd ../go/samples
 go run chat.go
 ```
@@ -2498,12 +2498,12 @@ Tests require a supported [Node.js version](../nodejs/README.md#prerequisites). 
 
 ```bash
 cd nodejs
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash
 cd test/harness
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash

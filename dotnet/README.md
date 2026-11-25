@@ -2375,12 +2375,12 @@ Development requires [.NET SDK 10+](https://dotnet.microsoft.com/download) and a
 
 ```bash
 cd nodejs
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash
 cd test/harness
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash

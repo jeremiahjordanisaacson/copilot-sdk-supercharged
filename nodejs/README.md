@@ -14,9 +14,8 @@ runtime artifacts for that SDK release, so
 starting the SDK performs no runtime download. Set `COPILOT_CLI_PATH` to use an
 existing installation instead.
 
-The checked-in `copilotCliVersion` in `package.json` and compiled metadata in
-`src/cliVersion.ts` use a development placeholder. The public SDK snapshot
-replaces both with the CLI version published for that snapshot.
+The checked-in `copilotCliVersion` in `package.json` and `src/cliVersion.ts` pin the
+Copilot CLI version that this SDK release is built and tested against.
 
 ## Installation
 
