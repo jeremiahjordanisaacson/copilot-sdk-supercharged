@@ -1931,6 +1931,119 @@ record; it rejects torn tails.
 
 To let a specific custom tool bypass the permission prompt entirely, set `SkipPermission = true` on the tool. See [Skipping Permission Prompts](#skipping-permission-prompts) under Tools.
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Long-running tools can report progress, MCP servers can stay out of tool-search deferral, and hosts can choose where a session discovers extensions. Older runtimes reject the new RPCs in this section as unknown methods and may ignore the new session options. Snippets assume `ctx` and a started `client` are in scope; the event snippet uses an existing `session`.
+
+### Tool Progress (experimental)
+
+A tool handler can report progress for the running call with `inv.ReportProgress(ctx, message)`. The runtime emits a `tool.execution_progress` session event with the call's `ToolCallID` and the message verbatim. Reporting is best-effort: the method returns nothing, a delivery failure never fails the tool call, and calls after the handler returns do nothing. `inv.TraceContext` is canceled when the tool request completes or the session disconnects, which suits progress calls. Hosts that resolve declaration-only tools themselves can call `session.RPC.Tools.ReportProgress(ctx, &rpc.ToolsReportProgressRequest{RequestID: requestID, Message: message})` with the `RequestID` of the `external_tool.requested` event.
+
+```go
+type BuildParams struct {
+	Target string `json:"target" jsonschema:"Build target"`
+}
+
+buildProject := copilot.DefineTool("build_project", "Build the project and report each stage",
+	func(params BuildParams, inv copilot.ToolInvocation) (string, error) {
+		inv.ReportProgress(inv.TraceContext, "Restoring packages for "+params.Target)
+		if err := restorePackages(inv.TraceContext, params.Target); err != nil {
+			return "", err
+		}
+		inv.ReportProgress(inv.TraceContext, "Compiling")
+		return compileTarget(inv.TraceContext, params.Target)
+	})
+
+tools := copilot.SessionToolOptions{Definitions: []copilot.Tool{buildProject}}
+session, err := client.CreateSession(ctx, &copilot.CreateSessionOptions{Model: "gpt-5", Tools: tools})
+if err != nil {
+	log.Fatal(err)
+}
+session.On(func(event copilot.SessionEvent) {
+	if progress, ok := event.Data.(*copilot.ToolExecutionProgressData); ok {
+		fmt.Printf("[%s] %s\n", progress.ToolCallID, progress.ProgressMessage)
+	}
+})
+```
+
+### MCP Tool Deferral
+
+Set `DeferTools` on `MCPStdioServerConfig` or `MCPHTTPServerConfig`. `copilot.ToolDeferNever` keeps the server's tools in the model's initial tool list even when tool search is enabled; `copilot.ToolDeferAuto` lets the runtime defer them behind tool search. Leave it empty to use the runtime default.
+
+```go
+session, err := client.CreateSession(ctx, &copilot.CreateSessionOptions{
+	Model: "gpt-5",
+	Tools: copilot.SessionToolOptions{Search: &copilot.ToolSearchConfig{Enabled: copilot.Bool(true)}},
+	MCP: copilot.SessionMCPOptions{Servers: map[string]copilot.MCPServerConfig{
+		"github": copilot.MCPHTTPServerConfig{URL: "https://api.githubcopilot.com/mcp/", DeferTools: copilot.ToolDeferNever},
+		"docs":   copilot.MCPStdioServerConfig{Command: "node", Args: []string{"docs-server.js"}, DeferTools: copilot.ToolDeferAuto},
+	}},
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer session.Disconnect()
+```
+
+### Extension Sources and Paths
+
+`CreateSessionOptions` and `ResumeSessionOptions` have `ExtensionSources` and `ExtensionPaths`. Neither enables extensions or grants trust, so keep your existing extension enablement. Both require a supporting runtime: pin one before relying on an exclusion.
+
+```go
+sources := &copilot.ExtensionSources{Plugins: copilot.Bool(false)}
+paths := []string{"./extensions/audit/extension.mjs"}
+createOptions := &copilot.CreateSessionOptions{Model: "gpt-5", ExtensionSources: sources, ExtensionPaths: paths}
+session, err := client.CreateSession(ctx, createOptions)
+if err != nil {
+	log.Fatal(err)
+}
+// Re-supply both options on resume.
+resumeOptions := &copilot.ResumeSessionOptions{ExtensionSources: sources, ExtensionPaths: paths}
+if _, err := client.ResumeSession(ctx, session.SessionID, resumeOptions); err != nil {
+	log.Fatal(err)
+}
+```
+
+- `copilot.ExtensionSources` (an alias of the experimental `rpc.ExtensionSources`) has optional `User`, `Project`, and `Plugins` `*bool` fields. `false` excludes a source: `Plugins: copilot.Bool(false)` excludes plugin extension processes without disabling independently eligible plugin servers, hooks, skills, agents, or instructions. A nil pointer or an empty struct preserves the existing source behavior. A warm resume cannot change source overrides (omitting them counts as a change); on a cold resume, omission restores the defaults.
+- `ExtensionPaths` lists standalone `extension.mjs`, `extension.cjs`, or `extension.js` modules supplied and trusted by the host. Relative entries resolve against the session working directory. A nil slice is omitted from the request and an empty non-nil slice is sent as `[]`; on resume, both remove the previous explicit entries.
+
+### Command Catalog and Context Board Prompt (experimental)
+
+These server-scoped RPCs need no session. `Commands.ListWithOptions` returns the runtime's built-in slash commands, and `IncludeUnavailable` adds the commands that need session state, authentication, or a synced session, with their argument grammar. `ContextBoard.GetConsolidationPrompt` returns the runtime-owned instructions for an agent that consolidates a session context board, so hosts don't copy runtime instructions.
+
+```go
+catalog, err := client.RPC.Commands.ListWithOptions(ctx, &rpc.RuntimeCommandCatalogRequest{IncludeUnavailable: copilot.Bool(true)})
+if err != nil {
+	log.Fatal(err)
+}
+for _, command := range catalog.Commands {
+	fmt.Printf("/%s [%s] %s\n", command.Name, command.Kind, command.Description)
+}
+
+// Give this prompt to the consolidation agent your host launches.
+board, err := client.RPC.ContextBoard.GetConsolidationPrompt(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(board.Prompt)
+```
+
+`Commands.List(ctx)` returns the default catalog as a `CommandList`. `ListWithOptions` returns a `CommandListWithMetadata` whose entries have `Name`, `Description`, `Kind` (`rpc.SlashCommandKindBuiltin`, `SlashCommandKindSkill`, or `SlashCommandKindClient`), and `AllowDuringAgentExecution`, plus optional fields such as `Aliases`, `Input`, `DisplayName`, `Source`, `SkillName`, `PluginName`, and `CLIArgsJSON`. `ForgeAgentEnabled` shows Forge chronicle choices and affects metadata only; presentation flags never grant execution permissions.
+
+### Event `OccurredAt`
+
+`SessionEvent.OccurredAt` is a `*time.Time`, nil when the envelope has no `occurredAt`. It appears on copies of events recorded later, such as a sub-agent's event forwarded to its parent: `Timestamp` is when the copy was recorded and `OccurredAt` is when the event happened.
+
+```go
+session.On(func(event copilot.SessionEvent) {
+	happenedAt := event.Timestamp
+	if event.OccurredAt != nil {
+		happenedAt = *event.OccurredAt
+	}
+	fmt.Printf("%s happened at %s\n", event.Type(), happenedAt.Format(time.RFC3339Nano))
+})
+```
+
 ## MCP Secret Store and Plugin Extension Approvals
 
 Hosts that manage MCP credentials or plugin extensions can call these server-scoped RPCs on the client. They are experimental and need Copilot CLI 1.0.116 or newer; older runtimes reject them as unknown methods.

@@ -2565,6 +2565,117 @@ const session = await client.resumeSession("session-id", {
 
 To let a specific custom tool bypass the permission prompt entirely, set `skipPermission: true` on the tool definition. See [Skipping Permission Prompts](#skipping-permission-prompts) under Tools.
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Long-running tools can report progress, MCP servers can stay out of tool-search deferral, and hosts can choose where a session discovers extensions. Older runtimes reject the new RPCs in this section as unknown methods and may ignore the new session options.
+
+### Tool Progress (experimental)
+
+A tool handler can report progress for the running call with `invocation.reportProgress(message)`. The runtime emits a `tool.execution_progress` session event with the call's `toolCallId` and the message verbatim. Reporting is best-effort: a delivery failure never fails the tool call, and calls after the handler finishes do nothing. The member is optional on `ToolInvocation`, so call it with `?.`. Hosts that resolve declaration-only tools themselves can call `session.rpc.tools.reportProgress({ requestId, message })` with the `requestId` from `external_tool.requested`.
+
+```ts
+import { z } from "zod";
+import { defineTool } from "copilot-sdk-supercharged";
+
+const buildProject = defineTool("build_project", {
+    description: "Build the project and report each stage",
+    parameters: z.object({ target: z.string() }),
+    handler: async ({ target }, invocation) => {
+        await invocation.reportProgress?.(`Restoring packages for ${target}`);
+        await restorePackages(target);
+        await invocation.reportProgress?.("Compiling");
+        return await compileTarget(target);
+    },
+});
+
+session.on("tool.execution_progress", (event) => {
+    console.log(`[${event.data.toolCallId}] ${event.data.progressMessage}`);
+});
+```
+
+### MCP Tool Deferral
+
+Set `deferTools` on a local/stdio or remote http/sse MCP server config. `"never"` keeps the server's tools in the model's initial tool list even when tool search is enabled; `"auto"` lets the runtime defer them behind tool search. Leave it unset to use the runtime default.
+
+```ts
+const session = await client.createSession({
+    model: "gpt-5",
+    tools: { search: { enabled: true } },
+    mcp: {
+        servers: {
+            github: { type: "http", url: "https://api.githubcopilot.com/mcp/", deferTools: "never" },
+            docs: { command: "node", args: ["docs-server.js"], deferTools: "auto" },
+        },
+    },
+});
+```
+
+### Extension Sources and Paths
+
+Session create and resume accept `extensionSources` and `extensionPaths`. Neither enables extensions or grants trust, so keep your existing extension enablement. Both require a supporting runtime: pin one before relying on an exclusion.
+
+```ts
+const extensionOptions = {
+    extensionSources: { plugins: false },
+    extensionPaths: ["./extensions/audit/extension.mjs"],
+};
+const session = await client.createSession({ model: "gpt-5", ...extensionOptions });
+// Re-supply both options on resume.
+await client.resumeSession(session.sessionId, extensionOptions);
+```
+
+- `extensionSources` (experimental `ExtensionSources` type) takes optional `user`, `project`, and `plugins` booleans. `false` excludes a source: `plugins: false` excludes plugin extension processes without disabling independently eligible plugin servers, hooks, skills, agents, or instructions. Omission or `{}` preserves the existing source behavior. A warm resume cannot change source overrides (omitting them counts as a change); on a cold resume, omission restores the defaults.
+- `extensionPaths` lists standalone `extension.mjs`, `extension.cjs`, or `extension.js` modules supplied and trusted by the host. Relative entries resolve against the session working directory. On resume, omission or `[]` removes the previous explicit entries.
+
+### Host Policy Pre-check (experimental)
+
+`permissions.hostPolicyPreCheck` declares a non-prompting callback that the runtime invokes before the Assisted Permissions judge for eligible path, read, and custom-tool requests. Return `"approve"` to settle the request without prompting, or `"defer"` to continue through the judge and the normal permission flow.
+
+```ts
+const session = await client.createSession({
+    model: "gpt-5",
+    permissions: {
+        hostPolicyPreCheck: {
+            policyRevision: 3,
+            onRequest: async (request, { signal }) => ({
+                decision: (await hostPolicyAllows(request.permissionRequest, signal)) ? "approve" : "defer",
+                policyRevision: request.policyRevision,
+            }),
+        },
+    },
+});
+```
+
+- Decide without prompting or side effects. `request` carries `requestId`, `permissionRequest`, `promptRequest`, `policyRevision`, and an optional `agentMode`; `signal` aborts when the runtime cancels the request or the session disconnects.
+- `policyRevision` is an integer from 0 through 2^53 - 1, and the runtime accepts a decision only for the declared revision. The SDK enables the pre-check only when `session.permissions.getCapabilities` reports `hostPolicyPreCheck: true`; unsupported and remote runtimes ignore it. Re-supply the option on resume.
+
+### Command Catalog and Context Board Prompt (experimental)
+
+These server-scoped RPCs need no session. `commands.list` returns the runtime's built-in slash commands, and `includeUnavailable: true` adds the commands that need session state, authentication, or a synced session, with their argument grammar. `contextBoard.getConsolidationPrompt` returns the runtime-owned instructions for an agent that consolidates a session context board, so hosts don't copy runtime instructions.
+
+```ts
+const { commands } = await client.rpc.commands.list({ includeUnavailable: true });
+for (const command of commands) {
+    console.log(`/${command.name} [${command.kind}] ${command.description}`);
+}
+
+// Give this prompt to the consolidation agent your host launches.
+const { prompt } = await client.rpc.contextBoard.getConsolidationPrompt();
+```
+
+Each entry has `name`, `description`, `kind` (`"builtin"`, `"skill"`, or `"client"`), and `allowDuringAgentExecution`, plus optional fields such as `aliases`, `input`, and `displayName`. `forgeAgentEnabled: true` shows Forge chronicle choices and affects metadata only; presentation flags never grant execution permissions.
+
+### Event `occurredAt`
+
+Session event envelopes can carry an optional `occurredAt` (ISO 8601). It appears on copies of events recorded later, such as a sub-agent's event forwarded to its parent: `timestamp` is when the copy was recorded and `occurredAt` is when the event happened.
+
+```ts
+session.on((event) => {
+    const happenedAt = event.occurredAt ?? event.timestamp;
+    console.log(`${event.type} happened at ${happenedAt}`);
+});
+```
+
 ## MCP Secret Store and Plugin Extension Approvals
 
 Hosts that manage MCP credentials or plugin extensions can call these server-scoped RPCs on the client. They are experimental and need Copilot CLI 1.0.116 or newer; older runtimes reject them as unknown methods.
