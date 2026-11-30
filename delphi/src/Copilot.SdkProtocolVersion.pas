@@ -4,6 +4,11 @@
 
 unit Copilot.SdkProtocolVersion;
 
+{$IFDEF FPC}
+  {$MODE DELPHIUNICODE}
+  {$H+}
+{$ENDIF}
+
 interface
 
 const

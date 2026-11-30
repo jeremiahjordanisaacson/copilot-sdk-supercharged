@@ -44,6 +44,13 @@ package Copilot.Wire is
      (Arr     : String;
       Process : not null access procedure (Value : String));
 
+   --  Call Process for every top-level member of the JSON object Obj.  Key
+   --  is the raw (still escaped) key text, Value the raw JSON value.  Does
+   --  nothing when Obj is not an object.
+   procedure For_Each_Member
+     (Obj     : String;
+      Process : not null access procedure (Key : String; Value : String));
+
    --  Convert a flat (v1-style) session payload into the SDK protocol 4
    --  grouped payload.  Is_Resume selects the session.resume rules
    --  (disableResume becomes suppressResumeEvent, create-only options are

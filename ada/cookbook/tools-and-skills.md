@@ -15,31 +15,30 @@ with Copilot.Tools;          use Copilot.Tools;
 procedure Tool_Example is
    Client : Copilot_Client := Create;
    Sess   : Copilot_Session;
-
-   --  Tool handler: receives JSON args, returns JSON result.
-   function Weather_Handler (Args_Json : String) return String is
-   begin
-      return "{""city"":""Seattle"",""temp"":""72F"",""condition"":""sunny""}";
-   end Weather_Handler;
-
 begin
    Start (Client);
 
-   --  Build tool definition.
+   --  Declare the tool and bind its handler (Weather_Handler and
+   --  My_Permission_Handler are library-level functions, see below).
    declare
       Params : Param_List;
-      Def    : Tool_Definition;
+      Defs   : Tool_List;
       Cfg    : Session_Config := Default_Session_Config;
    begin
       Params.Append (String_Param ("city", "City name"));
-      Def := Define_Tool ("get_weather", "Get weather for a city", Params);
-
-      --  Create session, register handler.
+      Defs.Append (Define_Tool ("get_weather", "Get weather for a city", Params));
+      Cfg.Tools_Json := To_Unbounded_String (Tools_To_Json (Defs));
+      Cfg.Tool_Handlers.Append
+        (Tool_Handler_Binding'(Name               => To_Unbounded_String ("get_weather"),
+                               Handler            => Weather_Handler'Access,
+                               Invocation_Handler => null));
+      --  The runtime asks for permission before running a custom tool.
+      Cfg.On_Permission_Request := My_Permission_Handler'Access;
       Sess := Create_Session (Client, Cfg);
-      Register_Tool (Sess, "get_weather", Weather_Handler'Access);
    end;
 
-   --  Ask the assistant to use the tool.
+   --  Ask the assistant to use the tool.  Send_And_Wait runs the handler when
+   --  the external_tool.requested event arrives.
    declare
       Opts : Message_Options;
    begin
@@ -54,6 +53,28 @@ begin
    Destroy (Sess);
    Stop (Client);
 end Tool_Example;
+```
+
+The handlers:
+
+```ada
+--  Tool handler: receives the JSON arguments, returns the result text.
+function Weather_Handler (Args_Json : String) return String is
+begin
+   return "Seattle: 72F, sunny";
+end Weather_Handler;
+```
+
+A `Tool_Invocation_Handler` also receives the call's `Tool_Invocation` and can
+report progress (experimental, best effort):
+
+```ada
+function Slow_Handler
+  (Args_Json : String; Invocation : Tool_Invocation) return String is
+begin
+   Report_Progress (Invocation, "working");
+   return "done";
+end Slow_Handler;
 ```
 
 ## Tool with Multiple Parameters
@@ -101,7 +122,11 @@ end;
 
 ## Permission Handler
 
-Approve or deny permission requests from the agent.
+Approve or deny permission requests from the agent. Set the handler in the
+session configuration: the runtime only sends permission requests (as
+`permission.requested` events) to sessions created with one. `Approved` is
+answered `approve-once`; `Denied_By_User` and `Denied_By_Policy` are answered
+`reject`.
 
 ```ada
 function My_Permission_Handler
@@ -115,9 +140,14 @@ begin
    end if;
 end My_Permission_Handler;
 
---  Register on a session.
-Register_Permission_Handler (Sess, My_Permission_Handler'Access);
+Cfg.On_Permission_Request := My_Permission_Handler'Access;
+Sess := Create_Session (Client, Cfg);
+--  Register_Permission_Handler (Sess, ...) replaces it later.
 ```
+
+For every protocol 4 decision (`Approve_For_Session`, `Reject` with feedback,
+`No_Result`, ...) set `Cfg.On_Permission_Decision` to a
+`Permission_Decision_Handler` instead (see the README).
 
 ## User Input Handler
 

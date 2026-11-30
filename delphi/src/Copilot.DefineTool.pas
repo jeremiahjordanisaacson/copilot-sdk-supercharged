@@ -4,11 +4,20 @@
 
 unit Copilot.DefineTool;
 
+{$IFDEF FPC}
+  {$MODE DELPHIUNICODE}
+  {$H+}
+{$ENDIF}
+
 interface
 
 uses
+{$IFDEF FPC}
+  SysUtils,
+{$ELSE}
   System.SysUtils, System.JSON,
-  Copilot.Types;
+{$ENDIF}
+  Copilot.JsonCompat, Copilot.Types;
 
 type
   TDefineTool = record
@@ -44,6 +53,7 @@ end;
 class function TDefineTool.Build(const AName, ADescription: string;
   AParameters: TJSONObject; AHandler: TToolHandler): TTool;
 begin
+  Result := Default(TTool);
   Result.Name := AName;
   Result.Description := ADescription;
   Result.Parameters := AParameters;
@@ -53,6 +63,7 @@ end;
 class function TDefineTool.BuildSimple(const AName, ADescription: string;
   AHandler: TToolHandler): TTool;
 begin
+  Result := Default(TTool);
   Result.Name := AName;
   Result.Description := ADescription;
   Result.Parameters := nil;

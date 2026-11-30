@@ -26,6 +26,21 @@ package body Copilot.JSON_RPC is
       return Img (Img'First + 1 .. Img'Last);
    end Int_Image;
 
+   function Integer_Image (V : Integer) return String is
+      Img : constant String := Integer'Image (V);
+   begin
+      return (if Img (Img'First) = ' ' then Img (Img'First + 1 .. Img'Last)
+              else Img);
+   end Integer_Image;
+
+   function Coded_Error
+     (Code    : Integer;
+      Message : String) return Unbounded_String is
+   begin
+      return To_Unbounded_String
+        (ASCII.NUL & Integer_Image (Code) & ASCII.NUL & Message);
+   end Coded_Error;
+
    --  Build a minimal JSON-RPC 2.0 request envelope.
    function Build_Request
      (Id     : Positive;
@@ -171,6 +186,7 @@ package body Copilot.JSON_RPC is
       Result  : Unbounded_String;
       Error   : Unbounded_String;
       Handled : Boolean := False;
+      Code    : Integer := Error_Code_Internal;
    begin
       if Self.Handler /= null then
          begin
@@ -180,6 +196,23 @@ package body Copilot.JSON_RPC is
                Handled := True;
                Error := To_Unbounded_String
                  (Ada.Exceptions.Exception_Message (E));
+               if Length (Error) = 0 then
+                  Error := To_Unbounded_String
+                    (Ada.Exceptions.Exception_Name (E));
+               end if;
+         end;
+      end if;
+
+      --  Coded_Error: NUL & code & NUL & message.
+      if Length (Error) > 0 and then Element (Error, 1) = ASCII.NUL then
+         declare
+            Text : constant String := To_String (Error);
+            Sep  : constant Natural := Index (Text, (1 => ASCII.NUL), 2);
+         begin
+            if Sep > 2 then
+               Code := Integer'Value (Text (2 .. Sep - 1));
+               Error := To_Unbounded_String (Text (Sep + 1 .. Text'Last));
+            end if;
          end;
       end if;
 
@@ -193,7 +226,8 @@ package body Copilot.JSON_RPC is
          Write_Message
            (Self,
             "{""jsonrpc"":""2.0"",""id"":" & Id_Raw
-            & ",""error"":{""code"":-32603,""message"":"
+            & ",""error"":{""code"":" & Integer_Image (Code)
+            & ",""message"":"
             & Copilot.Wire.Quote (To_String (Error)) & "}}");
       elsif Length (Result) = 0 then
          Write_Message

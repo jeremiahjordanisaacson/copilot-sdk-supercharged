@@ -5,6 +5,7 @@
 with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Strings.Hash;
 with Copilot.Wire;           use Copilot.Wire;
+with Copilot.JSON_RPC;
 
 package body Copilot.Callbacks is
 
@@ -15,6 +16,9 @@ package body Copilot.Callbacks is
       On_Subagent_Stop  : Subagent_Stop_Hook_Access := null;
       User_Input        : User_Input_Handler := null;
       User_Input_Image  : User_Input_Image_Handler := null;
+      Exit_Plan         : Exit_Plan_Mode_Handler := null;
+      Host_Policy       : Host_Policy_Pre_Check_Handler := null;
+      Events            : Event_Handlers;
    end record;
 
    package Session_Maps is new Ada.Containers.Indefinite_Hashed_Maps
@@ -65,8 +69,38 @@ package body Copilot.Callbacks is
           On_Subagent_Start => On_Subagent_Start,
           On_Subagent_Stop  => On_Subagent_Stop,
           User_Input        => User_Input,
-          User_Input_Image  => User_Input_Image));
+          User_Input_Image  => User_Input_Image,
+          others            => <>));
    end Register_Session;
+
+   procedure Register_Session_Config
+     (Session_Id : String;
+      Config     : Session_Config)
+   is
+      Callbacks : Session_Callbacks;
+   begin
+      if Session_Id'Length = 0 then
+         return;
+      end if;
+      Callbacks :=
+        (Shell_Auth        => Config.On_Shell_Authentication,
+         Store_Memory      => Config.On_Store_Memory,
+         On_Subagent_Start => Config.On_Subagent_Start,
+         On_Subagent_Stop  => Config.On_Subagent_Stop,
+         User_Input        => Config.On_User_Input_Request,
+         User_Input_Image  => Config.On_User_Input_Image_Request,
+         Exit_Plan         => Config.On_Exit_Plan_Mode_Request,
+         Host_Policy       => Config.Host_Policy_Pre_Check.On_Request,
+         Events            =>
+           (Tools               => Config.Tool_Handlers,
+            Permission          => Config.On_Permission_Request,
+            Permission_Decision => Config.On_Permission_Decision,
+            Elicitation         => Config.On_Elicitation_Request,
+            Commands            => Config.Command_Handlers,
+            Mcp_Auth            => Config.On_Mcp_Auth_Request,
+            Observer            => null));
+      Sessions.Include (Session_Id, Callbacks);
+   end Register_Session_Config;
 
    procedure Unregister_Session (Session_Id : String) is
    begin
@@ -74,6 +108,171 @@ package body Copilot.Callbacks is
          Sessions.Delete (Session_Id);
       end if;
    end Unregister_Session;
+
+   function Is_Registered (Session_Id : String) return Boolean is
+     (Sessions.Contains (Session_Id));
+
+   function Handlers_Of (Session_Id : String) return Event_Handlers is
+   begin
+      if Sessions.Contains (Session_Id) then
+         return Sessions.Element (Session_Id).Events;
+      end if;
+      return (others => <>);
+   end Handlers_Of;
+
+   --  Apply Change to the registration of a session (creating it).
+   procedure Update
+     (Session_Id : String;
+      Change     : not null access procedure
+                     (Callbacks : in out Session_Callbacks))
+   is
+      Callbacks : Session_Callbacks;
+   begin
+      if Session_Id'Length = 0 then
+         return;
+      end if;
+      if Sessions.Contains (Session_Id) then
+         Callbacks := Sessions.Element (Session_Id);
+      end if;
+      Change (Callbacks);
+      Sessions.Include (Session_Id, Callbacks);
+   end Update;
+
+   procedure Set_Tool_Handler
+     (Session_Id         : String;
+      Name               : String;
+      Handler            : Tool_Handler;
+      Invocation_Handler : Tool_Invocation_Handler)
+   is
+      procedure Change (Callbacks : in out Session_Callbacks) is
+         Tools : Tool_Handler_List renames Callbacks.Events.Tools;
+      begin
+         for I in reverse Tools.First_Index .. Tools.Last_Index loop
+            if To_String (Tools.Element (I).Name) = Name then
+               Tools.Delete (I);
+            end if;
+         end loop;
+         if Handler /= null or else Invocation_Handler /= null then
+            Tools.Append
+              (Tool_Handler_Binding'
+                 (Name               => To_Unbounded_String (Name),
+                  Handler            => Handler,
+                  Invocation_Handler => Invocation_Handler));
+         end if;
+      end Change;
+   begin
+      Update (Session_Id, Change'Access);
+   end Set_Tool_Handler;
+
+   procedure Set_Permission_Handler
+     (Session_Id : String;
+      Handler    : Permission_Handler)
+   is
+      procedure Change (Callbacks : in out Session_Callbacks) is
+      begin
+         Callbacks.Events.Permission := Handler;
+         Callbacks.Events.Permission_Decision := null;
+      end Change;
+   begin
+      Update (Session_Id, Change'Access);
+   end Set_Permission_Handler;
+
+   procedure Set_Permission_Decision_Handler
+     (Session_Id : String;
+      Handler    : Permission_Decision_Handler)
+   is
+      procedure Change (Callbacks : in out Session_Callbacks) is
+      begin
+         Callbacks.Events.Permission_Decision := Handler;
+         Callbacks.Events.Permission := null;
+      end Change;
+   begin
+      Update (Session_Id, Change'Access);
+   end Set_Permission_Decision_Handler;
+
+   procedure Set_Elicitation_Handler
+     (Session_Id : String;
+      Handler    : Elicitation_Handler)
+   is
+      procedure Change (Callbacks : in out Session_Callbacks) is
+      begin
+         Callbacks.Events.Elicitation := Handler;
+      end Change;
+   begin
+      Update (Session_Id, Change'Access);
+   end Set_Elicitation_Handler;
+
+   procedure Set_Command_Handler
+     (Session_Id : String;
+      Name       : String;
+      Handler    : Command_Handler)
+   is
+      procedure Change (Callbacks : in out Session_Callbacks) is
+         Commands : Command_Binding_List renames Callbacks.Events.Commands;
+         Found    : Boolean := False;
+      begin
+         for I in reverse Commands.First_Index .. Commands.Last_Index loop
+            if To_String (Commands.Element (I).Name) = Name then
+               if Handler = null then
+                  Commands.Delete (I);
+               else
+                  declare
+                     Binding : Command_Binding := Commands.Element (I);
+                  begin
+                     Binding.Handler := Handler;
+                     Commands.Replace_Element (I, Binding);
+                     Found := True;
+                  end;
+               end if;
+            end if;
+         end loop;
+         if not Found and then Handler /= null then
+            Commands.Append
+              (Command_Binding'
+                 (Name        => To_Unbounded_String (Name),
+                  Description => Null_Unbounded_String,
+                  Handler     => Handler));
+         end if;
+      end Change;
+   begin
+      Update (Session_Id, Change'Access);
+   end Set_Command_Handler;
+
+   procedure Set_Exit_Plan_Mode_Handler
+     (Session_Id : String;
+      Handler    : Exit_Plan_Mode_Handler)
+   is
+      procedure Change (Callbacks : in out Session_Callbacks) is
+      begin
+         Callbacks.Exit_Plan := Handler;
+      end Change;
+   begin
+      Update (Session_Id, Change'Access);
+   end Set_Exit_Plan_Mode_Handler;
+
+   procedure Set_Event_Observer
+     (Session_Id : String;
+      Handler    : Session_Event_Handler)
+   is
+      procedure Change (Callbacks : in out Session_Callbacks) is
+      begin
+         Callbacks.Events.Observer := Handler;
+      end Change;
+   begin
+      Update (Session_Id, Change'Access);
+   end Set_Event_Observer;
+
+   procedure Set_Host_Policy_Handler
+     (Session_Id : String;
+      Handler    : Host_Policy_Pre_Check_Handler)
+   is
+      procedure Change (Callbacks : in out Session_Callbacks) is
+      begin
+         Callbacks.Host_Policy := Handler;
+      end Change;
+   begin
+      Update (Session_Id, Change'Access);
+   end Set_Host_Policy_Handler;
 
    procedure Set_User_Input_Handler
      (Session_Id : String;
@@ -340,6 +539,61 @@ package body Copilot.Callbacks is
       end;
    end Ask_User;
 
+   --  Answer an exitPlanMode.request: approved unless the handler declines
+   --  (no handler approves, like the reference SDK).
+   function Exit_Plan_Reply
+     (Params    : String;
+      Callbacks : Session_Callbacks) return String is
+   begin
+      if Callbacks.Exit_Plan = null
+        or else Callbacks.Exit_Plan.all (Params)
+      then
+         return "{""approved"":true}";
+      end if;
+      return "{""approved"":false}";
+   end Exit_Plan_Reply;
+
+   function Long_Image (V : Long_Long_Integer) return String is
+      Img : constant String := Long_Long_Integer'Image (V);
+   begin
+      return (if Img (Img'First) = ' ' then Img (Img'First + 1 .. Img'Last)
+              else Img);
+   end Long_Image;
+
+   --  Answer a hostPolicy.preCheck request with the session's handler.
+   function Host_Policy_Reply
+     (Params    : String;
+      Callbacks : Session_Callbacks) return String
+   is
+      Revision_Raw : constant String := Member (Params, "policyRevision");
+      Request      : Host_Policy_Pre_Check_Request;
+   begin
+      Request.Session_Id := U (String_Member (Params, "sessionId"));
+      Request.Request_Id := U (String_Member (Params, "requestId"));
+      Request.Permission_Request_Json := U (Member (Params, "permissionRequest"));
+      Request.Prompt_Request_Json := U (Member (Params, "promptRequest"));
+      Request.Agent_Mode := U (String_Member (Params, "agentMode"));
+      if Revision_Raw'Length > 0 then
+         begin
+            Request.Policy_Revision := Long_Long_Integer'Value (Revision_Raw);
+         exception
+            when Constraint_Error =>
+               Request.Policy_Revision := 0;
+         end;
+      end if;
+
+      declare
+         Reply : constant Host_Policy_Pre_Check_Result :=
+           Callbacks.Host_Policy.all (Request);
+      begin
+         return "{""decision"":"
+           & (case Reply.Decision is
+                 when Host_Policy_Approve => """approve""",
+                 when Host_Policy_Defer   => """defer""")
+           & ",""policyRevision"":" & Long_Image (Reply.Policy_Revision) & "}";
+      end;
+   end Host_Policy_Reply;
+
    function Network_Reply (Method : String; Params : String) return String is
    begin
       if Method = "network.resolveProxy"
@@ -440,6 +694,19 @@ package body Copilot.Callbacks is
 
       elsif Method = "userInput.request" then
          Result := U (Ask_User (Params, Callbacks, Error));
+
+      elsif Method = "exitPlanMode.request" then
+         Result := U (Exit_Plan_Reply (Params, Callbacks));
+
+      elsif Method = "hostPolicy.preCheck" then
+         --  Unknown sessions have no handler either.
+         if Callbacks.Host_Policy = null then
+            Error := Copilot.JSON_RPC.Coded_Error
+              (Copilot.JSON_RPC.Error_Code_Invalid_Request,
+               "Host policy pre-check owner is unavailable");
+         else
+            Result := U (Host_Policy_Reply (Params, Callbacks));
+         end if;
 
       elsif Method = "network.resolveProxy"
         or else Method = "network.authenticateNegotiate"

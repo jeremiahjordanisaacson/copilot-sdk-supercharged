@@ -4,6 +4,7 @@
 
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Copilot.Types;         use Copilot.Types;
+with Copilot.Wire;
 
 package body Copilot.Tools is
 
@@ -116,5 +117,32 @@ package body Copilot.Tools is
       Append (Result, "]");
       return To_String (Result);
    end Tools_To_Json;
+
+   function With_Defer_Tools
+     (Server_Json : String;
+      Defer_Tools : String) return String
+   is
+      Members : Unbounded_String;
+
+      procedure Keep (Key : String; Value : String) is
+      begin
+         if Key /= "deferTools" then
+            if Length (Members) > 0 then
+               Append (Members, ",");
+            end if;
+            Append (Members, """" & Key & """:" & Value);
+         end if;
+      end Keep;
+   begin
+      if Defer_Tools'Length = 0 then
+         return Server_Json;
+      end if;
+      Copilot.Wire.For_Each_Member (Server_Json, Keep'Access);
+      if Length (Members) > 0 then
+         Append (Members, ",");
+      end if;
+      return "{" & To_String (Members) & """deferTools"":"
+        & Copilot.Wire.Quote (Defer_Tools) & "}";
+   end With_Defer_Tools;
 
 end Copilot.Tools;

@@ -4,27 +4,72 @@
 
 unit Copilot.Types;
 
+{ Public types of the SDK.
+
+  Callback types are anonymous method types (reference to ...) with Delphi
+  and method pointer types (... of object) with Free Pascal, which has no
+  anonymous methods: Free Pascal programs pass methods of an object. }
+
+{$IFDEF FPC}
+  {$MODE DELPHIUNICODE}
+  {$H+}
+{$ENDIF}
+
 interface
 
 uses
-  System.SysUtils, System.Classes, System.JSON, System.Generics.Collections;
+{$IFDEF FPC}
+  SysUtils, Classes, Generics.Collections,
+{$ELSE}
+  System.SysUtils, System.Classes, System.JSON, System.Generics.Collections,
+{$ENDIF}
+  Copilot.JsonCompat;
 
 type
-  // Forward declarations
-  TCopilotSession = class;
+{$IFDEF FPC}
+  // System.SysUtils.TProc of Delphi.
+  TProc = procedure of object;
+{$ENDIF}
 
-  // Permission handler callback
-  TPermissionDecision = (pdApproved, pdDeniedByUser, pdDeniedByPolicy);
+  // Permission decisions. pdApproved, pdDeniedByUser and pdDeniedByPolicy are
+  // the legacy values: on the protocol 4 wire pdApproved is sent as
+  // "approve-once" and both denials as "reject". The other values are the
+  // protocol 4 kinds; pdNoResult sends no answer (another client decides).
+  TPermissionDecision = (pdApproved, pdDeniedByUser, pdDeniedByPolicy,
+    pdApproveOnce, pdApproveForSession, pdApproveForLocation, pdReject,
+    pdUserNotAvailable, pdNoResult);
+
+  // A permission.requested event. Kind is the wire kind ('custom-tool',
+  // 'read', 'write', 'shell', 'url', 'mcp', ...); RequestJson is the whole
+  // permissionRequest object with its kind-specific fields.
   TPermissionRequest = record
     Kind: string;
+    // Path, file name, command, URL or tool name of the request.
     Resource: string;
+    // The request's intention or tool description.
     Description: string;
     SessionId: string;
+    // --- v3.2.0 (protocol 4 event path) ---
+    RequestId: string;
+    ToolCallId: string;
+    ToolName: string;
+    RequestJson: string;
+    PromptRequestJson: string;  // '' when absent
+    AgentMode: string;
+    PermissionMode: string;
+    OwnerSessionId: string;
+    ProgramToolCallId: string;
   end;
   TPermissionResult = record
     Decision: TPermissionDecision;
+    // Optional explanation sent with a rejection ('' = none).
+    Feedback: string;
   end;
+{$IFDEF FPC}
+  TPermissionHandler = function(const Request: TPermissionRequest): TPermissionResult of object;
+{$ELSE}
   TPermissionHandler = reference to function(const Request: TPermissionRequest): TPermissionResult;
+{$ENDIF}
 
   // Image support advertised by a userInput.request (ask_user). Present is
   // False when the runtime does not accept images in the answer; the runtime
@@ -68,19 +113,50 @@ type
     // answer uses an empty Answer.
     Attachments: TArray<TUserInputImageAttachment>;
   end;
+{$IFDEF FPC}
+  TUserInputHandler = function(const Request: TUserInputRequest): TUserInputResponse of object;
+{$ELSE}
   TUserInputHandler = reference to function(const Request: TUserInputRequest): TUserInputResponse;
+{$ENDIF}
+
+  // Sends tool progress for one running tool call (implemented by
+  // TCopilotSession; see TToolInvocation.ReportProgress).
+  IToolProgressReporter = interface
+    ['{6F0C5D1E-2B7A-4C8E-9D41-3A5B7C9E1F20}']
+    procedure Report(const Message: string);
+  end;
 
   // Tool definitions
   TToolInvocation = record
     ToolCallId: string;
     SessionId: string;
+    // --- v3.2.0 (protocol 4 event path) ---
+    ToolName: string;
+    // The runtime's pending external tool request id (external_tool.requested).
+    RequestId: string;
+    WorkingDirectory: string;
+    Traceparent: string;
+    Tracestate: string;
+    // Set by the SDK for the duration of the handler call.
+    ProgressReporter: IToolProgressReporter;
+    // Tool progress (experimental): sends session.tools.reportProgress; the
+    // runtime emits a tool.execution_progress event with the message. Best
+    // effort: never raises and never fails the tool call; does nothing after
+    // the handler returned, after the session disconnected, or when the
+    // invocation was not created by the SDK.
+    procedure ReportProgress(const Message: string);
   end;
   TToolResultObject = record
     Content: string;
     IsError: Boolean;
   end;
+{$IFDEF FPC}
+  TToolHandler = function(const Args: TJSONObject;
+    const Invocation: TToolInvocation): TToolResultObject of object;
+{$ELSE}
   TToolHandler = reference to function(const Args: TJSONObject;
     const Invocation: TToolInvocation): TToolResultObject;
+{$ENDIF}
 
   TTool = record
     Name: string;
@@ -102,8 +178,13 @@ type
   TPreToolUseHookOutput = record
     PermissionDecision: string;
   end;
+{$IFDEF FPC}
+  TPreToolUseHandler = function(const Input: TPreToolUseHookInput;
+    const SessionId: string): TPreToolUseHookOutput of object;
+{$ELSE}
   TPreToolUseHandler = reference to function(const Input: TPreToolUseHookInput;
     const SessionId: string): TPreToolUseHookOutput;
+{$ENDIF}
 
   TPostToolUseHookInput = record
     ToolName: string;
@@ -112,8 +193,13 @@ type
   TPostToolUseHookOutput = record
     OverrideResult: string;
   end;
+{$IFDEF FPC}
+  TPostToolUseHandler = function(const Input: TPostToolUseHookInput;
+    const SessionId: string): TPostToolUseHookOutput of object;
+{$ELSE}
   TPostToolUseHandler = reference to function(const Input: TPostToolUseHookInput;
     const SessionId: string): TPostToolUseHookOutput;
+{$ENDIF}
 
   // Pre-MCP-tool-call hook (runs before an MCP server tool is invoked)
   TPreMcpToolCallHookInput = record
@@ -124,15 +210,25 @@ type
   TPreMcpToolCallHookOutput = record
     PermissionDecision: string;
   end;
+{$IFDEF FPC}
+  TPreMcpToolCallHandler = function(const Input: TPreMcpToolCallHookInput;
+    const SessionId: string): TPreMcpToolCallHookOutput of object;
+{$ELSE}
   TPreMcpToolCallHandler = reference to function(const Input: TPreMcpToolCallHookInput;
     const SessionId: string): TPreMcpToolCallHookOutput;
+{$ENDIF}
 
   // User-prompt-transformed hook (runs after a user prompt is transformed)
   TUserPromptTransformedHookInput = record
     Prompt: string;
   end;
+{$IFDEF FPC}
+  TUserPromptTransformedHandler = procedure(const Input: TUserPromptTransformedHookInput;
+    const SessionId: string) of object;
+{$ELSE}
   TUserPromptTransformedHandler = reference to procedure(const Input: TUserPromptTransformedHookInput;
     const SessionId: string);
+{$ENDIF}
 
   // Sub-agent lifecycle hooks (hookType "subagentStart" / "subagentStop").
   TSubagentHookInput = record
@@ -146,16 +242,24 @@ type
     StopReason: string;
     Response: string;
   end;
-  // Returns additional context prepended to the child prompt ('' = none).
-  TSubagentStartHandler = reference to function(const Input: TSubagentHookInput;
-    const SessionId: string): string;
   TSubagentStopDecision = record
     Block: Boolean;
     Reason: string;
     ModifiedResponse: string;
   end;
+{$IFDEF FPC}
+  // Returns additional context prepended to the child prompt ('' = none).
+  TSubagentStartHandler = function(const Input: TSubagentHookInput;
+    const SessionId: string): string of object;
+  TSubagentStopHandler = function(const Input: TSubagentHookInput;
+    const SessionId: string): TSubagentStopDecision of object;
+{$ELSE}
+  // Returns additional context prepended to the child prompt ('' = none).
+  TSubagentStartHandler = reference to function(const Input: TSubagentHookInput;
+    const SessionId: string): string;
   TSubagentStopHandler = reference to function(const Input: TSubagentHookInput;
     const SessionId: string): TSubagentStopDecision;
+{$ENDIF}
 
   TSessionHooks = record
     OnPreToolUse: TPreToolUseHandler;
@@ -166,7 +270,7 @@ type
     OnSubagentStop: TSubagentStopHandler;
   end;
 
-  // Session event
+  // Session event. Data is valid only during the handler call.
   TSessionEvent = record
     EventType: string;
     Id: string;
@@ -176,8 +280,16 @@ type
     Ephemeral: Boolean;
     SessionId: string;
     Data: TJSONObject;
+    // When the event originally happened (ISO 8601, '' when absent). For
+    // copies recorded later, such as a sub-agent event forwarded to its
+    // parent, Timestamp is when the copy was recorded.
+    OccurredAt: string;
   end;
+{$IFDEF FPC}
+  TSessionEventHandler = procedure(const Event: TSessionEvent) of object;
+{$ELSE}
   TSessionEventHandler = reference to procedure(const Event: TSessionEvent);
+{$ENDIF}
 
   // Session lifecycle event
   TSessionLifecycleEvent = record
@@ -185,7 +297,11 @@ type
     SessionId: string;
     Data: TJSONObject;
   end;
+{$IFDEF FPC}
+  TSessionLifecycleHandler = procedure(const Event: TSessionLifecycleEvent) of object;
+{$ELSE}
   TSessionLifecycleHandler = reference to procedure(const Event: TSessionLifecycleEvent);
+{$ENDIF}
 
   // Provider config for BYOK (legacy single provider, sent as the named
   // provider "default").
@@ -200,11 +316,28 @@ type
     MaxOutputTokens: Integer;
   end;
 
-  // MCP server config
+  // MCP server config (TSessionConfig.MCPServers, sent as mcp.servers). A
+  // local/stdio server sets Command (and optionally Args, EnvJson,
+  // WorkingDirectory); a remote server sets ServerType 'http' or 'sse' and
+  // Url (and optionally HeadersJson).
   TMCPServerConfig = record
     Command: string;
     Args: TArray<string>;
+    // Tools to include; empty includes all ('*').
     Tools: TArray<string>;
+    // --- v3.2.0 ---
+    // '' (local/stdio), 'local', 'stdio', 'http' or 'sse' (wire: type).
+    ServerType: string;
+    Url: string;
+    HeadersJson: string;       // JSON object of HTTP headers
+    EnvJson: string;           // JSON object of environment variables
+    WorkingDirectory: string;  // wire: cwd
+    Timeout: Integer;          // tool call timeout in ms (0 = default)
+    // Tool deferral: 'never' keeps the server's tools in the model's initial
+    // tool list even when tool search is enabled; 'auto' lets the runtime
+    // defer them behind tool search; '' uses the runtime default. See the
+    // McpDeferTools* constants.
+    DeferTools: string;
   end;
 
   // System message section override
@@ -235,31 +368,80 @@ type
     Conventions: string;
   end;
 
-  // Elicitation handler callback
+  // Elicitation (elicitation.requested). Id and RequestId both hold the
+  // request id.
   TElicitationRequest = record
     Id: string;
     Title: string;
     Message: string;
     Options: TArray<string>;
     SessionId: string;
+    // --- v3.2.0 (protocol 4 event path) ---
+    RequestId: string;
+    RequestedSchemaJson: string;  // the requested form schema ('' = none)
+    Mode: string;                 // 'form' or 'url' ('' when omitted)
+    ElicitationSource: string;
+    Url: string;
+    MetaJson: string;
   end;
+  // Action is 'accept', 'decline' or 'cancel' (see the ElicitationAction*
+  // constants). When Action is empty, Result is used as the action if it is
+  // one of these words; anything else cancels.
   TElicitationResponse = record
     Result: string;
+    // --- v3.2.0 ---
+    Action: string;
+    ContentJson: string;  // submitted values as a JSON object (accept only)
+    MetaJson: string;
   end;
+{$IFDEF FPC}
+  TElicitationHandler = function(const Request: TElicitationRequest): TElicitationResponse of object;
+{$ELSE}
   TElicitationHandler = reference to function(const Request: TElicitationRequest): TElicitationResponse;
+{$ENDIF}
 
-  // Command definition
+  // A slash command run (command.execute).
+  TCommandContext = record
+    SessionId: string;
+    Command: string;      // the full command text, for example '/deploy prod'
+    CommandName: string;
+    Args: string;
+  end;
+  // Raise an exception to report a failure to the runtime.
+{$IFDEF FPC}
+  TCommandHandler = procedure(const Context: TCommandContext) of object;
+{$ELSE}
+  TCommandHandler = reference to procedure(const Context: TCommandContext);
+{$ENDIF}
+
+  // Command definition (sent as interaction.commands). Handler answers
+  // command.execute; commands without a handler are answered
+  // 'Unknown command: <name>'.
   TCommandDefinition = record
     Name: string;
     Description: string;
+    Handler: TCommandHandler;
   end;
 
-  // Image options
-  TImageOptions = record
-    Size: string;
-    Quality: string;
-    Style: string;
+  // Exit plan mode (exitPlanMode.request).
+  TExitPlanModeRequest = record
+    SessionId: string;
+    Summary: string;
+    PlanContent: string;
+    Actions: TArray<string>;
+    RecommendedAction: string;
+    RequestId: string;
   end;
+  TExitPlanModeResult = record
+    Approved: Boolean;
+    SelectedAction: string;  // '' = not sent
+    Feedback: string;        // '' = not sent
+  end;
+{$IFDEF FPC}
+  TExitPlanModeHandler = function(const Request: TExitPlanModeRequest): TExitPlanModeResult of object;
+{$ELSE}
+  TExitPlanModeHandler = reference to function(const Request: TExitPlanModeRequest): TExitPlanModeResult;
+{$ENDIF}
 
   // Message options
   TMessageOptions = record
@@ -310,8 +492,12 @@ type
     TokenType: string;
     ExpiresIn: Integer; // seconds; 0 = not reported
   end;
+{$IFDEF FPC}
+  TGitHubTokenProvider = function(const Request: TGitHubTokenRequest): TGitHubTokenResult of object;
+{$ELSE}
   TGitHubTokenProvider = reference to function(
     const Request: TGitHubTokenRequest): TGitHubTokenResult;
+{$ENDIF}
 
   // Shell authentication prompts (shellAuthentication.request).
   TShellAuthenticationRequest = record
@@ -327,8 +513,13 @@ type
     Accepted: Boolean; // False replies {"action":"cancel"}
     Value: string;
   end;
+{$IFDEF FPC}
+  TShellAuthenticationHandler = function(
+    const Request: TShellAuthenticationRequest): TShellAuthenticationResponse of object;
+{$ELSE}
   TShellAuthenticationHandler = reference to function(
     const Request: TShellAuthenticationRequest): TShellAuthenticationResponse;
+{$ENDIF}
 
   // Memory store callback (memoryStore.store).
   TStoredMemory = record
@@ -338,17 +529,28 @@ type
     CitationsJson: string;
     Reason: string;
   end;
+{$IFDEF FPC}
+  TMemoryStoreHandler = procedure(const Memory: TStoredMemory) of object;
+{$ELSE}
   TMemoryStoreHandler = reference to procedure(const Memory: TStoredMemory);
+{$ENDIF}
 
   // Network callbacks (network.setProvider). Return '' to decline.
-  TProxyResolver = reference to function(const Url: string): string;
-  TNegotiateAuthenticator = reference to function(const Spn: string): string;
   TBasicCredentials = record
     Username: string;
     Password: string;
   end;
+{$IFDEF FPC}
+  TProxyResolver = function(const Url: string): string of object;
+  TNegotiateAuthenticator = function(const Spn: string): string of object;
+  TBasicAuthenticator = function(const Proxy, Realm: string;
+    PreviousRejected: Boolean): TBasicCredentials of object;
+{$ELSE}
+  TProxyResolver = reference to function(const Url: string): string;
+  TNegotiateAuthenticator = reference to function(const Spn: string): string;
   TBasicAuthenticator = reference to function(const Proxy, Realm: string;
     PreviousRejected: Boolean): TBasicCredentials;
+{$ENDIF}
   TNetworkOptions = record
     Scope: string; // 'connection' or 'runtime'
     ResolveProxy: TProxyResolver;
@@ -484,17 +686,28 @@ type
   TProviderTokenArgs = record
     SessionId: string;
   end;
-  TBearerTokenProvider = reference to function(const Args: TProviderTokenArgs): string;
 
-  // MCP OAuth host token handler: supply an OAuth token for an MCP server.
+  // MCP OAuth host token handler: supply an OAuth token for an MCP server
+  // (mcp.oauth_required); return '' to cancel.
   TMcpAuthRequest = record
     SessionId: string;
     ServerUrl: string;
+    // --- v3.2.0 ---
+    RequestId: string;
+    ServerName: string;
+    Reason: string;  // 'initial', 'refresh', 'reauth' or 'upscope'
   end;
+{$IFDEF FPC}
+  TBearerTokenProvider = function(const Args: TProviderTokenArgs): string of object;
+  TMcpAuthHandler = function(const Request: TMcpAuthRequest): string of object;
+  // HTTP request handler: intercept/mutate outbound LLM inference requests.
+  TCopilotRequestHandler = function(const Request: TJSONObject): TJSONObject of object;
+{$ELSE}
+  TBearerTokenProvider = reference to function(const Args: TProviderTokenArgs): string;
   TMcpAuthHandler = reference to function(const Request: TMcpAuthRequest): string;
-
   // HTTP request handler: intercept/mutate outbound LLM inference requests.
   TCopilotRequestHandler = reference to function(const Request: TJSONObject): TJSONObject;
+{$ENDIF}
 
   // Per-session AI-credit spending limits (SessionLimitsConfig).
   TSessionLimitsConfig = record
@@ -506,11 +719,92 @@ type
     Enabled: Boolean;
   end;
 
+  // --- v3.2.0 types (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5) ---
+
+  // Extension discovery sources (root key extensionSources). Only the
+  // members that are set are sent; nothing is sent when all are obUnset.
+  TExtensionSources = record
+    User: TOptionalBool;
+    Project: TOptionalBool;
+    Plugins: TOptionalBool;
+  end;
+
+  // Host policy pre-check (hostPolicy.preCheck, experimental).
+  THostPolicyPreCheckRequest = record
+    SessionId: string;
+    RequestId: string;
+    // Same shapes as the permission.requested fields, as JSON text.
+    PermissionRequestJson: string;
+    PromptRequestJson: string;
+    AgentMode: string;
+    PolicyRevision: Int64;
+  end;
+  // hpDefer hands the request to the normal Assisted Permissions flow.
+  THostPolicyDecision = (hpDefer, hpApprove);
+  THostPolicyPreCheckResult = record
+    Decision: THostPolicyDecision;
+    PolicyRevision: Int64;
+  end;
+{$IFDEF FPC}
+  THostPolicyPreCheckHandler = function(
+    const Request: THostPolicyPreCheckRequest): THostPolicyPreCheckResult of object;
+{$ELSE}
+  THostPolicyPreCheckHandler = reference to function(
+    const Request: THostPolicyPreCheckRequest): THostPolicyPreCheckResult;
+{$ENDIF}
+  // TSessionConfig.HostPolicyPreCheck: supplied when OnRequest is assigned.
+  // PolicyRevision is 0 to 2^53 - 1.
+  THostPolicyPreCheckOptions = record
+    PolicyRevision: Int64;
+    OnRequest: THostPolicyPreCheckHandler;
+  end;
+
+  // Result of TCopilotSession.GetPermissionCapabilities
+  // (session.permissions.getCapabilities).
+  TPermissionsCapabilities = record
+    AssistedApproval: Boolean;
+    BypassPermissions: Boolean;
+    HostPolicyPreCheck: TOptionalBool;  // obUnset when not reported
+  end;
+
+  // Options of TCopilotClient.ListCommands (commands.list).
+  TCommandCatalogOptions = record
+    IncludeUnavailable: TOptionalBool;
+    ForgeAgentEnabled: TOptionalBool;
+  end;
+
+  // One runtime command (SlashCommandInfo). RawJson holds the whole object,
+  // including stopsQueueProcessing, availableAtSessionStart, cliArgsJson,
+  // skillName and pluginName.
+  TSlashCommandInfo = record
+    Name: string;
+    Description: string;
+    Kind: string;  // runtime built-in, skill-backed or client-owned
+    AllowDuringAgentExecution: Boolean;
+    DisplayName: string;
+    Source: string;
+    Aliases: TArray<string>;
+    InputJson: string;  // the input hint object ('' when absent)
+    Experimental: Boolean;
+    Schedulable: Boolean;
+    RawJson: string;
+  end;
+
+  // Data of a tool.execution_progress event.
+  TToolProgressEventData = record
+    ToolCallId: string;
+    ProgressMessage: string;
+  end;
+
   // Session configuration
   TSessionConfig = record
     Model: string;
     Streaming: Boolean;
+    // Custom tools; tools with a Handler are declared with hasHandler and
+    // answered from external_tool.requested events.
     Tools: TArray<TTool>;
+    // Setting it sends permissions.request: the runtime sends permission
+    // requests (and allows custom tools) only when a handler answers them.
     OnPermissionRequest: TPermissionHandler;
     OnUserInputRequest: TUserInputHandler;
     OnElicitationRequest: TElicitationHandler;
@@ -589,6 +883,18 @@ type
     CapiEnabled: TOptionalBool;
     OnShellAuthenticationRequest: TShellAuthenticationHandler;
     StoreMemory: TMemoryStoreHandler;
+    // --- v3.2.0 session options ---
+    // Extension discovery sources (root key extensionSources).
+    ExtensionSources: TExtensionSources;
+    // Host-trusted standalone extension modules (root key extensionPaths).
+    // Sent when not empty, or when ExtensionPathsSet is True (an explicitly
+    // empty list removes previously supplied entries on resume).
+    ExtensionPaths: TArray<string>;
+    ExtensionPathsSet: Boolean;
+    // Host policy pre-check (experimental); never sent in the payload.
+    HostPolicyPreCheck: THostPolicyPreCheckOptions;
+    // Answers exitPlanMode.request (sends requestExitPlanMode).
+    OnExitPlanModeRequest: TExitPlanModeHandler;
   end;
 
   // Resume session config
@@ -654,6 +960,8 @@ type
 
   // Client options
   TCopilotClientOptions = record
+    // CLI to spawn; '' uses the COPILOT_CLI_PATH environment variable, then
+    // 'copilot' on PATH. A '.js' entry point runs through node.
     CliPath: string;
     CliUrl: string;
     LogLevel: string;
@@ -675,12 +983,25 @@ type
   end;
 
   // Unsubscribe token
+{$IFDEF FPC}
+  TUnsubscribeProc = procedure of object;
+{$ELSE}
   TUnsubscribeProc = reference to procedure;
+{$ENDIF}
 
 const
   // Tool "defer" loading policy (ToolDefer): eager pre-load or lazy search.
   ToolDeferAuto = 'auto';   // lazy: discovered on demand
   ToolDeferNever = 'never'; // eager: always pre-loaded
+
+  // MCP server tool deferral (TMCPServerConfig.DeferTools).
+  McpDeferToolsAuto = 'auto';
+  McpDeferToolsNever = 'never';
+
+  // Elicitation actions (TElicitationResponse.Action).
+  ElicitationActionAccept = 'accept';
+  ElicitationActionDecline = 'decline';
+  ElicitationActionCancel = 'cancel';
 
   // System-message section identifiers (used with system_message overrides).
   // 'preamble' targets the identity preamble; 'preserve' shields a section
@@ -731,12 +1052,19 @@ const
   // Streamed shell output event (replaces tool.execution_partial_result).
   EventToolShellOutput = 'tool.shell_output';
 
+  // Tool progress event (data: toolCallId, progressMessage).
+  EventToolExecutionProgress = 'tool.execution_progress';
+
   // Permission-mode refusal reason (TPermissionModeResult.Reason).
   PermissionModeReasonManagedPolicy = 'managed_policy';
 
   // Helper functions for tool results
   function ToolSuccess(const Text: string): TToolResultObject;
   function ToolFailure(const ErrorMsg: string): TToolResultObject;
+
+  // Protocol 4 permission result kind sent for a decision ('' for
+  // pdNoResult, which sends no answer).
+  function PermissionDecisionKind(Decision: TPermissionDecision): string;
 
 implementation
 
@@ -750,6 +1078,33 @@ function ToolFailure(const ErrorMsg: string): TToolResultObject;
 begin
   Result.Content := ErrorMsg;
   Result.IsError := True;
+end;
+
+function PermissionDecisionKind(Decision: TPermissionDecision): string;
+begin
+  case Decision of
+    pdApproved, pdApproveOnce: Result := 'approve-once';
+    pdApproveForSession: Result := 'approve-for-session';
+    pdApproveForLocation: Result := 'approve-for-location';
+    pdUserNotAvailable: Result := 'user-not-available';
+    pdNoResult: Result := '';
+  else
+    // pdDeniedByUser, pdDeniedByPolicy, pdReject: the runtime fails tools
+    // answered with a legacy denial kind.
+    Result := 'reject';
+  end;
+end;
+
+{ TToolInvocation }
+
+procedure TToolInvocation.ReportProgress(const Message: string);
+begin
+  if Assigned(ProgressReporter) then
+  try
+    ProgressReporter.Report(Message);
+  except
+    // Progress is best effort and never fails the tool call.
+  end;
 end;
 
 end.

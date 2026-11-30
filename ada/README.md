@@ -87,6 +87,151 @@ begin
 end Quick_Start;
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+New in v3.2.0 (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5). Custom
+tools, permission requests, elicitations and slash commands now follow the
+SDK protocol 4 event path (see [Custom Tools](#custom-tools) and
+[Permission Handling](#permission-handling)). The examples assume
+`use Copilot.Types; use Copilot.Client; use Copilot.Session;
+use Copilot.Tools;`.
+
+### Tool progress (experimental)
+
+A tool handler can report progress while it runs:
+`Report_Progress (Invocation, Message)` sends `session.tools.reportProgress`
+with the call's session id and `external_tool.requested` request id, and the
+runtime turns each report into a `tool.execution_progress` event
+(`Tool_Progress (Event)` decodes its `Tool_Call_Id` and `Progress_Message`).
+Reporting is best effort: errors, including runtimes without the method (CLI
+1.0.113 answers method-not-found), are ignored and never fail the tool call.
+Calls made after the handler returned, after the session was detached or
+after the client stopped do nothing. `Tool_Handler` functions, which receive
+no invocation, can call `Report_Progress (Message)` (or read
+`Current_Tool_Invocation`) for the call whose handler is running.
+
+```ada
+function Index_Repo
+  (Args_Json : String; Invocation : Tool_Invocation) return String is
+begin
+   Report_Progress (Invocation, "scanning files");
+   --  ...
+   Report_Progress (Invocation, "building the index");
+   return "indexed 42 files";
+end Index_Repo;
+
+--  ...
+Cfg.Tool_Handlers.Append
+  (Tool_Handler_Binding'(Name               => +"index_repo",
+                         Handler            => null,
+                         Invocation_Handler => Index_Repo'Access));
+```
+
+### MCP tool deferral
+
+MCP server objects (local/stdio and remote http/sse) accept `deferTools`:
+`"never"` keeps the server's tools in the model's initial tool list even when
+tool search is enabled, `"auto"` lets the runtime defer them behind tool
+search, and leaving it out uses the runtime default.
+`With_Defer_Tools (Server_Json, Defer_Tools)` sets it (`Mcp_Defer_Tools_Auto`
+or `Mcp_Defer_Tools_Never`) on a server object:
+
+```ada
+Cfg.Mcp_Servers_Json :=
+  +("{""github"":"
+    & With_Defer_Tools
+        ("{""type"":""http"",""url"":""https://api.githubcopilot.com/mcp/"","
+         & """tools"":[""*""]}",
+         Mcp_Defer_Tools_Never)
+    & "}");
+```
+
+### Extension sources and host extension paths
+
+`Session_Config.Extension_Sources` (`User`, `Project` and `Plugins`, each a
+`Tri_Bool`) selects extension discovery sources and is sent as the root key
+`extensionSources` with only the members that are set: `(Plugins => No,
+others => Unset)` excludes plugin extension processes.
+`Extension_Paths_Json` is a JSON array of standalone `extension.mjs`,
+`extension.cjs` or `extension.js` modules trusted by the host (root key
+`extensionPaths`): `""` leaves it out, while `"[]"` is sent, and on resume an
+empty list removes previously supplied entries. Neither option enables
+extensions or grants trust; relative paths resolve against the session working
+directory; warm resumes cannot change source overrides; both require a
+supporting runtime. Both apply to `Create_Session` and `Resume_Session`.
+
+```ada
+Cfg.Extension_Sources    := (Plugins => No, others => Unset);
+Cfg.Extension_Paths_Json := +"[""tools/extension.mjs""]";
+```
+
+### Host policy pre-check (experimental)
+
+`Session_Config.Host_Policy_Pre_Check` (`Policy_Revision` from 0 to 2^53 - 1
+and `On_Request`) registers a non-prompting callback that the runtime may call
+(`hostPolicy.preCheck`) before the Assisted Permissions judge for eligible
+path, read and custom-tool requests. After `Create_Session` or
+`Resume_Session` the SDK calls `session.permissions.getCapabilities` and, only
+when the runtime reports `hostPolicyPreCheck = true`, declares the callback
+with `session.permissions.configure`; errors of these calls propagate like any
+session creation error. The callback must decide without prompting and
+without side effects: `Host_Policy_Approve` lets the request proceed and
+`Host_Policy_Defer` hands it to the normal Assisted Permissions flow; return
+the policy revision you decided with. The option is never sent in the
+session payload: supply it again on resume. Unsupported and remote runtimes
+ignore it, and requests for sessions without a callback are answered with
+JSON-RPC error -32600 `Host policy pre-check owner is unavailable`.
+`Configure_Host_Policy_Pre_Check (Sess, Options)` declares a new revision on a
+live session; `Get_Permission_Capabilities (Sess)` and
+`Configure_Permissions (Sess, Params_Json)` wrap the two RPCs.
+
+```ada
+--  Approve reads under host policy; defer everything else.
+function Pre_Check
+  (Req : Host_Policy_Pre_Check_Request) return Host_Policy_Pre_Check_Result
+is
+   Kind : constant String :=
+     Copilot.Wire.String_Member (To_String (Req.Permission_Request_Json), "kind");
+begin
+   return (Decision        => (if Kind = "read" then Host_Policy_Approve
+                               else Host_Policy_Defer),
+           Policy_Revision => Req.Policy_Revision);
+end Pre_Check;
+
+--  ...
+Cfg.Host_Policy_Pre_Check := (Policy_Revision => 3, On_Request => Pre_Check'Access);
+```
+
+### Runtime command catalog (experimental)
+
+`List_Commands (Client, Options)` returns the runtime's slash command catalog
+(`commands.list`). Each `Slash_Command_Info` has `Name`, `Description`, `Kind`
+(runtime built-in, skill-backed or client-owned),
+`Allow_During_Agent_Execution`, the optional `Display_Name`, `Source`,
+`Aliases_Json`, `Input_Json`, `Experimental` and `Schedulable`, and the whole
+object in `Raw_Json`. `Include_Unavailable => Yes` also lists commands that
+are not available now. This is the server-scoped catalog, not the session's
+own commands.
+
+```ada
+for Command of List_Commands (Client, (Include_Unavailable => Yes, others => Unset)) loop
+   Put_Line (To_String (Command.Name) & ": " & To_String (Command.Description));
+end loop;
+```
+
+### Context board consolidation prompt (experimental)
+
+`Get_Context_Board_Consolidation_Prompt (Client)` returns the runtime-owned
+instructions for an agent that consolidates a session context board
+(`contextBoard.getConsolidationPrompt`).
+
+### Event `occurredAt`
+
+`Session_Event.Occurred_At` holds the event's `occurredAt` (ISO 8601) when the
+runtime sends it. For copies recorded later, such as a sub-agent's event
+forwarded to its parent, `Timestamp` is when the copy was recorded and
+`Occurred_At` is when the event originally happened.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client calls
@@ -434,9 +579,12 @@ JSON-RPC errors (including `session.abort`, `session.delete` and
   spawns the Copilot CLI over stdio (`CLI_Url` TCP connections are still not
   implemented).
 - Server-to-client callbacks are answered only while the SDK is reading from
-  the CLI (`Send_Request`, `Send_And_Wait`, `Read_Notification`); there is no
-  background reader task. Callback registrations are process-wide, so use one
-  `Copilot_Client` per process when you rely on network callbacks.
+  the CLI (`Send_Request`, `Send_And_Wait`, `Read_Notification`), and session
+  events (custom tools, permissions, elicitation, commands, observers) are
+  dispatched only inside `Send_And_Wait`; there is no background reader task.
+  Handlers run on the caller's thread and may call session RPCs. Callback
+  registrations are process-wide, so use one `Copilot_Client` per process
+  when you rely on network callbacks.
 - Shell authentication prompts are answered synchronously, so
   `shellAuthentication.cancel` is acknowledged without further action.
 - The CLI's stderr is a separate pipe that the SDK does not drain; keep the
@@ -444,33 +592,70 @@ JSON-RPC errors (including `session.abort`, `session.delete` and
 
 ## Custom Tools
 
-Define tools that the Copilot agent can call during a session:
+Declare tools in `Session_Config.Tools_Json` and bind their handlers in
+`Session_Config.Tool_Handlers` before creating the session; tools with a
+handler are declared with `hasHandler`. The runtime announces every call as an
+`external_tool.requested` session event. The SDK runs the handler while
+`Send_And_Wait` reads events and answers with
+`session.tools.handlePendingToolCall`: the returned text is the result, and an
+exception raised by the handler is sent as the error. Calls for tools this
+session has no handler for are left to the client that owns them. Also set a
+permission handler (see [Permission Handling](#permission-handling)): the
+runtime asks for permission before it runs a custom tool and denies the tool
+when no handler can answer.
 
 ```ada
 with Copilot.Tools; use Copilot.Tools;
 
---  Define a tool handler.
+--  Handlers are library-level functions.
 function Get_Weather (Args_Json : String) return String is
 begin
-   return "{""city"":""Seattle"",""temp"":""72F"",""condition"":""sunny""}";
+   return "Seattle: 72F, sunny";
 end Get_Weather;
 
---  Build the tool definition.
+--  Declare the tool and bind its handler.
 declare
    Params : Param_List;
-   Def    : Tool_Definition;
+   Defs   : Tool_List;
+   Cfg    : Session_Config := Default_Session_Config;
 begin
    Params.Append (String_Param ("city", "City name"));
-   Def := Define_Tool ("get_weather", "Get weather for a city", Params);
+   Defs.Append (Define_Tool ("get_weather", "Get weather for a city", Params));
+   Cfg.Tools_Json := +Tools_To_Json (Defs);
+   Cfg.Tool_Handlers.Append
+     (Tool_Handler_Binding'(Name               => +"get_weather",
+                            Handler            => Get_Weather'Access,
+                            Invocation_Handler => null));
+   Cfg.On_Permission_Request := My_Permission_Handler'Access;
+   Sess := Create_Session (Client, Cfg);
 end;
-
---  Register the handler on a session.
-Register_Tool (Sess, "get_weather", Get_Weather'Access);
 ```
+
+`Register_Tool (Sess, Name, Handler)` binds (or replaces) a handler on a live
+session. A `Tool_Invocation_Handler` (`Invocation_Handler` above, or
+`Register_Tool_With_Invocation`) also receives the call's `Tool_Invocation`:
+`Session_Id`, `Tool_Call_Id`, `Tool_Name`, `Arguments_Json`, `Request_Id`,
+`Working_Directory`, `Traceparent` and `Tracestate`, and can report progress
+(see [Tool progress](#tool-progress-experimental)).
 
 ## Permission Handling
 
-Register a handler to approve or deny permission requests from the agent:
+The runtime sends permission requests only to sessions created (or resumed)
+with a permission handler: set `Session_Config.On_Permission_Request` or
+`On_Permission_Decision`, which sends `permissions.request: true`. Requests
+arrive as `permission.requested` session events and are answered with
+`session.permissions.handlePendingPermissionRequest` while `Send_And_Wait`
+reads events. Requests already resolved by a hook (`resolvedByHook`) are not
+answered.
+
+A `Permission_Handler` keeps the legacy result kinds, which are mapped to
+protocol 4 decisions on the wire: `Approved` is sent as `approve-once`, and
+`Denied_By_User` and `Denied_By_Policy` are sent as `reject` (the runtime
+fails tools answered with a legacy denial kind). `Req.Kind` is a coarse
+classification of the wire kind: `read` is `Read`; `write` and `memory` are
+`Write`; `shell`, `custom-tool`, `mcp` and `hook` are `Execute`; `url` is
+`Network`; any other kind is `Admin`. `Req.Resource` is the path, file name,
+command, URL or tool name of the request.
 
 ```ada
 function My_Permission_Handler
@@ -484,8 +669,69 @@ begin
    end if;
 end My_Permission_Handler;
 
-Register_Permission_Handler (Sess, My_Permission_Handler'Access);
+Cfg.On_Permission_Request := My_Permission_Handler'Access;
 ```
+
+For every protocol 4 decision, set a `Permission_Decision_Handler`
+(`Cfg.On_Permission_Decision`, which wins when both are set). It receives a
+`Permission_Request_Details` (the wire `Kind`, such as `"custom-tool"`,
+`Tool_Name`, `Tool_Call_Id`, `Request_Json` with the kind-specific fields,
+`Prompt_Request_Json`, `Agent_Mode`, `Permission_Mode`, ...) and returns a
+`Permission_Decision`: `Approve_Once`, `Approve_For_Session`,
+`Approve_For_Location`, `Reject` (with optional `Feedback`),
+`User_Not_Available`, or `No_Result` to send no answer and leave the request
+to another client. A handler that raises an exception is answered
+`user-not-available`.
+
+```ada
+function Decide (Req : Permission_Request_Details) return Permission_Decision is
+begin
+   if To_String (Req.Kind) = "custom-tool" then
+      return (Kind => Approve_Once, Feedback => Null_UString);
+   end if;
+   return (Kind => Reject, Feedback => +"Only custom tools are allowed");
+end Decide;
+
+Cfg.On_Permission_Decision := Decide'Access;
+```
+
+`Register_Permission_Handler` and `Register_Permission_Decision_Handler`
+replace the handler of a live session (each clears the other).
+
+## Elicitation, Slash Commands and Event Observers
+
+- **Elicitation.** Set `Session_Config.On_Elicitation_Request` (sends
+  `requestElicitation`). The handler receives an `Elicitation_Request`
+  (`Message`, `Requested_Schema_Json`, `Mode`, `Url`, ...) from the
+  `elicitation.requested` event and returns an `Elicitation_Result`
+  (`Action` = `Elicitation_Accept`, `Elicitation_Decline` or
+  `Elicitation_Cancel`, optional `Content_Json` and `Meta_Json`), sent with
+  `session.ui.handlePendingElicitation`. A raising handler is answered
+  `cancel`. `Register_Elicitation_Handler` replaces it on a live session.
+- **Slash commands.** Add `Command_Binding` values (`Name`, `Description`,
+  `Handler`) to `Session_Config.Command_Handlers`; they are declared as
+  `interaction.commands` unless `Commands_Json` is set. A `command.execute`
+  event runs the handler with a `Command_Context` and is answered with
+  `session.commands.handlePendingCommand`; a raising handler reports its
+  message as the error, and unknown commands are answered
+  `Unknown command: <name>`. `Register_Command` binds a handler on a live
+  session.
+- **MCP OAuth.** `Session_Config.On_Mcp_Auth_Request` answers
+  `mcp.oauth_required` events through `session.mcp.oauth.handlePendingRequest`:
+  a non-empty token is sent as `{"kind":"token"}`, an empty one cancels. The
+  runtime delegates MCP OAuth only to a registered consumer, so
+  `Create_Session` and `Resume_Session` call
+  `session.eventLog.registerInterest` for `mcp.oauth_required` when the
+  handler is set (`Register_Event_Interest (Sess, Event_Type)` does it on a
+  live session).
+- **Exit plan mode.** `Session_Config.On_Exit_Plan_Mode_Request` (sends
+  `requestExitPlanMode`) answers `exitPlanMode.request`;
+  `Register_Exit_Plan_Mode_Handler` replaces it on a live session.
+- **Event observers.** `Register_Event_Handler (Sess, Handler)` calls a
+  `Session_Event_Handler` for every event of the session as `Send_And_Wait`
+  reads it (exceptions it raises are ignored). `Session_Event` carries `Id`,
+  `Timestamp`, `Occurred_At`, `Parent_Id`, `Agent_Id`, `Ephemeral`,
+  `Event_Type`, `Content` and the whole event in `Raw_Json`.
 
 ## User Input Handling
 
@@ -627,13 +873,15 @@ end;
 | `Extension_Approvals_List (Client, Session_Id)` | List plugin extension approvals |
 | `Extension_Approvals_Revoke (Client, Extension_Name, Installation_Key, Session_Id)` | Revoke a plugin extension approval |
 | `Last_Policy_Helper_Failure (Client)` | Policy Helper failure of the last failed create/resume |
+| `List_Commands (Client, Options)` | Runtime command catalog (`commands.list`, experimental) |
+| `Get_Context_Board_Consolidation_Prompt (Client)` | Context board consolidation prompt (experimental) |
 
 ### Copilot_Session
 
 | Method | Description |
 |---|---|
 | `Send (Session, Options)` | Send a message (non-blocking) |
-| `Send_And_Wait (Session, Options, Timeout)` | Send and wait for idle |
+| `Send_And_Wait (Session, Options, Timeout)` | Send, dispatch events and wait for idle |
 | `Get_Messages (Session)` | Get session history |
 | `Abort_Turn (Session)` | Abort current processing |
 | `Destroy (Session)` | Detach from the session and release its callbacks |
@@ -641,10 +889,23 @@ end;
 | `Switch_Auto_Tier (Session, Tier)` | Request an Auto routing tier |
 | `Recheck_Policy_Helper (Session)` | Re-run the enterprise Policy Helper |
 | `Set_Permission_Mode (Session, Mode)` | Change the permission mode |
+| `Get_Permission_Capabilities (Session)` | `session.permissions.getCapabilities` |
+| `Configure_Permissions (Session, Params_Json)` | `session.permissions.configure` |
+| `Configure_Host_Policy_Pre_Check (Session, Options)` | Declare the host policy pre-check (experimental) |
+| `Register_Event_Interest (Session, Event_Type)` | `session.eventLog.registerInterest` (returns the handle) |
 | `Shell_Output (Event)` | Decode a `tool.shell_output` event |
-| `Register_Tool (Session, Name, Handler)` | Register a tool handler |
-| `Register_Permission_Handler (Session, H)` | Register permission handler |
+| `Tool_Progress (Event)` | Decode a `tool.execution_progress` event |
+| `Report_Progress (Invocation, Message)` | Report tool progress (experimental, best effort) |
+| `Report_Progress (Message)` / `Current_Tool_Invocation` | Progress and invocation of the running tool handler |
+| `Register_Tool (Session, Name, Handler)` | Bind a tool handler |
+| `Register_Tool_With_Invocation (Session, Name, Handler)` | Bind a tool handler that receives its invocation |
+| `Register_Permission_Handler (Session, H)` | Replace the permission handler (legacy result kinds) |
+| `Register_Permission_Decision_Handler (Session, H)` | Replace the permission handler (protocol 4 decisions) |
+| `Register_Elicitation_Handler (Session, H)` | Replace the elicitation handler |
+| `Register_Command (Session, Name, H)` | Bind a slash command handler |
+| `Register_Event_Handler (Session, H)` | Observe the session's events |
 | `Register_User_Input_Handler (Session, H)` | Replace the user input (ask_user) handler |
+| `Register_Exit_Plan_Mode_Handler (Session, H)` | Replace the exit-plan-mode handler |
 | `Session_Id (Session)` | Get session ID |
 | `Workspace_Path (Session)` | Get workspace path |
 | `Is_Active (Session)` | Check if session is active |
@@ -676,6 +937,15 @@ end;
 | `Streaming` | `Boolean` | `True` | Enable streaming |
 | `Workspace_Path` | `UString` | `""` | Workspace directory |
 | `Session_Idle_Timeout` | `Natural` | `0` | Idle timeout (seconds) |
+| `Tool_Handlers` | `Tool_Handler_List` | empty | Custom tool handlers (sends `hasHandler`) |
+| `On_Permission_Request` | `Permission_Handler` | `null` | Permission handler, legacy result kinds |
+| `On_Permission_Decision` | `Permission_Decision_Handler` | `null` | Permission handler, protocol 4 decisions |
+| `On_Elicitation_Request` | `Elicitation_Handler` | `null` | Elicitation handler |
+| `Command_Handlers` | `Command_Binding_List` | empty | Slash command handlers |
+| `On_Exit_Plan_Mode_Request` | `Exit_Plan_Mode_Handler` | `null` | Exit-plan-mode handler |
+| `Extension_Sources` | `Extension_Sources_Config` | all `Unset` | `extensionSources` |
+| `Extension_Paths_Json` | `UString` | `""` | `extensionPaths` (JSON array) |
+| `Host_Policy_Pre_Check` | `Host_Policy_Pre_Check_Options` | no handler | Host policy pre-check (experimental) |
 
 ## Connection Mode
 
@@ -907,6 +1177,13 @@ cd ada/tests
 gnatmake test_client.adb -I../src -aI../src
 ./test_client
 ```
+
+The unit tests drive the event dispatch over a scripted transport; the
+client-level payload tests also need `node` on `PATH` (they are skipped
+without it). The program exits with status 1 when a test fails.
+
+The real-CLI conformance client is described in
+[conformance/README.md](conformance/README.md).
 
 ## License
 

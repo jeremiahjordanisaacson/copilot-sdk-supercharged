@@ -23,10 +23,20 @@ unit Copilot.SessionParams;
   - a legacy single "provider" becomes the named provider "default";
   - mcp.envValueMode is "direct" whenever MCP servers are sent. }
 
+{$IFDEF FPC}
+  {$MODE DELPHIUNICODE}
+  {$H+}
+{$ENDIF}
+
 interface
 
 uses
-  System.SysUtils, System.JSON;
+{$IFDEF FPC}
+  SysUtils,
+{$ELSE}
+  System.SysUtils, System.JSON,
+{$ENDIF}
+  Copilot.JsonCompat;
 
 // Convert a flat session payload into the SDK protocol 4 grouped payload.
 // Returns a new object owned by the caller. IsResume applies the
@@ -46,7 +56,7 @@ const
     '|configDirectory|enableConfigDiscovery|systemMessage|diagnostics' +
     '|lifecycleDiagnostics|cloud|traceparent|tracestate|suppressResumeEvent' +
     '|continuePendingWork|allowTranscriptRecovery' +
-    '|requestedEnvironmentVariables|';
+    '|requestedEnvironmentVariables|extensionSources|extensionPaths|';
 
   // Flat wire key => group.member (docs/v2-breaking-changes.md).
   GROUP_TABLE =

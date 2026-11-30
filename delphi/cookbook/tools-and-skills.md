@@ -72,14 +72,39 @@ begin
   Config := Default(TSessionConfig);
   Config.Tools := [TimeTool, ReadFileTool, CalcTool];
   Config.Streaming := True;
+  // Custom tools run only when a permission handler approves them.
   Config.OnPermissionRequest :=
     function(const Req: TPermissionRequest): TPermissionResult
     begin
-      Result.Decision := pdApproved;
+      Result := Default(TPermissionResult);
+      Result.Decision := pdApproveOnce;
     end;
 
   Session := Client.CreateSession(Config);
 end;
+```
+
+The CLI sends each call of a registered tool as an `external_tool.requested`
+session event; the SDK runs the tool's handler on a worker thread and answers
+with `session.tools.handlePendingToolCall`. Keep the client running (wait for
+`session.idle`) until the turn ends.
+
+## Reporting Tool Progress
+
+`Inv.ReportProgress` (experimental) sends a progress message that the runtime
+shows as a `tool.execution_progress` event. It is best effort: it never raises
+and does nothing once the handler returned.
+
+```pascal
+SlowTool := DefineTool('index_repo', 'Indexes the repository', nil,
+  function(const Args: TJSONObject;
+    const Inv: TToolInvocation): TToolResultObject
+  begin
+    Inv.ReportProgress('scanning files');
+    // ... long work ...
+    Inv.ReportProgress('writing the index');
+    Result := ToolSuccess('done');
+  end);
 ```
 
 ## Registering Skill Directories
@@ -153,8 +178,8 @@ begin
       const Inv: TToolInvocation): TToolResultObject
     begin
       var Url := Args.GetValue<string>('url', '');
-      // Note: Tool handlers are called synchronously by the SDK.
-      // For truly async operations, the handler blocks until complete.
+      // Tool handlers run on a worker thread, so blocking I/O here does not
+      // stall the connection.
       try
         var Http := THTTPClient.Create;
         try

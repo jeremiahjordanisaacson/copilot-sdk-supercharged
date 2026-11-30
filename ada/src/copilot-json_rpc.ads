@@ -22,13 +22,24 @@ package Copilot.JSON_RPC is
    --  Handler for server-to-client requests (callbacks such as
    --  gitHubToken.getToken, hooks.invoke or memoryStore.store).  Set
    --  Handled to False for unknown methods; set Error to a non-empty message
-   --  to answer with a JSON-RPC error.
+   --  to answer with a JSON-RPC error (code -32603, or the code given with
+   --  Coded_Error).
    type Server_Request_Handler is access procedure
      (Method  : String;
       Params  : String;
       Result  : out Unbounded_String;
       Error   : out Unbounded_String;
       Handled : out Boolean);
+
+   --  JSON-RPC error codes used when answering server-to-client requests.
+   Error_Code_Invalid_Request : constant := -32600;
+   Error_Code_Internal        : constant := -32603;
+
+   --  Error value for a Server_Request_Handler that answers with a specific
+   --  JSON-RPC error code instead of -32603.
+   function Coded_Error
+     (Code    : Integer;
+      Message : String) return Unbounded_String;
 
    --  Create a connection from two OS-level file descriptors.
    function Create

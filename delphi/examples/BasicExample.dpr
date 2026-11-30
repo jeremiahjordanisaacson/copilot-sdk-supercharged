@@ -7,7 +7,7 @@ program BasicExample;
 {$APPTYPE CONSOLE}
 
 uses
-  System.SysUtils, System.JSON,
+  System.SysUtils, System.SyncObjs, System.JSON,
   Copilot.Client, Copilot.Session, Copilot.Types, Copilot.DefineTool;
 
 var
@@ -15,9 +15,10 @@ var
   Session: TCopilotSession;
   Config: TSessionConfig;
   MsgOpts: TMessageOptions;
-  Response: TJSONValue;
   TimeTool: TTool;
+  TurnEnded: TEvent;
 begin
+  TurnEnded := TEvent.Create(nil, True, False, '');
   try
     // Define a simple tool
     TimeTool := DefineTool(
@@ -41,41 +42,42 @@ begin
       Config := Default(TSessionConfig);
       Config.Streaming := True;
       Config.Tools := [TimeTool];
+      // Custom tools run only when a permission handler approves them.
       Config.OnPermissionRequest :=
         function(const Req: TPermissionRequest): TPermissionResult
         begin
           WriteLn('Permission requested: ', Req.Kind, ' - ', Req.Description);
-          Result.Decision := pdApproved;
+          Result := Default(TPermissionResult);
+          Result.Decision := pdApproveOnce;
         end;
 
       // Create session
       Session := Client.CreateSession(Config);
       WriteLn('Session created: ', Session.SessionId);
 
-      // Subscribe to events
+      // Subscribe to events before sending; the turn ends with session.idle
       Session.On_(
         procedure(const Event: TSessionEvent)
         begin
           if Event.EventType = 'assistant.message_delta' then
-            Write(Event.Data.GetValue<string>('content', ''))
+            Write(Event.Data.GetValue<string>('deltaContent', ''))
           else if Event.EventType = 'assistant.message' then
             WriteLn
           else if Event.EventType = 'session.idle' then
+          begin
             WriteLn('[Session idle]');
+            TurnEnded.SetEvent;
+          end;
         end
       );
 
-      // Send a message and wait for the full response
+      // Send a message; the tool call and its permission prompt are
+      // answered while the turn runs
       MsgOpts := Default(TMessageOptions);
       MsgOpts.Prompt := 'What is the current time? Use the get_current_time tool.';
-
-      Response := Session.SendAndWait(MsgOpts);
-      try
-        if Assigned(Response) then
-          WriteLn('Response: ', Response.ToJSON);
-      finally
-        Response.Free;
-      end;
+      Session.Send(MsgOpts);
+      if TurnEnded.WaitFor(120000) <> wrSignaled then
+        WriteLn('Timed out waiting for the response.');
 
       // Clean up session
       Session.Disconnect;
@@ -91,4 +93,5 @@ begin
     on E: Exception do
       WriteLn('Error: ', E.Message);
   end;
+  TurnEnded.Free;
 end.
