@@ -1,0 +1,2 @@
+-- The conformance client and the SDK it tests (one directory up).
+packages: . ..

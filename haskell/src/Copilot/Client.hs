@@ -15,6 +15,7 @@ module Copilot.Client
     CopilotClient
   , newCopilotClient
   , startClient
+  , startClientOnHandles
   , stopClient
   , forceStopClient
 
@@ -53,16 +54,22 @@ module Copilot.Client
   , extensionApprovalsList
   , extensionApprovalsRevoke
 
+    -- * Runtime command catalog & context board (experimental)
+  , listRuntimeCommands
+  , getContextBoardConsolidationPrompt
+
     -- * Lifecycle events
   , onLifecycleEvent
   ) where
 
-import           Control.Concurrent        (MVar, newMVar, modifyMVar_, readMVar)
-import           Control.Exception         (SomeException, catch, try, throwIO, Exception, fromException)
-import           Control.Monad             (when, void, forM_)
+import           Control.Concurrent        (MVar, forkIO, newMVar, modifyMVar_, readMVar)
+import           Control.Exception         (SomeException, bracket_, catch, try, throwIO, Exception, fromException)
+import           Control.Monad             (unless, when, void, forM_)
 import           Data.Aeson                (Value (..), object, (.=), (.:), (.:?), (.!=), withObject)
 import qualified Data.Aeson                as Aeson
+import qualified Data.Aeson.KeyMap         as KM
 import           Data.Aeson.Types          (parseMaybe)
+import qualified Data.ByteString           as BS
 import           Data.IORef
 import           Data.List                 (isSuffixOf)
 import qualified Data.Map.Strict           as Map
@@ -71,7 +78,9 @@ import           Data.Text                 (Text)
 import qualified Data.Text                 as T
 import qualified Data.UUID                 as UUID
 import           Data.UUID.V4              (nextRandom)
+import           System.Environment        (getEnvironment, lookupEnv)
 import           System.Exit               (ExitCode)
+import           System.IO                 (Handle)
 import           System.Process            (CreateProcess (..), StdStream (..), ProcessHandle,
                                             createProcess, proc, terminateProcess,
                                             waitForProcess)
@@ -85,16 +94,23 @@ import           Copilot.Session           (CopilotSession, newCopilotSession, d
                                             registerSessionTools, registerSessionPermissionHandler,
                                             registerSessionUserInputHandler, registerSessionHooks,
                                             registerSessionUserInputImageHandler,
-                                            getSessionToolHandler, handleSessionPermissionRequest,
                                             handleSessionUserInputImageRequest, handleSessionHooksInvoke,
-                                            registerExitPlanModeHandler, handleExitPlanModeRequest,
+                                            handleExitPlanModeRequest,
                                             registerTraceContextProvider,
                                             registerSessionShellAuthenticationHandler,
                                             handleSessionShellAuthenticationRequest,
                                             registerSessionStoreMemoryHandler,
                                             handleSessionStoreMemory,
+                                            registerSessionElicitationHandler,
+                                            registerSessionCommands,
+                                            registerSessionMcpAuthHandler,
+                                            registerSessionHostPolicyPreCheck,
+                                            getSessionHostPolicyPreCheck,
+                                            markSessionDisconnected,
+                                            getPermissionsCapabilities, configurePermissions,
                                             addSessionCloseCallback, runSessionCloseCallbacks,
                                             destroySession)
+import qualified Copilot.Session           as Session
 import           Copilot.SessionParams     (applyEmptyModeDefaults, groupSessionParams)
 import           Copilot.Types
 
@@ -136,6 +152,7 @@ data CopilotClient = CopilotClient
   , ccModelsCache       :: !(MVar (Maybe [ModelInfo]))
   , ccLifecycleHandlers :: !(IORef [SessionLifecycleHandler])
   , ccTokenProviders    :: !(MVar (Map.Map Text GitHubTokenProvider))  -- ^ By registration ID
+  , ccPendingHostPolicy :: !(MVar (Map.Map Text HostPolicyPreCheckHandler))  -- ^ By session ID, while a create or resume is in flight
   }
 
 -- | Create a new 'CopilotClient' with the given options.
@@ -148,6 +165,7 @@ newCopilotClient opts = do
   modelsCacheVar <- newMVar Nothing
   handlersRef  <- newIORef []
   tokenProvidersVar <- newMVar Map.empty
+  pendingHostPolicyVar <- newMVar Map.empty
   pure CopilotClient
     { ccOptions           = opts
     , ccState             = stateRef
@@ -157,6 +175,7 @@ newCopilotClient opts = do
     , ccModelsCache       = modelsCacheVar
     , ccLifecycleHandlers = handlersRef
     , ccTokenProviders    = tokenProvidersVar
+    , ccPendingHostPolicy = pendingHostPolicyVar
     }
 
 -- | Get the current connection state.
@@ -174,6 +193,10 @@ getClientState = readIORef . ccState
 -- process stdio pipes, and verifies the protocol version with the @connect@
 -- handshake (falling back to @ping@ on servers without it). When network
 -- callbacks are configured they are registered with @network.setProvider@.
+--
+-- The CLI is 'ccoCliPath', else the @COPILOT_CLI_PATH@ environment variable,
+-- else @copilot@ on the @PATH@. Without 'ccoEnv' the CLI inherits this
+-- process's environment (plus the token variable when 'ccoGithubToken' is set).
 startClient :: CopilotClient -> IO ()
 startClient client = do
   st <- readIORef (ccState client)
@@ -182,9 +205,12 @@ startClient client = do
   writeIORef (ccState client) Connecting
 
   -- Determine CLI path; JavaScript entry points (npm-loader.js, index.js) run under node
+  envCliPath <- lookupEnv "COPILOT_CLI_PATH"
   let cliPath = case ccoCliPath (ccOptions client) of
         Just p  -> p
-        Nothing -> "copilot"
+        Nothing -> case envCliPath of
+          Just p | not (null p) -> p
+          _                     -> "copilot"
       (cliCommand, cliPrefixArgs)
         | ".js" `isSuffixOf` cliPath = ("node", [cliPath])
         | otherwise                  = (cliPath, [])
@@ -210,11 +236,14 @@ startClient client = do
 
   let allArgs = baseArgs ++ authArgs ++ loginArgs
 
-  -- Build environment
-  let envSetup = case (ccoEnv (ccOptions client), ccoGithubToken (ccOptions client)) of
-        (Just env, Just tok) -> Just $ ("COPILOT_SDK_AUTH_TOKEN", T.unpack tok) : env
+  -- Build environment. An explicit token without 'ccoEnv' keeps the
+  -- inherited environment (PATH, proxies, HOME) and adds the token variable.
+  inherited <- getEnvironment
+  let tokenVar tok = ("COPILOT_SDK_AUTH_TOKEN", T.unpack tok)
+      envSetup = case (ccoEnv (ccOptions client), ccoGithubToken (ccOptions client)) of
+        (Just env, Just tok) -> Just $ tokenVar tok : env
         (Just env, Nothing)  -> Just env
-        (Nothing, Just tok)  -> Just [("COPILOT_SDK_AUTH_TOKEN", T.unpack tok)]
+        (Nothing, Just tok)  -> Just $ tokenVar tok : filter ((/= "COPILOT_SDK_AUTH_TOKEN") . fst) inherited
         (Nothing, Nothing)   -> Nothing
 
   let cpSpec = (proc cliCommand (cliPrefixArgs ++ allArgs))
@@ -232,33 +261,59 @@ startClient client = do
       throwIO $ ClientError $ "Failed to start CLI server: " <> T.pack (show e)
     Right (Just hIn, Just hOut, Just hErr, ph) -> do
       writeIORef (ccProcess client) (Just ph)
-
-      -- Create JSON-RPC client
-      rpcClient <- newJsonRpcClient hIn hOut
-      writeIORef (ccJsonRpc client) (Just rpcClient)
-
-      -- Setup handlers
-      setupHandlers client rpcClient
-
-      -- Start the reader
-      JR.startClient rpcClient
-
-      -- Handshake, verify the protocol version, and register network callbacks
-      verifyResult <- try $ do
-        verifyProtocolVersion client rpcClient
-        registerNetworkProvider client rpcClient
-      case verifyResult of
-        Left (e :: SomeException) -> do
-          writeIORef (ccState client) ConnectionError
-          case fromException e of
-            Just (clientErr :: CopilotClientError) -> throwIO clientErr
-            Nothing -> throwIO $ ClientError $ T.pack (show e)
-        Right () -> do
-          writeIORef (ccState client) Connected
+      -- Drain stderr so a CLI that logs there never blocks on a full pipe.
+      void $ forkIO $ drainHandle hErr
+      connectHandles client hIn hOut
 
     _ -> do
       writeIORef (ccState client) ConnectionError
       throwIO $ ClientError "Failed to create process pipes"
+
+-- | Connect over an already open transport instead of spawning the CLI: the
+-- first handle is written to (the server's input) and the second is read
+-- from (the server's output), for example the stdio of a CLI server started
+-- separately or an in-process test double. Performs the same handshake and
+-- registrations as 'startClient'; 'stopClient' stops the JSON-RPC client but
+-- does not close the handles.
+startClientOnHandles :: CopilotClient -> Handle -> Handle -> IO ()
+startClientOnHandles client toServer fromServer = do
+  writeIORef (ccState client) Connecting
+  connectHandles client toServer fromServer
+
+-- | Create the JSON-RPC client over the handles, register the handlers, and
+-- perform the handshake.
+connectHandles :: CopilotClient -> Handle -> Handle -> IO ()
+connectHandles client hIn hOut = do
+  -- Create JSON-RPC client
+  rpcClient <- newJsonRpcClient hIn hOut
+  writeIORef (ccJsonRpc client) (Just rpcClient)
+
+  -- Setup handlers
+  setupHandlers client rpcClient
+
+  -- Start the reader
+  JR.startClient rpcClient
+
+  -- Handshake, verify the protocol version, and register network callbacks
+  verifyResult <- try $ do
+    verifyProtocolVersion client rpcClient
+    registerNetworkProvider client rpcClient
+  case verifyResult of
+    Left (e :: SomeException) -> do
+      writeIORef (ccState client) ConnectionError
+      case fromException e of
+        Just (clientErr :: CopilotClientError) -> throwIO clientErr
+        Nothing -> throwIO $ ClientError $ T.pack (show e)
+    Right () -> do
+      writeIORef (ccState client) Connected
+
+-- | Read and discard a handle until it closes.
+drainHandle :: Handle -> IO ()
+drainHandle h = loop `catch` \(_ :: SomeException) -> pure ()
+  where
+    loop = do
+      chunk <- BS.hGetSome h 4096
+      unless (BS.null chunk) loop
 
 -- | Stop the client gracefully: destroy sessions, close connection, kill process.
 stopClient :: CopilotClient -> IO [Text]
@@ -273,9 +328,12 @@ stopClient client = do
       Left (e :: SomeException) ->
         modifyIORef errors (("Failed to destroy session " <> sid <> ": " <> T.pack (show e)) :)
       Right () -> pure ()
+    -- No handler answers once the client stops, even when the detach failed.
+    markSessionDisconnected session
 
   modifyMVar_ (ccSessions client) $ \_ -> pure Map.empty
   modifyMVar_ (ccTokenProviders client) $ \_ -> pure Map.empty
+  modifyMVar_ (ccPendingHostPolicy client) $ \_ -> pure Map.empty
 
   -- Stop JSON-RPC client
   mRpc <- readIORef (ccJsonRpc client)
@@ -312,8 +370,11 @@ stopClient client = do
 -- | Forcefully stop the client without graceful cleanup.
 forceStopClient :: CopilotClient -> IO ()
 forceStopClient client = do
+  sessions <- readMVar (ccSessions client)
+  mapM_ markSessionDisconnected (Map.elems sessions)
   modifyMVar_ (ccSessions client) $ \_ -> pure Map.empty
   modifyMVar_ (ccTokenProviders client) $ \_ -> pure Map.empty
+  modifyMVar_ (ccPendingHostPolicy client) $ \_ -> pure Map.empty
 
   mRpc <- readIORef (ccJsonRpc client)
   case mRpc of
@@ -373,7 +434,7 @@ createSession client config = do
         , "workingDirectory"   .= scWorkingDirectory config
         , "streaming"          .= scStreaming config
         , "includeSubAgentStreamingEvents" .= scIncludeSubAgentStreamingEvents config
-        , "mcpServers"         .= scMcpServers config
+        , "mcpServers"         .= mcpServersToWire (scMcpServers config) (scMcpDeferTools config)
         , "customAgents"       .= scCustomAgents config
         , "skillDirectories"   .= scSkillDirectories config
         , "disabledSkills"     .= scDisabledSkills config
@@ -419,10 +480,17 @@ createSession client config = do
         , "capi"                     .= scCapi config
         , "requestShellAuthentication" .= whenSet (scOnShellAuthenticationRequest config)
         , "hasMemoryStore"           .= whenSet (scOnStoreMemory config)
+        -- Elicitation and slash commands (answered through session events)
+        , "requestElicitation"       .= whenSet (scOnElicitationRequest config)
+        , "commands"                 .= (commandsToWire <$> scCommands config)
+        -- v3.2.0 session options
+        , "extensionSources"         .= scExtensionSources config
+        , "extensionPaths"           .= scExtensionPaths config
         ]
       reqParams = finalizeSessionParams mode False flatParams
 
-  result <- sendRequest rpc "session.create" reqParams
+  result <- withPendingHostPolicy client (scSessionId config) (scHostPolicyPreCheck config) $
+    sendRequest rpc "session.create" reqParams
   case result of
     Left err -> do
       unregisterTokenProvider client mRegistration
@@ -458,12 +526,18 @@ createSession client config = do
           case scOnStoreMemory config of
             Just h  -> registerSessionStoreMemoryHandler session h
             Nothing -> pure ()
+          forM_ (scOnElicitationRequest config) (registerSessionElicitationHandler session)
+          forM_ (scCommands config) (registerSessionCommands session)
+          forM_ (scOnMcpAuthRequest config) (registerSessionMcpAuthHandler session)
+          forM_ (scHostPolicyPreCheck config) (registerSessionHostPolicyPreCheck session . hpcoOnRequest)
           case ccoOnGetTraceContext (ccOptions client) of
             Just p  -> registerTraceContextProvider session p
             Nothing -> pure ()
           forM_ mRegistration $ \regId ->
             addSessionCloseCallback session (unregisterTokenProvider client (Just regId))
           modifyMVar_ (ccSessions client) $ \m -> pure (Map.insert sid session m)
+          finishSessionSetup client session rpc
+            (isJust (scOnMcpAuthRequest config)) (scHostPolicyPreCheck config)
           pure session
 
 -- | Resume an existing session.
@@ -501,7 +575,7 @@ resumeSession client sessionId config = do
         , "configDir"          .= rscConfigDir config
         , "streaming"          .= rscStreaming config
         , "includeSubAgentStreamingEvents" .= rscIncludeSubAgentStreamingEvents config
-        , "mcpServers"         .= rscMcpServers config
+        , "mcpServers"         .= mcpServersToWire (rscMcpServers config) (rscMcpDeferTools config)
         , "customAgents"       .= rscCustomAgents config
         , "skillDirectories"   .= rscSkillDirectories config
         , "disabledSkills"     .= rscDisabledSkills config
@@ -529,13 +603,20 @@ resumeSession client sessionId config = do
         , "capi"                     .= rscCapi config
         , "requestShellAuthentication" .= whenSet (rscOnShellAuthenticationRequest config)
         , "hasMemoryStore"           .= whenSet (rscOnStoreMemory config)
+        -- Elicitation and slash commands (answered through session events)
+        , "requestElicitation"       .= whenSet (rscOnElicitationRequest config)
+        , "commands"                 .= (commandsToWire <$> rscCommands config)
+        -- v3.2.0 resume options
+        , "extensionSources"         .= rscExtensionSources config
+        , "extensionPaths"           .= rscExtensionPaths config
         ]
       -- An explicit null default provider clears the one stored with the session.
       clearDefault = [ "defaultProvider" .= Null
                      | rscClearDefaultProvider config && isNothing (rscDefaultProvider config) ]
       reqParams = finalizeSessionParams mode True (object (flatPairs ++ clearDefault))
 
-  result <- sendRequest rpc "session.resume" reqParams
+  result <- withPendingHostPolicy client (Just sessionId) (rscHostPolicyPreCheck config) $
+    sendRequest rpc "session.resume" reqParams
   case result of
     Left err -> do
       unregisterTokenProvider client mRegistration
@@ -571,12 +652,16 @@ resumeSession client sessionId config = do
           case rscOnStoreMemory config of
             Just h  -> registerSessionStoreMemoryHandler session h
             Nothing -> pure ()
+          forM_ (rscOnElicitationRequest config) (registerSessionElicitationHandler session)
+          forM_ (rscCommands config) (registerSessionCommands session)
+          forM_ (rscHostPolicyPreCheck config) (registerSessionHostPolicyPreCheck session . hpcoOnRequest)
           case ccoOnGetTraceContext (ccOptions client) of
             Just p  -> registerTraceContextProvider session p
             Nothing -> pure ()
           forM_ mRegistration $ \regId ->
             addSessionCloseCallback session (unregisterTokenProvider client (Just regId))
           modifyMVar_ (ccSessions client) $ \m -> pure (Map.insert sid session m)
+          finishSessionSetup client session rpc False (rscHostPolicyPreCheck config)
           pure session
 
 -- | Delete a session permanently.
@@ -858,6 +943,37 @@ extensionApprovalsRevoke client extensionName installationKey mSessionId = do
       Aeson.Error e   -> throwIO $ ServerError $ T.pack e
 
 -- ============================================================================
+-- Runtime Command Catalog & Context Board (experimental)
+-- ============================================================================
+
+-- | List the runtime's slash command catalog (@commands.list@,
+-- experimental). Pass 'defaultRuntimeCommandCatalogRequest', or set
+-- 'rccIncludeUnavailable' to also list commands that are unavailable right
+-- now. Returns the raw @CommandList@ object: @commands@ is a list of
+-- @SlashCommandInfo@ objects (@name@, @description@, @kind@,
+-- @allowDuringAgentExecution@, and optional members such as @aliases@ and
+-- @input@). This is the server-scoped catalog, not a session's commands.
+listRuntimeCommands :: CopilotClient -> RuntimeCommandCatalogRequest -> IO Value
+listRuntimeCommands client request = do
+  rpc <- ensureConnected client
+  result <- sendRequest rpc "commands.list" request
+  case result of
+    Left err  -> throwIO $ RequestFailed "commands.list" err
+    Right val -> pure val
+
+-- | The runtime-owned instructions for an agent that consolidates a session
+-- context board (@contextBoard.getConsolidationPrompt@, experimental).
+getContextBoardConsolidationPrompt :: CopilotClient -> IO Text
+getContextBoardConsolidationPrompt client = do
+  rpc <- ensureConnected client
+  result <- sendRequest rpc "contextBoard.getConsolidationPrompt" (object [])
+  case result of
+    Left err  -> throwIO $ RequestFailed "contextBoard.getConsolidationPrompt" err
+    Right val -> case parseMaybe (withObject "" (.: "prompt")) val of
+      Just prompt -> pure prompt
+      Nothing     -> throwIO $ ServerError "No prompt in contextBoard.getConsolidationPrompt response"
+
+-- ============================================================================
 -- Internal
 -- ============================================================================
 
@@ -874,14 +990,74 @@ hasHooks (Just sh) = isJust (shOnPreToolUse sh)
                   || isJust (shOnSubagentStart sh)
                   || isJust (shOnSubagentStop sh)
 
--- | Convert a Tool to its JSON wire representation (without handler).
+-- | Convert a Tool to its JSON wire representation (without handler). Every
+-- 'Tool' has a handler, so @hasHandler@ is always true.
 toolToJson :: Tool -> Value
 toolToJson t = object $ filter ((/= Null) . snd)
   [ "name"        .= toolName t
   , "description" .= toolDescription t
   , "parameters"  .= toolParameters t
   , "idempotent"  .= toolIdempotent t
+  , "hasHandler"  .= True
   ]
+
+-- | Slash commands as declared to the runtime (@interaction.commands@).
+commandsToWire :: [CommandDefinition] -> [Value]
+commandsToWire = map $ \c -> object
+  [ "name"        .= cdName c
+  , "description" .= fromMaybe "" (cdDescription c)
+  ]
+
+-- | MCP servers as sent, each with its @deferTools@ from the per-name map.
+mcpServersToWire :: Maybe (Map.Map Text MCPServerConfig) -> Maybe (Map.Map Text Text) -> Maybe Value
+mcpServersToWire Nothing _ = Nothing
+mcpServersToWire (Just servers) mDeferTools = Just $ Aeson.toJSON $ Map.mapWithKey withDefer servers
+  where
+    withDefer name server = case (Aeson.toJSON server, mDeferTools >>= Map.lookup name) of
+      (Object o, Just defer) -> Object (KM.insert "deferTools" (String defer) o)
+      (wire, _)              -> wire
+
+-- | Route @hostPolicy.preCheck@ requests for a session ID that is known
+-- before the request (an explicit 'scSessionId', or a resume) while the
+-- create or resume is in flight.
+withPendingHostPolicy :: CopilotClient -> Maybe Text -> Maybe HostPolicyPreCheckOptions -> IO a -> IO a
+withPendingHostPolicy client (Just sid) (Just opts) action =
+  bracket_
+    (modifyMVar_ (ccPendingHostPolicy client) (pure . Map.insert sid (hpcoOnRequest opts)))
+    (modifyMVar_ (ccPendingHostPolicy client) (pure . Map.delete sid))
+    action
+withPendingHostPolicy _ _ _ action = action
+
+-- | Steps after a created or resumed session is registered: interest in MCP
+-- OAuth requests (best effort) and the host policy pre-check. A failing
+-- pre-check setup unregisters the session and raises.
+finishSessionSetup
+  :: CopilotClient -> CopilotSession -> JsonRpcClient -> Bool -> Maybe HostPolicyPreCheckOptions -> IO ()
+finishSessionSetup client session rpc mcpAuth mHostPolicy = do
+  let sid = Session.sessionId session
+  when mcpAuth $ void $ sendRequest rpc "session.eventLog.registerInterest" $ object
+    [ "sessionId" .= sid, "eventType" .= ("mcp.oauth_required" :: Text) ]
+  forM_ mHostPolicy $ \opts -> do
+    configured <- try (configureHostPolicyPreCheck session opts)
+    case configured of
+      Right () -> pure ()
+      Left (e :: SomeException) -> do
+        modifyMVar_ (ccSessions client) (pure . Map.delete sid)
+        markSessionDisconnected session
+        runSessionCloseCallbacks session
+        throwIO e
+
+-- | Enable the host policy pre-check when the runtime reports the capability.
+configureHostPolicyPreCheck :: CopilotSession -> HostPolicyPreCheckOptions -> IO ()
+configureHostPolicyPreCheck session opts = do
+  caps <- getPermissionsCapabilities session
+  when (pcHostPolicyPreCheck caps == Just True) $
+    void $ configurePermissions session $ object
+      [ "hostPolicyPreCheck" .= object
+          [ "enabled"        .= True
+          , "policyRevision" .= hpcoPolicyRevision opts
+          ]
+      ]
 
 -- | @Just True@ when a callback is set, used for capability flags.
 whenSet :: Maybe a -> Maybe Bool
@@ -997,7 +1173,11 @@ registerNetworkProvider client rpc =
           Left err -> throwIO $ RequestFailed "network.setProvider" err
           Right _  -> pure ()
 
--- | Set up JSON-RPC handlers for session events, tool calls, permissions, etc.
+-- | Set up JSON-RPC handlers for session events and server-to-client requests.
+--
+-- Under SDK protocol 4 custom tools, permission prompts, elicitation, and
+-- slash commands arrive as broadcast session events ('dispatchSessionEvent');
+-- only the requests below remain server-to-client requests.
 setupHandlers :: CopilotClient -> JsonRpcClient -> IO ()
 setupHandlers client rpc = do
   -- session.event notification
@@ -1010,14 +1190,6 @@ setupHandlers client rpc = do
     handleLifecycleNotification client params
     pure (Right Null)
 
-  -- tool.call request
-  setRequestHandler rpc "tool.call" $ \params -> do
-    handleToolCallReq client params
-
-  -- permission.request
-  setRequestHandler rpc "permission.request" $ \params -> do
-    handlePermissionReq client params
-
   -- userInput.request
   setRequestHandler rpc "userInput.request" $ \params -> do
     handleUserInputReq client params
@@ -1029,6 +1201,10 @@ setupHandlers client rpc = do
   -- exitPlanMode.request
   setRequestHandler rpc "exitPlanMode.request" $ \params -> do
     handleExitPlanModeReq client params
+
+  -- hostPolicy.preCheck (experimental host policy pre-check)
+  setRequestHandler rpc "hostPolicy.preCheck" $ \params -> do
+    handleHostPolicyPreCheckReq client params
 
   -- gitHubToken.getToken (GitHub token providers)
   setRequestHandler rpc "gitHubToken.getToken" $ \params -> do
@@ -1076,67 +1252,26 @@ handleLifecycleNotification client params = do
       mapM_ (\h -> catch (h evt) (\(_ :: SomeException) -> pure ())) handlers
     Aeson.Error _ -> pure ()
 
--- | Handle a tool.call request from the server.
-handleToolCallReq :: CopilotClient -> Value -> IO (Either JsonRpcError Value)
-handleToolCallReq client params = do
+-- | Handle a @hostPolicy.preCheck@ request with the session's host policy
+-- pre-check handler. An unknown session, or one without a handler, gets
+-- error -32600 @Host policy pre-check owner is unavailable@.
+handleHostPolicyPreCheckReq :: CopilotClient -> Value -> IO (Either JsonRpcError Value)
+handleHostPolicyPreCheckReq client params =
   case Aeson.fromJSON params of
-    Aeson.Error e -> pure $ Left $ JsonRpcError (-32602) (T.pack e) Nothing
-    Aeson.Success (tcr :: ToolCallRequest) -> do
+    Aeson.Error e -> pure $ Left $ JsonRpcError (-32602) ("Invalid hostPolicy.preCheck payload: " <> T.pack e) Nothing
+    Aeson.Success (request :: HostPolicyPreCheckRequest) -> do
+      let sid = hpcSessionId request
       sessions <- readMVar (ccSessions client)
-      case Map.lookup (tcrSessionId tcr) sessions of
-        Nothing -> pure $ Left $ JsonRpcError (-32602) ("Unknown session: " <> tcrSessionId tcr) Nothing
-        Just session -> do
-          mHandler <- getSessionToolHandler session (tcrToolName tcr)
-          case mHandler of
-            Nothing -> do
-              let result = ToolResultStruct $ ToolResultObject
-                    { troTextResultForLlm    = "Tool '" <> tcrToolName tcr <> "' is not supported by this client instance."
-                    , troBinaryResultsForLlm = Nothing
-                    , troResultType          = Failure
-                    , troError               = Just $ "tool '" <> tcrToolName tcr <> "' not supported"
-                    , troSessionLog          = Nothing
-                    , troToolTelemetry       = Just Map.empty
-                    }
-              pure $ Right $ Aeson.toJSON $ ToolCallResponse result
-            Just handler -> do
-              let invocation = ToolInvocation
-                    { tiSessionId  = tcrSessionId tcr
-                    , tiToolCallId = tcrToolCallId tcr
-                    , tiToolName   = tcrToolName tcr
-                    , tiArguments  = tcrArguments tcr
-                    }
-              result <- try $ handler (tcrArguments tcr) invocation
-              case result of
-                Right tr -> pure $ Right $ Aeson.toJSON $ ToolCallResponse tr
-                Left (e :: SomeException) -> do
-                  let failResult = ToolResultStruct $ ToolResultObject
-                        { troTextResultForLlm    = "Invoking this tool produced an error. Detailed information is not available."
-                        , troBinaryResultsForLlm = Nothing
-                        , troResultType          = Failure
-                        , troError               = Just (T.pack $ show e)
-                        , troSessionLog          = Nothing
-                        , troToolTelemetry       = Just Map.empty
-                        }
-                  pure $ Right $ Aeson.toJSON $ ToolCallResponse failResult
-
--- | Handle a permission.request from the server.
-handlePermissionReq :: CopilotClient -> Value -> IO (Either JsonRpcError Value)
-handlePermissionReq client params = do
-  let mSessionId = parseMaybe (withObject "" $ \o -> o .: "sessionId") params :: Maybe Text
-      mPermReq   = parseMaybe (withObject "" $ \o -> o .: "permissionRequest") params
-  case (mSessionId, mPermReq) of
-    (Just sid, Just permReq) -> do
-      sessions <- readMVar (ccSessions client)
-      case Map.lookup sid sessions of
-        Nothing -> pure $ Left $ JsonRpcError (-32602) ("Session not found: " <> sid) Nothing
-        Just session -> do
-          result <- try $ handleSessionPermissionRequest session permReq sid
+      fromSession <- maybe (pure Nothing) getSessionHostPolicyPreCheck (Map.lookup sid sessions)
+      pending <- Map.lookup sid <$> readMVar (ccPendingHostPolicy client)
+      case maybe pending Just fromSession of
+        Nothing -> pure $ Left $ JsonRpcError (-32600) "Host policy pre-check owner is unavailable" Nothing
+        Just handler -> do
+          result <- try (handler request)
           case result of
-            Right pr -> pure $ Right $ object [ "result" .= pr ]
-            Left (_ :: SomeException) ->
-              pure $ Right $ object
-                [ "result" .= object [ "kind" .= ("denied-no-approval-rule-and-could-not-request-from-user" :: Text) ] ]
-    _ -> pure $ Left $ JsonRpcError (-32602) "Invalid permission request payload" Nothing
+            Right answer -> pure $ Right $ Aeson.toJSON answer
+            Left (e :: SomeException) ->
+              pure $ Left $ JsonRpcError (-32603) (T.pack $ show e) Nothing
 
 -- | Handle a userInput.request from the server.
 handleUserInputReq :: CopilotClient -> Value -> IO (Either JsonRpcError Value)
@@ -1197,22 +1332,24 @@ handleHooksInvokeReq client params = do
               pure $ Left $ JsonRpcError (-32603) (T.pack $ show e) Nothing
     _ -> pure $ Left $ JsonRpcError (-32602) "Invalid hooks invoke payload" Nothing
 
--- | Handle an exitPlanMode.request from the server.
+-- | Handle an exitPlanMode.request from the server. The answer is the
+-- @ExitPlanModeResult@ itself (@{"approved": ...}@); without a session
+-- handler the plan is approved.
 handleExitPlanModeReq :: CopilotClient -> Value -> IO (Either JsonRpcError Value)
 handleExitPlanModeReq client params = do
   let mSessionId = parseMaybe (withObject "" $ \o -> o .: "sessionId") params :: Maybe Text
+      approved = Right $ object [ "approved" .= True ]
   case mSessionId of
-    Nothing -> pure $ Right $ object [ "result" .= object [ "approved" .= True ] ]
+    Nothing -> pure approved
     Just sid -> do
       sessions <- readMVar (ccSessions client)
       case Map.lookup sid sessions of
-        Nothing -> pure $ Right $ object [ "result" .= object [ "approved" .= True ] ]
+        Nothing -> pure approved
         Just session -> do
           result <- try $ handleExitPlanModeRequest session params
           case result of
-            Right resp -> pure $ Right $ object [ "result" .= resp ]
-            Left (_ :: SomeException) ->
-              pure $ Right $ object [ "result" .= object [ "approved" .= True ] ]
+            Right resp -> pure $ Right $ Aeson.toJSON resp
+            Left (_ :: SomeException) -> pure approved
 
 -- | Handle a @gitHubToken.getToken@ request by calling the registered provider.
 handleGitHubTokenReq :: CopilotClient -> Value -> IO (Either JsonRpcError Value)

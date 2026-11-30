@@ -42,6 +42,9 @@
 module Copilot.DefineTool
   ( defineTool
   , defineSimpleTool
+    -- * Tool progress (experimental, re-exported from "Copilot.Session")
+  , reportToolProgress
+  , toolRequestId
   ) where
 
 import           Data.Aeson    (Value (..), FromJSON, fromJSON)
@@ -49,6 +52,7 @@ import qualified Data.Aeson    as Aeson
 import           Data.Text     (Text)
 import qualified Data.Text     as T
 
+import           Copilot.Session (reportToolProgress, toolRequestId)
 import           Copilot.Types
 
 -- | Define a tool with a name, description, JSON schema parameters, and a handler.

@@ -81,11 +81,14 @@ main = do
   forM_ models $ \model ->
     TIO.putStrLn $ "  Model: " <> miId model <> " (" <> miName model <> ")"
 
-  -- Create a session with our weather tool
+  -- Create a session with our weather tool. Custom tools need a permission
+  -- handler: without one the runtime denies them without asking.
   TIO.putStrLn ""
   TIO.putStrLn "Creating session..."
   session <- createSession client defaultSessionConfig
     { scTools = [weatherTool]
+    , scOnPermissionRequest = Just $ \_request _sessionId ->
+        pure (PermissionRequestResult permissionApproveOnce Nothing)
     }
 
   -- Subscribe to events

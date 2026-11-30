@@ -10,10 +10,12 @@ let () =
      let* () = Client.start client in
 
      let config =
-       { (Types.default_session_config ()) with streaming = true }
+       { (Types.default_session_config ()) with
+         streaming = true
+       ; on_permission_request = Some Tools.approve_all
+       }
      in
      let* session = Client.create_session ~config client in
-     Session.register_permission_handler session Tools.approve_all;
 
      (* Collect streaming deltas into a buffer *)
      let buf = Buffer.create 256 in
@@ -44,6 +46,6 @@ let () =
      let msg = Types.make_message "Write a haiku about OCaml." in
      let* _response = Session.send_and_wait session msg in
 
-     let* () = Session.destroy session in
+     let* () = Client.disconnect_session client session in
      let* () = Client.stop client in
      Lwt.return_unit)

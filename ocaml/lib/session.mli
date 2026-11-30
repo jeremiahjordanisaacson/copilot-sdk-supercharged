@@ -51,10 +51,18 @@ val send_and_wait :
     on timeout (default 60 s). *)
 
 val register_tool : t -> string -> tool_handler -> unit
-(** [register_tool t name handler] registers a handler for a named tool. *)
+(** [register_tool t name handler] registers the handler for a tool declared
+    in [session_config.tools]. The runtime requests a call with the
+    [external_tool.requested] session event; the session runs the handler and
+    answers with [session.tools.handlePendingToolCall] (an exception becomes
+    the call's [error]). Events for tools without a registered handler are
+    left to other connections. *)
 
 val register_permission_handler : t -> permission_handler -> unit
-(** [register_permission_handler t handler] sets the permission callback. *)
+(** [register_permission_handler t handler] replaces the permission callback.
+    The runtime only asks sessions created with
+    [session_config.on_permission_request] set ([permissions.request: true]
+    is sent at creation), so set that option and use this to change it. *)
 
 val register_exit_plan_mode_handler : t -> exit_plan_mode_handler -> unit
 (** [register_exit_plan_mode_handler t handler] sets the exit plan mode callback. *)
@@ -63,13 +71,69 @@ val register_trace_context_provider : t -> (unit -> Types.trace_context) -> unit
 (** [register_trace_context_provider t provider] sets a trace context provider
     that injects traceparent/tracestate into outgoing requests. *)
 
+val register_elicitation_handler : t -> Types.elicitation_handler -> unit
+(** [register_elicitation_handler t handler] replaces the elicitation handler
+    ([session_config.elicitation_handler]). [elicitation.requested] events
+    are answered with [session.ui.handlePendingElicitation]; a failing
+    handler answers [{"action": "cancel"}]. *)
+
+val register_command : t -> string -> Types.command_handler -> unit
+(** [register_command t name handler] runs [handler] for the slash command
+    [name] declared in [session_config.commands]. [command.execute] events
+    are answered with [session.commands.handlePendingCommand]; an unknown
+    command answers ["Unknown command: <name>"]. *)
+
+(** {1 Tool progress (experimental)} *)
+
+val report_progress : Types.tool_invocation -> string -> unit Lwt.t
+(** [report_progress invocation message] reports progress for a running tool
+    call; call it from the tool handler with the invocation it received. The
+    runtime turns each report into a [tool.execution_progress] session event
+    with the call's [toolCallId] and [message] as [progressMessage]. It is
+    best effort: failures, including runtimes without
+    [session.tools.reportProgress], are ignored and never fail the call. After
+    the handler returns or the session disconnects it does nothing. *)
+
+val tool_request_id : Types.tool_invocation -> string option
+(** [tool_request_id invocation] is the runtime's pending request id of a
+    running tool call (its [external_tool.requested] [requestId]). *)
+
+(** {1 Permission capabilities and configuration} *)
+
+val get_permission_capabilities : t -> Types.permissions_capabilities Lwt.t
+(** [get_permission_capabilities t] calls [session.permissions.getCapabilities]. *)
+
+val configure_permissions : t -> Yojson.Safe.t -> bool Lwt.t
+(** [configure_permissions t params] calls [session.permissions.configure]
+    with the members of the JSON object [params] (for example
+    [`Assoc [ ("approveAllReadPermissionRequests", `Bool true) ]]); null
+    members are not sent. Returns the runtime's [success] flag. *)
+
 val destroy : t -> unit Lwt.t
 (** [destroy t] terminates the session on the server side. *)
 
 val setup_notifications : t -> unit
-(** [setup_notifications t] wires the session's notification handler to
-    the underlying JSON-RPC connection. Called automatically by
-    {!Client.create_session}. *)
+(** [setup_notifications t] makes [t] the receiver of the connection's
+    [session.event] notifications (events of other sessions are ignored).
+    {!Client} routes events by session id itself and does not call it; use
+    it only for a session created directly with {!create}. *)
+
+val dispatch_event : t -> Types.session_event -> unit Lwt.t
+(** Delivers an event to the session: answers the protocol 4 broadcast
+    requests it carries ([external_tool.requested], [permission.requested],
+    [elicitation.requested], [command.execute]) on separate Lwt threads, then
+    calls the event listeners. Used by {!Client}. *)
+
+val host_policy_pre_check : t -> Types.host_policy_pre_check option
+(** The session's host policy pre-check, unless it disconnected. Used by
+    {!Client}. *)
+
+val handle_exit_plan_mode_request : t -> Yojson.Safe.t -> Types.exit_plan_mode_response Lwt.t
+(** Answers an [exitPlanMode.request] (approves without a handler). Used by
+    {!Client}. *)
+
+val mark_disconnected : t -> unit
+(** Stops answering the session's broadcast requests. Used by {!Client}. *)
 
 val is_idle : t -> bool
 (** [is_idle t] is [true] when the last event was [session.idle]. *)

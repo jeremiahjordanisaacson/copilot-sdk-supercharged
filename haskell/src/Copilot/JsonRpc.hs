@@ -135,30 +135,43 @@ setRequestHandler client method handler =
   atomically $ modifyTVar' (jrcRequestHandlers client) (Map.insert method handler)
 
 -- | Send a JSON-RPC request and wait for the response.
+--
+-- Fails with a @-32603@ error instead of waiting when the client is stopped
+-- or its connection has closed, and when the request cannot be encoded.
 sendRequest :: Aeson.ToJSON a => JsonRpcClient -> Text -> a -> IO (Either JsonRpcError Value)
 sendRequest client method params = do
   requestId <- toText <$> nextRandom
   responseTMVar <- newEmptyTMVarIO
 
-  -- Register pending request
-  atomically $ modifyTVar' (jrcPending client) (Map.insert requestId responseTMVar)
+  -- Register the pending request only while running, so a stop or a closed
+  -- connection (which fail every registered request) cannot leave it waiting.
+  registered <- atomically $ do
+    running <- readTVar (jrcRunning client)
+    when running $ modifyTVar' (jrcPending client) (Map.insert requestId responseTMVar)
+    pure running
+  if not registered
+    then pure $ Left $ JsonRpcError (-32603) "Client stopped" Nothing
+    else do
+      -- Build and send the message
+      let msg = object
+            [ "jsonrpc" .= ("2.0" :: Text)
+            , "id"      .= requestId
+            , "method"  .= method
+            , "params"  .= Aeson.toJSON params
+            ]
+      written <- try (writeMessage client msg)
+      case written of
+        Left (e :: SomeException) -> do
+          atomically $ modifyTVar' (jrcPending client) (Map.delete requestId)
+          pure $ Left $ JsonRpcError (-32603) (T.pack (show e)) Nothing
+        Right () -> do
+          -- Wait for response
+          result <- atomically $ takeTMVar responseTMVar
 
-  -- Build and send the message
-  let msg = object
-        [ "jsonrpc" .= ("2.0" :: Text)
-        , "id"      .= requestId
-        , "method"  .= method
-        , "params"  .= Aeson.toJSON params
-        ]
-  writeMessage client msg
+          -- Clean up
+          atomically $ modifyTVar' (jrcPending client) (Map.delete requestId)
 
-  -- Wait for response
-  result <- atomically $ takeTMVar responseTMVar
-
-  -- Clean up
-  atomically $ modifyTVar' (jrcPending client) (Map.delete requestId)
-
-  pure result
+          pure result
 
 -- | Send a JSON-RPC notification (no response expected).
 sendNotification :: Aeson.ToJSON a => JsonRpcClient -> Text -> a -> IO ()
@@ -175,10 +188,13 @@ sendNotification client method params = do
 -- ============================================================================
 
 -- | Write a JSON-RPC message with Content-Length header framing.
+--
+-- The message is encoded before the write lock is taken, so a value that
+-- cannot be encoded raises to the caller instead of being dropped.
 writeMessage :: JsonRpcClient -> Value -> IO ()
 writeMessage client msg = do
-  let body = LBS.toStrict $ Aeson.encode msg
-      header = BS8.pack $ "Content-Length: " ++ show (BS.length body) ++ "\r\n\r\n"
+  body <- evaluate $ LBS.toStrict $ Aeson.encode msg
+  let header = BS8.pack $ "Content-Length: " ++ show (BS.length body) ++ "\r\n\r\n"
   -- Acquire write lock
   atomically $ takeTMVar (jrcWriteLock client)
   -- Write header + body
@@ -190,6 +206,9 @@ writeMessage client msg = do
   atomically $ putTMVar (jrcWriteLock client) ()
 
 -- | Background loop: read messages from stdout and dispatch them.
+--
+-- When the connection closes, the client stops running and every pending
+-- request fails, so no caller waits for a response that cannot arrive.
 readLoop :: JsonRpcClient -> IO ()
 readLoop client = do
   let go = do
@@ -202,6 +221,13 @@ readLoop client = do
               dispatchMessage client body
               go
   go `catch` (\(_ :: SomeException) -> pure ())
+  pending <- atomically $ do
+    writeTVar (jrcRunning client) False
+    m <- readTVar (jrcPending client)
+    writeTVar (jrcPending client) Map.empty
+    pure m
+  let err = Left $ JsonRpcError (-32603) "Connection closed" Nothing
+  mapM_ (\tmvar -> atomically $ tryPutTMVar tmvar err) (Map.elems pending)
 
 -- | Read one Content-Length-framed message from a handle.
 readOneMessage :: Handle -> IO (Maybe BS.ByteString)

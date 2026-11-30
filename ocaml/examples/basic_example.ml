@@ -17,10 +17,12 @@ let () =
      let* status = Client.get_status client in
      Printf.printf "Connected! Protocol version: %d\n" status.protocol_version;
 
-     (* Create a session *)
+     (* Create a session. The permission handler is part of the config, so the
+        runtime asks it (permission.requested events) when tools need approval. *)
      let config =
        { (Types.default_session_config ()) with
          model = Some "gpt-4o"
+       ; on_permission_request = Some Tools.approve_all
        }
      in
      let* session = Client.create_session ~config client in
@@ -55,9 +57,6 @@ let () =
         | _ -> ());
        Lwt.return_unit);
 
-     (* Register a permission handler that approves everything *)
-     Session.register_permission_handler session Tools.approve_all;
-
      (* Send a message and wait for the response *)
      let msg = Types.make_message "What is OCaml? Explain in two sentences." in
      let* response = Session.send_and_wait session msg in
@@ -72,7 +71,7 @@ let () =
       | None -> Printf.printf "Timed out waiting for response\n");
 
      (* Clean up *)
-     let* () = Session.destroy session in
+     let* () = Client.disconnect_session client session in
      let* () = Client.stop client in
      Printf.printf "Done!\n";
      Lwt.return_unit)

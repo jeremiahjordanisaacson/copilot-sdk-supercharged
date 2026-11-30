@@ -5,6 +5,7 @@
 {-# LANGUAGE DeriveGeneric         #-}
 {-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE PatternSynonyms       #-}
 {-# LANGUAGE RecordWildCards       #-}
 {-# LANGUAGE ScopedTypeVariables   #-}
 
@@ -145,6 +146,27 @@ module Copilot.Types
   , PermissionsExtensionApprovalsListResult (..)
   , PermissionsExtensionApprovalsRevokeResult (..)
 
+    -- * v3.2.0 types & constants
+  , ExtensionSources (..)
+  , defaultExtensionSources
+  , mcpDeferToolsAuto
+  , mcpDeferToolsNever
+  , HostPolicyPreCheckRequest (..)
+  , HostPolicyPreCheckDecision (..)
+  , HostPolicyPreCheckResult (..)
+  , HostPolicyPreCheckHandler
+  , HostPolicyPreCheckOptions (..)
+  , PermissionsCapabilities (..)
+  , RuntimeCommandCatalogRequest (..)
+  , defaultRuntimeCommandCatalogRequest
+  , permissionApproveOnce
+  , permissionApproveForSession
+  , permissionApproveForLocation
+  , permissionReject
+  , permissionUserNotAvailable
+  , permissionNoResult
+  , permissionKindToWire
+
     -- * Response format & image types
   , ResponseFormat (..)
   , ImageOptions (..)
@@ -203,7 +225,8 @@ module Copilot.Types
   , defaultSessionHooks
 
     -- * Session event types
-  , SessionEvent (..)
+  , SessionEvent (SessionEvent, seId, seTimestamp, seParentId, seEphemeral, seAgentId, seType, seData)
+  , seOccurredAt
   , SessionEventHandler
 
     -- * Ping / Status / Auth
@@ -909,6 +932,11 @@ data SessionConfig = SessionConfig
   , scOnStoreMemory                  :: !(Maybe StoreMemoryHandler)  -- ^ Stores memories the agent asks to keep
   -- --- v3.1.0 session options ---
   , scOnUserInputImageRequest        :: !(Maybe UserInputImageHandler)  -- ^ ask_user handler that can answer with images; takes precedence over 'scOnUserInputRequest'
+  -- --- v3.2.0 session options ---
+  , scExtensionSources               :: !(Maybe ExtensionSources)  -- ^ Extension discovery sources (root-level extensionSources); only set keys are sent
+  , scExtensionPaths                 :: !(Maybe [Text])  -- ^ Host-trusted standalone extension modules (extensionPaths); sent whenever set, including an empty list
+  , scMcpDeferTools                  :: !(Maybe (Map.Map Text Text))  -- ^ deferTools for servers in 'scMcpServers', by server name: 'mcpDeferToolsAuto' or 'mcpDeferToolsNever'
+  , scHostPolicyPreCheck             :: !(Maybe HostPolicyPreCheckOptions)  -- ^ Experimental host policy pre-check callback; never sent in the payload
   }
 
 -- | Default (empty) session configuration.
@@ -975,6 +1003,10 @@ defaultSessionConfig = SessionConfig
   , scOnShellAuthenticationRequest   = Nothing
   , scOnStoreMemory                  = Nothing
   , scOnUserInputImageRequest        = Nothing
+  , scExtensionSources               = Nothing
+  , scExtensionPaths                 = Nothing
+  , scMcpDeferTools                  = Nothing
+  , scHostPolicyPreCheck             = Nothing
   }
 
 -- | Configuration for resuming a session.
@@ -1026,6 +1058,11 @@ data ResumeSessionConfig = ResumeSessionConfig
   , rscOnStoreMemory                  :: !(Maybe StoreMemoryHandler)
   -- --- v3.1.0 resume options ---
   , rscOnUserInputImageRequest        :: !(Maybe UserInputImageHandler)  -- ^ ask_user handler that can answer with images; takes precedence over 'rscOnUserInputRequest'
+  -- --- v3.2.0 resume options ---
+  , rscExtensionSources               :: !(Maybe ExtensionSources)  -- ^ Extension discovery sources; warm resumes cannot change them
+  , rscExtensionPaths                 :: !(Maybe [Text])  -- ^ Host-trusted extension modules; an empty list removes previously supplied ones
+  , rscMcpDeferTools                  :: !(Maybe (Map.Map Text Text))  -- ^ deferTools for servers in 'rscMcpServers', by server name
+  , rscHostPolicyPreCheck             :: !(Maybe HostPolicyPreCheckOptions)  -- ^ Experimental host policy pre-check; re-supply it on every resume
   }
 
 -- | Default (empty) resume session configuration.
@@ -1076,6 +1113,10 @@ defaultResumeSessionConfig = ResumeSessionConfig
   , rscOnShellAuthenticationRequest   = Nothing
   , rscOnStoreMemory                  = Nothing
   , rscOnUserInputImageRequest        = Nothing
+  , rscExtensionSources               = Nothing
+  , rscExtensionPaths                 = Nothing
+  , rscMcpDeferTools                  = Nothing
+  , rscHostPolicyPreCheck             = Nothing
   }
 
 -- ============================================================================
@@ -1676,6 +1717,157 @@ newtype PermissionsExtensionApprovalsRevokeResult = PermissionsExtensionApproval
 instance FromJSON PermissionsExtensionApprovalsRevokeResult where
   parseJSON = withObject "PermissionsExtensionApprovalsRevokeResult" $ \o ->
     PermissionsExtensionApprovalsRevokeResult <$> o .:? "revoked" .!= False
+
+-- ============================================================================
+-- v3.2.0 Types & Constants
+-- ============================================================================
+
+-- | Extension discovery sources ('scExtensionSources', sent as the root-level
+-- @extensionSources@). Only the keys that are set are sent; for example
+-- @'defaultExtensionSources' { esPlugins = Just False }@ excludes plugin
+-- extension processes. Selecting sources neither enables extensions nor
+-- grants trust, and needs a runtime that supports it.
+data ExtensionSources = ExtensionSources
+  { esUser    :: !(Maybe Bool)
+  , esProject :: !(Maybe Bool)
+  , esPlugins :: !(Maybe Bool)
+  } deriving (Show, Eq, Generic)
+
+-- | No source overrides; set fields with record update syntax.
+defaultExtensionSources :: ExtensionSources
+defaultExtensionSources = ExtensionSources Nothing Nothing Nothing
+
+instance ToJSON ExtensionSources where
+  toJSON ExtensionSources{..} = object $ catMaybes
+    [ ("user"    .=) <$> esUser
+    , ("project" .=) <$> esProject
+    , ("plugins" .=) <$> esPlugins
+    ]
+
+-- | MCP server @deferTools@ values ('scMcpDeferTools'): 'mcpDeferToolsNever'
+-- keeps the server's tools in the model's initial tool list even when tool
+-- search is enabled; 'mcpDeferToolsAuto' lets the runtime defer them behind
+-- tool search. A server without an entry uses the runtime default.
+mcpDeferToolsAuto, mcpDeferToolsNever :: Text
+mcpDeferToolsAuto  = toolDeferAuto
+mcpDeferToolsNever = toolDeferNever
+
+-- | A @hostPolicy.preCheck@ request (experimental): the runtime asks the host
+-- whether its policy settles a permission request before prompting.
+-- 'hpcPermissionRequest' and 'hpcPromptRequest' have the same shapes as the
+-- @permission.requested@ event's @permissionRequest@ and @promptRequest@.
+data HostPolicyPreCheckRequest = HostPolicyPreCheckRequest
+  { hpcSessionId         :: !Text
+  , hpcRequestId         :: !Text
+  , hpcPermissionRequest :: !Value
+  , hpcPromptRequest     :: !Value
+  , hpcAgentMode         :: !(Maybe Text)
+  , hpcPolicyRevision    :: !Integer
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON HostPolicyPreCheckRequest where
+  parseJSON = withObject "HostPolicyPreCheckRequest" $ \o ->
+    HostPolicyPreCheckRequest
+      <$> o .:  "sessionId"
+      <*> o .:  "requestId"
+      <*> o .:? "permissionRequest" .!= Null
+      <*> o .:? "promptRequest" .!= Null
+      <*> o .:? "agentMode"
+      <*> o .:  "policyRevision"
+
+-- | A host policy decision: 'HostPolicyApprove' lets the request proceed and
+-- 'HostPolicyDefer' hands it to the normal Assisted Permissions flow.
+data HostPolicyPreCheckDecision = HostPolicyApprove | HostPolicyDefer
+  deriving (Show, Eq, Generic)
+
+instance ToJSON HostPolicyPreCheckDecision where
+  toJSON HostPolicyApprove = String "approve"
+  toJSON HostPolicyDefer   = String "defer"
+
+-- | Answer to a 'HostPolicyPreCheckRequest', with the policy revision that
+-- produced the decision.
+data HostPolicyPreCheckResult = HostPolicyPreCheckResult
+  { hpcrDecision       :: !HostPolicyPreCheckDecision
+  , hpcrPolicyRevision :: !Integer
+  } deriving (Show, Eq, Generic)
+
+instance ToJSON HostPolicyPreCheckResult where
+  toJSON HostPolicyPreCheckResult{..} = object
+    [ "decision"       .= hpcrDecision
+    , "policyRevision" .= hpcrPolicyRevision
+    ]
+
+-- | Decides a 'HostPolicyPreCheckRequest' without prompting or side effects.
+type HostPolicyPreCheckHandler = HostPolicyPreCheckRequest -> IO HostPolicyPreCheckResult
+
+-- | Experimental host policy pre-check ('scHostPolicyPreCheck'). The SDK
+-- enables it with @session.permissions.configure@ after create or resume
+-- when the runtime reports the capability; unsupported and remote runtimes
+-- ignore it. 'hpcoPolicyRevision' must be between 0 and 2^53-1.
+data HostPolicyPreCheckOptions = HostPolicyPreCheckOptions
+  { hpcoPolicyRevision :: !Integer
+  , hpcoOnRequest      :: !HostPolicyPreCheckHandler
+  }
+
+-- | Result of 'Copilot.Session.getPermissionsCapabilities'
+-- (@session.permissions.getCapabilities@).
+data PermissionsCapabilities = PermissionsCapabilities
+  { pcAssistedApproval   :: !Bool
+  , pcBypassPermissions  :: !Bool
+  , pcHostPolicyPreCheck :: !(Maybe Bool)
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON PermissionsCapabilities where
+  parseJSON = withObject "PermissionsCapabilities" $ \o ->
+    PermissionsCapabilities
+      <$> o .:? "assistedApproval" .!= False
+      <*> o .:? "bypassPermissions" .!= False
+      <*> o .:? "hostPolicyPreCheck"
+
+-- | Parameters of the runtime command catalog
+-- ('Copilot.Client.listRuntimeCommands', @commands.list@). Only set keys are
+-- sent.
+data RuntimeCommandCatalogRequest = RuntimeCommandCatalogRequest
+  { rccIncludeUnavailable :: !(Maybe Bool)  -- ^ Also list commands that are unavailable right now
+  , rccForgeAgentEnabled  :: !(Maybe Bool)
+  } deriving (Show, Eq, Generic)
+
+-- | No parameters (@{}@); set fields with record update syntax.
+defaultRuntimeCommandCatalogRequest :: RuntimeCommandCatalogRequest
+defaultRuntimeCommandCatalogRequest = RuntimeCommandCatalogRequest Nothing Nothing
+
+instance ToJSON RuntimeCommandCatalogRequest where
+  toJSON RuntimeCommandCatalogRequest{..} = object $ catMaybes
+    [ ("includeUnavailable" .=) <$> rccIncludeUnavailable
+    , ("forgeAgentEnabled"  .=) <$> rccForgeAgentEnabled
+    ]
+
+-- | Protocol 4 permission result kinds for 'prrKind'. 'permissionNoResult'
+-- leaves the request unanswered (for example for another client to answer).
+permissionApproveOnce, permissionApproveForSession, permissionApproveForLocation,
+  permissionReject, permissionUserNotAvailable, permissionNoResult :: Text
+permissionApproveOnce        = "approve-once"
+permissionApproveForSession  = "approve-for-session"
+permissionApproveForLocation = "approve-for-location"
+permissionReject             = "reject"
+permissionUserNotAvailable   = "user-not-available"
+permissionNoResult           = "no-result"
+
+-- | The protocol 4 kind sent for a 'prrKind'. Legacy approvals (@approved@,
+-- @approve@, @allow@) become 'permissionApproveOnce', the legacy session and
+-- location approvals their protocol 4 names, and every legacy denial (any
+-- @denied-*@ kind, @deny@) becomes 'permissionReject'; other kinds are sent
+-- unchanged.
+permissionKindToWire :: Text -> Text
+permissionKindToWire kind = case T.toLower kind of
+  "approved"              -> permissionApproveOnce
+  "approve"               -> permissionApproveOnce
+  "allow"                 -> permissionApproveOnce
+  "approved-for-session"  -> permissionApproveForSession
+  "approved-for-location" -> permissionApproveForLocation
+  "deny"                  -> permissionReject
+  lower | "denied" `T.isPrefixOf` lower -> permissionReject
+        | otherwise                     -> kind
 
 -- ============================================================================
 -- Response Format & Image Types
@@ -2398,30 +2590,56 @@ defaultSessionHooks = SessionHooks Nothing Nothing Nothing Nothing Nothing Nothi
 
 -- | A session event from the server.
 -- Uses a generic representation: type tag + JSON data payload.
-data SessionEvent = SessionEvent
-  { seId        :: !Text
-  , seTimestamp :: !Text
-  , seParentId  :: !(Maybe Text)
-  , seEphemeral :: !(Maybe Bool)
-  , seAgentId   :: !(Maybe Text)
-  , seType      :: !Text
-  , seData      :: !Value
-  } deriving (Show, Eq, Generic)
+--
+-- 'SessionEvent' is a bidirectional record pattern, so events are built,
+-- matched, and updated with the same seven fields as before. 'seOccurredAt'
+-- reads the envelope's @occurredAt@; events built with 'SessionEvent' (and
+-- record updates of its fields) have none.
+data SessionEvent = SessionEventEnvelope
+  !Text !Text !(Maybe Text) !(Maybe Bool) !(Maybe Text) !Text !Value !(Maybe Text)
+  deriving (Eq, Generic)
+
+pattern SessionEvent
+  :: Text -> Text -> Maybe Text -> Maybe Bool -> Maybe Text -> Text -> Value -> SessionEvent
+pattern SessionEvent { seId, seTimestamp, seParentId, seEphemeral, seAgentId, seType, seData }
+  <- SessionEventEnvelope seId seTimestamp seParentId seEphemeral seAgentId seType seData _
+  where
+    SessionEvent i ts p e a ty d = SessionEventEnvelope i ts p e a ty d Nothing
+{-# COMPLETE SessionEvent #-}
+
+-- | When the event originally happened (ISO 8601), if the envelope says. For
+-- copies recorded later, such as a sub-agent's event forwarded to its parent,
+-- 'seTimestamp' is when the copy was recorded and this is when the event
+-- happened.
+seOccurredAt :: SessionEvent -> Maybe Text
+seOccurredAt (SessionEventEnvelope _ _ _ _ _ _ _ occurredAt) = occurredAt
+
+instance Show SessionEvent where
+  showsPrec d (SessionEventEnvelope i ts p e a ty dat occurredAt) = showParen (d >= 11) $
+      showString "SessionEvent {seId = " . showsPrec 0 i
+    . showString ", seTimestamp = " . showsPrec 0 ts
+    . showString ", seParentId = " . showsPrec 0 p
+    . showString ", seEphemeral = " . showsPrec 0 e
+    . showString ", seAgentId = " . showsPrec 0 a
+    . showString ", seType = " . showsPrec 0 ty
+    . showString ", seData = " . showsPrec 0 dat
+    . maybe id (\o -> showString ", seOccurredAt = " . showsPrec 0 (Just o)) occurredAt
+    . showChar '}'
 
 instance ToJSON SessionEvent where
-  toJSON SessionEvent{..} = object
-    [ "id"        .= seId
-    , "timestamp" .= seTimestamp
-    , "parentId"  .= seParentId
-    , "ephemeral" .= seEphemeral
-    , "agentId"   .= seAgentId
-    , "type"      .= seType
-    , "data"      .= seData
-    ]
+  toJSON (SessionEventEnvelope i ts p e a ty dat occurredAt) = object $
+    [ "id"        .= i
+    , "timestamp" .= ts
+    , "parentId"  .= p
+    , "ephemeral" .= e
+    , "agentId"   .= a
+    , "type"      .= ty
+    , "data"      .= dat
+    ] ++ [ "occurredAt" .= o | Just o <- [occurredAt] ]
 
 instance FromJSON SessionEvent where
   parseJSON = withObject "SessionEvent" $ \o ->
-    SessionEvent
+    SessionEventEnvelope
       <$> o .:  "id"
       <*> o .:  "timestamp"
       <*> o .:? "parentId"
@@ -2429,6 +2647,7 @@ instance FromJSON SessionEvent where
       <*> o .:? "agentId"
       <*> o .:  "type"
       <*> o .:  "data"
+      <*> o .:? "occurredAt"
 
 -- | Session event handler callback.
 type SessionEventHandler = SessionEvent -> IO ()

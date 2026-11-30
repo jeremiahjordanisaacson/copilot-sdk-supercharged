@@ -1,18 +1,21 @@
 (* Cookbook: Permission Handling
-   Demonstrates custom permission handling with selective approval. *)
+   Demonstrates custom permission handling with selective approval. The
+   handler is part of the session config: that sends permissions.request when
+   the session is created, so the runtime asks it (permission.requested
+   events). Approved is sent as "approve-once" and DeniedByUser as "reject". *)
 
 open Copilot_sdk
 
 (** A permission handler that approves read operations but
-    denies write operations. *)
-let selective_handler : Session.permission_handler =
+    denies everything else. *)
+let selective_handler : Types.permission_request_handler =
   fun request _session_id ->
     let open Yojson.Safe.Util in
     let kind =
       try request |> member "kind" |> to_string with _ -> "unknown"
     in
     Printf.printf "Permission request: %s\n" kind;
-    if kind = "read" || kind = "fileRead" then
+    if kind = "read" then
       Lwt.return Types.{ decision = Approved; rules = None }
     else (
       Printf.printf "Denied permission: %s\n" kind;
@@ -23,10 +26,12 @@ let () =
     (let open Lwt.Syntax in
      let client = Client.create () in
      let* () = Client.start client in
-     let* session = Client.create_session client in
 
      (* Use the selective handler *)
-     Session.register_permission_handler session selective_handler;
+     let config =
+       { (Types.default_session_config ()) with on_permission_request = Some selective_handler }
+     in
+     let* session = Client.create_session ~config client in
 
      Session.on session (fun event ->
        (match event.event_type with
@@ -45,6 +50,6 @@ let () =
      let msg = Types.make_message "Read the file README.md and summarize it." in
      let* _response = Session.send_and_wait session msg in
 
-     let* () = Session.destroy session in
+     let* () = Client.disconnect_session client session in
      let* () = Client.stop client in
      Lwt.return_unit)

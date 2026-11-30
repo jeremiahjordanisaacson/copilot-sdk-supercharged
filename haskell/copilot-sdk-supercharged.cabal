@@ -54,6 +54,24 @@ test-suite e2e
   default-language: Haskell2010
   ghc-options:      -Wall -threaded -rtsopts -with-rtsopts=-N
 
+test-suite unit
+  type:             exitcode-stdio-1.0
+  main-is:          UnitSpec.hs
+  build-depends:
+    , base         >=4.14  && <5
+    , copilot-sdk-supercharged
+    , aeson        >=2.0   && <2.3
+    , async        >=2.2   && <2.3
+    , bytestring   >=0.10  && <0.13
+    , containers   >=0.6   && <0.8
+    , hspec        >=2.7   && <2.12
+    , process      >=1.6   && <1.7
+    , stm          >=2.5   && <2.6
+    , text         >=1.2   && <2.2
+  hs-source-dirs:   test
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded -rtsopts -with-rtsopts=-N
+
 executable copilot-basic-example
   main-is:          BasicExample.hs
   build-depends:

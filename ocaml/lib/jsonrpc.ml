@@ -144,7 +144,7 @@ let handle_request (t : t) (id : Yojson.Safe.t) (method_ : string)
         (fun () ->
           let* r = handler method_ params in
           Lwt.return_ok r)
-        (fun exn -> Lwt.return_error (Printexc.to_string exn))
+        (fun exn -> Lwt.return_error exn)
     in
     let resp =
       match result with
@@ -154,15 +154,23 @@ let handle_request (t : t) (id : Yojson.Safe.t) (method_ : string)
           ; ("id", id)
           ; ("result", value)
           ]
-      | Error msg ->
+      | Error exn ->
+        (* A handler that raises [Jsonrpc_error] answers with that code and
+           message; any other exception is an internal error. *)
+        let code, msg, data =
+          match exn with
+          | Jsonrpc_error err -> (err.code, err.message, err.data)
+          | exn -> (-32603, Printexc.to_string exn, None)
+        in
         `Assoc
           [ ("jsonrpc", `String "2.0")
           ; ("id", id)
           ; ("error",
              `Assoc
-               [ ("code", `Int (-32603))
-               ; ("message", `String msg)
-               ])
+               ([ ("code", `Int code)
+                ; ("message", `String msg)
+                ]
+                @ match data with Some d -> [ ("data", d) ] | None -> []))
           ]
     in
     write_message t.oc t.write_mutex resp
@@ -172,6 +180,12 @@ let handle_notification (t : t) (method_ : string) (params : Yojson.Safe.t)
   match t.notification_handler with
   | None -> Lwt.return_unit
   | Some handler -> handler method_ params
+
+(* Fails every request still waiting for a response. *)
+let fail_pending (t : t) (exn : exn) : unit =
+  let resolvers = Hashtbl.fold (fun _id resolver acc -> resolver :: acc) t.pending [] in
+  Hashtbl.reset t.pending;
+  List.iter (fun resolver -> Lwt.wakeup_later_exn resolver exn) resolvers
 
 let read_loop (t : t) : unit Lwt.t =
   let open Lwt.Syntax in
@@ -183,16 +197,16 @@ let read_loop (t : t) : unit Lwt.t =
       | None ->
         (* EOF -- mark pending requests as failed *)
         t.running <- false;
-        Hashtbl.iter
-          (fun _id resolver ->
-            Lwt.wakeup_exn resolver (Process_exited "CLI process exited"))
-          t.pending;
-        Hashtbl.reset t.pending;
+        fail_pending t (Process_exited "CLI process exited");
         Lwt.return_unit
       | Some json ->
         let open Yojson.Safe.Util in
+        (* A notification has no "id" (member answers `Null for it). *)
         let id_opt =
-          try Some (json |> member "id") with _ -> None
+          match json |> member "id" with
+          | `Null -> None
+          | id -> Some id
+          | exception _ -> None
         in
         let method_opt =
           try Some (json |> member "method" |> to_string) with _ -> None
@@ -238,19 +252,18 @@ let read_loop (t : t) : unit Lwt.t =
 let start (t : t) : unit Lwt.t =
   t.running <- true;
   Lwt.async (fun () ->
-    Lwt.catch (fun () -> read_loop t) (fun _exn ->
+    Lwt.catch (fun () -> read_loop t) (fun exn ->
+      (* A read or framing failure ends the connection; requests waiting for
+         a response fail instead of hanging. *)
       t.running <- false;
+      fail_pending t (Process_exited ("Connection lost: " ^ Printexc.to_string exn));
       Lwt.return_unit));
   Lwt.return_unit
 
 let stop (t : t) : unit Lwt.t =
   let open Lwt.Syntax in
   t.running <- false;
-  Hashtbl.iter
-    (fun _id resolver ->
-      Lwt.wakeup_exn resolver (Process_exited "Client stopped"))
-    t.pending;
-  Hashtbl.reset t.pending;
+  fail_pending t (Process_exited "Client stopped");
   let* () =
     Lwt.catch (fun () -> Lwt_io.close t.oc) (fun _ -> Lwt.return_unit)
   in
@@ -274,7 +287,13 @@ let send_request (t : t) (method_ : string) (params : Yojson.Safe.t)
         ]
     in
     let open Lwt.Syntax in
-    let* () = write_message t.oc t.write_mutex msg in
+    let* () =
+      Lwt.catch
+        (fun () -> write_message t.oc t.write_mutex msg)
+        (fun exn ->
+          Hashtbl.remove t.pending id;
+          Lwt.fail exn)
+    in
     promise
   end
 

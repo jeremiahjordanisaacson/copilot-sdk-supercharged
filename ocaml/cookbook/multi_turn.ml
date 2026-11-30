@@ -14,10 +14,10 @@ let () =
          model = Some "gpt-4o"
        ; system_prompt =
            Some "You are a helpful coding assistant specializing in OCaml."
+       ; on_permission_request = Some Tools.approve_all
        }
      in
      let* session = Client.create_session ~config client in
-     Session.register_permission_handler session Tools.approve_all;
 
      (* Helper to send and print response *)
      let ask prompt =
@@ -42,6 +42,6 @@ let () =
      let* () = ask "Can you give me a simple example?" in
      let* () = ask "How does that differ from a Haskell functor?" in
 
-     let* () = Session.destroy session in
+     let* () = Client.disconnect_session client session in
      let* () = Client.stop client in
      Lwt.return_unit)
