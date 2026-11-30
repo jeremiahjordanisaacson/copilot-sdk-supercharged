@@ -299,6 +299,22 @@ CopilotClient <- R6::R6Class(
     #'   \code{list(action = "cancel")}.
     #' @param store_memory Function or NULL. Called with (StoredMemory, context) to store a memory
     #'   in the application instead of the built-in memory backends.
+    #' @param extension_sources Named list or NULL. Extension discovery sources (wire
+    #'   \code{extensionSources}): logical \code{user}, \code{project} and \code{plugins}; only the
+    #'   members you set are sent (for example \code{list(plugins = FALSE)} excludes plugin
+    #'   extension processes). Requires a supporting runtime.
+    #' @param extension_paths Character vector or NULL. Standalone \code{extension.mjs} /
+    #'   \code{extension.cjs} / \code{extension.js} modules trusted by the host (wire
+    #'   \code{extensionPaths}); relative paths resolve against the session working directory.
+    #'   Sent whenever supplied, including an empty vector. Neither option enables extensions
+    #'   nor grants trust.
+    #' @param host_policy_pre_check List or NULL. Experimental host policy pre-check:
+    #'   \code{list(policy_revision = <integer>, on_request = function(request))}. The callback
+    #'   receives a list (\code{session_id}, \code{request_id}, \code{permission_request},
+    #'   \code{prompt_request}, \code{agent_mode}, \code{policy_revision}) and returns
+    #'   \code{"approve"} or \code{"defer"} (or \code{list(decision = ..., policy_revision =
+    #'   ...)}) without prompting or side effects. Enabled after creation only when
+    #'   \code{session.permissions.getCapabilities} reports support; never sent in the payload.
     #'
     #' @return A CopilotSession R6 object.
     create_session = function(model = NULL, session_id = NULL, tools = NULL,
@@ -363,11 +379,15 @@ CopilotClient <- R6::R6Class(
                               default_provider = NULL,
                               capi = NULL,
                               on_shell_authentication_request = NULL,
-                              store_memory = NULL) {
+                              store_memory = NULL,
+                              extension_sources = NULL,
+                              extension_paths = NULL,
+                              host_policy_pre_check = NULL) {
       if (!is.null(github_token) && !is.null(github_token_provider)) {
         stop("github_token and github_token_provider are mutually exclusive")
       }
       private$require_available_tools_for_mode(available_tools)
+      validate_host_policy_pre_check(host_policy_pre_check)
       if (is.null(private$client)) {
         if (isTRUE(self$options$auto_start)) {
           self$start()
@@ -376,13 +396,17 @@ CopilotClient <- R6::R6Class(
         }
       }
 
+      # The session id is chosen here (unless given) so the session can be registered before
+      # session.create: the runtime may send requests and events while it opens the session.
+      sid <- session_id %||% uuid::UUIDgenerate()
+
       # Build tool definitions for the wire
       tool_defs <- tool_definitions_to_wire(tools)
 
       # Build payload
       payload <- list()
       if (!is.null(model)) payload$model <- model
-      if (!is.null(session_id)) payload$sessionId <- session_id
+      payload$sessionId <- sid
       if (length(tool_defs) > 0) payload$tools <- tool_defs
       if (!is.null(system_message)) payload$systemMessage <- system_message
       if (!is.null(available_tools)) payload$availableTools <- as.list(available_tools)
@@ -402,7 +426,7 @@ CopilotClient <- R6::R6Class(
       if (!is.null(working_directory)) payload$workingDirectory <- working_directory
       if (!is.null(streaming)) payload$streaming <- streaming
       if (!is.null(provider)) payload$provider <- private$convert_provider(provider)
-      if (!is.null(mcp_servers)) payload$mcpServers <- mcp_servers
+      if (!is.null(mcp_servers)) payload$mcpServers <- mcp_servers_to_wire(mcp_servers)
       if (!is.null(config_dir)) payload$configDir <- config_dir
       if (!is.null(github_token)) payload$gitHubToken <- github_token
       if (!is.null(model_capabilities)) payload$modelCapabilities <- model_capabilities
@@ -471,7 +495,7 @@ CopilotClient <- R6::R6Class(
       if (!is.null(on_mcp_auth_request)) payload$mcpAuthHandler <- TRUE
       # BYOK: resolve an initial per-session token via the bearer_token_provider callback.
       if (!is.null(bearer_token_provider)) {
-        token <- bearer_token_provider(ProviderTokenArgs$new(session_id = session_id))
+        token <- bearer_token_provider(ProviderTokenArgs$new(session_id = sid))
         if (!is.null(token)) {
           legacy_provider <- payload[["provider"]]
           if (is.null(legacy_provider)) legacy_provider <- list()
@@ -507,54 +531,53 @@ CopilotClient <- R6::R6Class(
       )
       gh_registration_id <- NULL
       if (!is.null(github_token_provider)) {
-        gh_registration_id <- private$register_github_token_provider(github_token_provider, session_id)
+        gh_registration_id <- private$register_github_token_provider(github_token_provider, sid)
         payload$gitHubTokenProviderRegistrationId <- gh_registration_id
       }
+      payload <- add_extension_options(payload, extension_sources, extension_paths)
 
-      response <- tryCatch(
-        private$client$request("session.create", private$to_wire_session_params(payload, FALSE)),
+      session <- CopilotSession$new(sid, private$client, NULL)
+      private$register_session_handlers(
+        session,
+        tools = tools,
+        on_permission_request = on_permission_request,
+        on_user_input_request = on_user_input_request,
+        hooks = hooks,
+        on_elicitation_request = on_elicitation_request,
+        commands = commands,
+        on_shell_authentication_request = on_shell_authentication_request,
+        store_memory = store_memory,
+        on_mcp_auth_request = on_mcp_auth_request,
+        host_policy_pre_check = host_policy_pre_check
+      )
+      if (!is.null(agent_mode) || !is.null(display_prompt)) {
+        session$set_default_message_options(agent_mode = agent_mode, display_prompt = display_prompt)
+      }
+      replaced <- private$route_session(session)
+
+      tryCatch(
+        {
+          response <- private$client$request(
+            "session.create", private$to_wire_session_params(payload, FALSE)
+          )
+          returned_id <- response$sessionId
+          if (is_single_string(returned_id) && !identical(returned_id, sid)) {
+            private$unroute_session(session, replaced)
+            session$session_id <- returned_id
+            replaced <- private$route_session(session)
+          }
+          session$workspace_path <- response$workspacePath
+          private$commit_github_token_provider(session, gh_registration_id)
+          private$configure_host_policy_pre_check(session, host_policy_pre_check)
+        },
         error = function(e) {
+          private$unroute_session(session, replaced)
           if (!is.null(gh_registration_id)) private$unregister_github_token_provider(gh_registration_id)
           stop(with_policy_helper_failure(e))
         }
       )
 
-      sid <- response$sessionId
-      workspace_path <- response$workspacePath
-
-      session <- CopilotSession$new(sid, private$client, workspace_path)
-      private$commit_github_token_provider(session, gh_registration_id)
-
-      # Register tools
-      if (!is.null(tools)) {
-        session$register_tools(tools)
-      }
-      if (!is.null(on_permission_request)) {
-        session$register_permission_handler(on_permission_request)
-      }
-      if (!is.null(on_user_input_request)) {
-        session$register_user_input_handler(on_user_input_request)
-      }
-      if (!is.null(hooks)) {
-        session$register_hooks(hooks)
-      }
-      if (!is.null(on_elicitation_request)) {
-        session$register_elicitation_handler(on_elicitation_request)
-      }
-      if (!is.null(commands)) {
-        session$register_commands(commands)
-      }
-      if (!is.null(on_shell_authentication_request)) {
-        session$register_shell_authentication_handler(on_shell_authentication_request)
-      }
-      if (!is.null(store_memory)) {
-        session$register_memory_store(store_memory)
-      }
-      if (!is.null(agent_mode) || !is.null(display_prompt)) {
-        session$set_default_message_options(agent_mode = agent_mode, display_prompt = display_prompt)
-      }
-
-      assign(sid, session, envir = private$sessions)
+      if (!is.null(on_mcp_auth_request)) private$register_mcp_auth_interest(session)
       session
     },
 
@@ -605,6 +628,12 @@ CopilotClient <- R6::R6Class(
     #' @param on_shell_authentication_request Function or NULL. Shell authentication handler
     #'   (see create_session).
     #' @param store_memory Function or NULL. Memory store callback (see create_session).
+    #' @param extension_sources Named list or NULL. Extension discovery sources (see
+    #'   create_session). Warm resumes cannot change source overrides.
+    #' @param extension_paths Character vector or NULL. Host extension paths (see
+    #'   create_session); an empty vector removes previously supplied entries.
+    #' @param host_policy_pre_check List or NULL. Experimental host policy pre-check (see
+    #'   create_session); re-supply it on resume.
     #'
     #' @return A CopilotSession R6 object.
     resume_session = function(session_id, model = NULL, tools = NULL,
@@ -641,11 +670,15 @@ CopilotClient <- R6::R6Class(
                               default_provider = NULL,
                               capi = NULL,
                               on_shell_authentication_request = NULL,
-                              store_memory = NULL) {
+                              store_memory = NULL,
+                              extension_sources = NULL,
+                              extension_paths = NULL,
+                              host_policy_pre_check = NULL) {
       if (!is.null(github_token) && !is.null(github_token_provider)) {
         stop("github_token and github_token_provider are mutually exclusive")
       }
       private$require_available_tools_for_mode(available_tools)
+      validate_host_policy_pre_check(host_policy_pre_check)
       if (is.null(private$client)) {
         if (isTRUE(self$options$auto_start)) {
           self$start()
@@ -715,32 +748,44 @@ CopilotClient <- R6::R6Class(
         gh_registration_id <- private$register_github_token_provider(github_token_provider, session_id)
         payload$gitHubTokenProviderRegistrationId <- gh_registration_id
       }
+      payload <- add_extension_options(payload, extension_sources, extension_paths)
 
-      response <- tryCatch(
-        private$client$request("session.resume", private$to_wire_session_params(payload, TRUE)),
+      session <- CopilotSession$new(session_id, private$client, NULL)
+      private$register_session_handlers(
+        session,
+        tools = tools,
+        on_permission_request = on_permission_request,
+        on_user_input_request = on_user_input_request,
+        hooks = hooks,
+        on_elicitation_request = on_elicitation_request,
+        commands = commands,
+        on_shell_authentication_request = on_shell_authentication_request,
+        store_memory = store_memory,
+        host_policy_pre_check = host_policy_pre_check
+      )
+      replaced <- private$route_session(session)
+
+      tryCatch(
+        {
+          response <- private$client$request(
+            "session.resume", private$to_wire_session_params(payload, TRUE)
+          )
+          returned_id <- response$sessionId
+          if (is_single_string(returned_id) && !identical(returned_id, session_id)) {
+            private$unroute_session(session, replaced)
+            session$session_id <- returned_id
+            replaced <- private$route_session(session)
+          }
+          session$workspace_path <- response$workspacePath
+          private$commit_github_token_provider(session, gh_registration_id)
+          private$configure_host_policy_pre_check(session, host_policy_pre_check)
+        },
         error = function(e) {
+          private$unroute_session(session, replaced)
           if (!is.null(gh_registration_id)) private$unregister_github_token_provider(gh_registration_id)
           stop(with_policy_helper_failure(e))
         }
       )
-
-      sid <- response$sessionId
-      workspace_path <- response$workspacePath
-
-      session <- CopilotSession$new(sid, private$client, workspace_path)
-      private$commit_github_token_provider(session, gh_registration_id)
-      if (!is.null(tools)) session$register_tools(tools)
-      if (!is.null(on_permission_request)) session$register_permission_handler(on_permission_request)
-      if (!is.null(on_user_input_request)) session$register_user_input_handler(on_user_input_request)
-      if (!is.null(hooks)) session$register_hooks(hooks)
-      if (!is.null(on_elicitation_request)) session$register_elicitation_handler(on_elicitation_request)
-      if (!is.null(commands)) session$register_commands(commands)
-      if (!is.null(on_shell_authentication_request)) {
-        session$register_shell_authentication_handler(on_shell_authentication_request)
-      }
-      if (!is.null(store_memory)) session$register_memory_store(store_memory)
-
-      assign(sid, session, envir = private$sessions)
       session
     },
 
@@ -805,6 +850,33 @@ CopilotClient <- R6::R6Class(
     get_auth_status = function() {
       if (is.null(private$client)) stop("Client not connected")
       private$client$request("auth.getStatus", list())
+    },
+
+    #' @description List the runtime's built-in slash command catalog without a session
+    #'   (server-scoped \code{commands.list}, experimental). Not the session-scoped
+    #'   \code{session.commands.list}.
+    #' @param include_unavailable Logical or NULL. Also return commands that need session
+    #'   state, authentication, or a synced session, with their argument grammar.
+    #' @param forge_agent_enabled Logical or NULL. Evaluate availability as if the forge agent
+    #'   were enabled.
+    #' @return Named list with \code{commands}: a list of SlashCommandInfo lists (\code{name},
+    #'   \code{description}, \code{kind}, \code{allowDuringAgentExecution}, and optional
+    #'   \code{aliases}, \code{input}, \code{experimental}, ...).
+    list_commands = function(include_unavailable = NULL, forge_agent_enabled = NULL) {
+      if (is.null(private$client)) stop("Client not connected")
+      params <- empty_json_object()
+      if (!is.null(include_unavailable)) params$includeUnavailable <- isTRUE(include_unavailable)
+      if (!is.null(forge_agent_enabled)) params$forgeAgentEnabled <- isTRUE(forge_agent_enabled)
+      private$client$request("commands.list", params)
+    },
+
+    #' @description Get the runtime-owned instructions for an agent that consolidates a
+    #'   session context board (\code{contextBoard.getConsolidationPrompt}, experimental).
+    #' @return Character. The consolidation prompt.
+    get_context_board_consolidation_prompt = function() {
+      if (is.null(private$client)) stop("Client not connected")
+      result <- private$client$request("contextBoard.getConsolidationPrompt", empty_json_object())
+      result$prompt
     },
 
     #' @description Clear the runtime's cached managed (enterprise) settings so they are
@@ -1074,16 +1146,17 @@ CopilotClient <- R6::R6Class(
     connect_to_server = function() {
       private$client <- JsonRpcClient$new(private$process)
 
-      # Set up notification handler
+      # Set up notification handler. Broadcast request events (custom tools, permission
+      # prompts, elicitations, commands, MCP OAuth) are answered first, then observers run.
       private$client$set_notification_handler(function(method, params) {
         if (identical(method, "session.event")) {
           session_id <- params$sessionId
           event_dict <- params$event
-          event <- session_event_from_list(event_dict)
-          if (exists(session_id, envir = private$sessions)) {
-            session <- get(session_id, envir = private$sessions)
-            session$dispatch_event(event)
-            private$handle_broadcast_event(session_id, session, event_dict)
+          if (is.character(session_id) && length(session_id) == 1L &&
+              exists(session_id, envir = private$sessions, inherits = FALSE)) {
+            session <- get(session_id, envir = private$sessions, inherits = FALSE)
+            session$handle_broadcast_event(event_dict)
+            session$dispatch_event(session_event_from_list(event_dict))
           }
         } else if (identical(method, "session.lifecycle")) {
           lifecycle_event <- session_lifecycle_event_from_list(params)
@@ -1091,15 +1164,8 @@ CopilotClient <- R6::R6Class(
         }
       })
 
-      # Set up request handlers for tool.call, permission.request, etc.
-      private$client$set_request_handler("tool.call", function(params) {
-        private$handle_tool_call(params)
-      })
-
-      private$client$set_request_handler("permission.request", function(params) {
-        private$handle_permission_request(params)
-      })
-
+      # Server-to-client requests that remain JSON-RPC requests in SDK protocol 4. Custom tool
+      # calls and permission prompts are not requests: they arrive as session events.
       private$client$set_request_handler("userInput.request", function(params) {
         private$handle_user_input_request(params)
       })
@@ -1124,6 +1190,30 @@ CopilotClient <- R6::R6Class(
 
       private$client$set_request_handler("memoryStore.store", function(params) {
         private$handle_memory_store(params)
+      })
+
+      # Experimental host policy pre-check (create_session(host_policy_pre_check = ...)).
+      private$client$set_request_handler("hostPolicy.preCheck", function(params) {
+        private$handle_host_policy_pre_check(params)
+      })
+
+      # Sent only for sessions that ask for them; answered like the Node SDK without handlers.
+      private$client$set_request_handler("exitPlanMode.request", function(params) {
+        session_id <- params$sessionId
+        if (is_single_string(session_id) &&
+            exists(session_id, envir = private$sessions, inherits = FALSE)) {
+          get(session_id, envir = private$sessions, inherits = FALSE)$handle_exit_plan_mode_request(params)
+        } else {
+          list(approved = TRUE)
+        }
+      })
+      private$client$set_request_handler("autoModeSwitch.request", function(params) {
+        list(response = "no")
+      })
+      private$client$set_request_handler("systemMessage.transform", function(params) {
+        sections <- params$sections
+        if (!is.list(sections) || length(sections) == 0) sections <- empty_json_object()
+        list(sections = sections)
       })
 
       private$client$set_request_handler("network.resolveProxy", function(params) {
@@ -1230,152 +1320,6 @@ CopilotClient <- R6::R6Class(
       }
     },
 
-    handle_tool_call = function(params) {
-      session_id <- params$sessionId
-      tool_call_id <- params$toolCallId
-      tool_name <- params$toolName
-
-      if (is.null(session_id) || is.null(tool_call_id) || is.null(tool_name)) {
-        stop("Invalid tool call payload")
-      }
-
-      if (!exists(session_id, envir = private$sessions)) {
-        stop(paste0("Unknown session ", session_id))
-      }
-
-      session <- get(session_id, envir = private$sessions)
-      handler <- session$get_tool_handler(tool_name)
-
-      if (is.null(handler)) {
-        return(list(result = list(
-          textResultForLlm = paste0("Tool '", tool_name, "' is not supported."),
-          resultType = "failure",
-          error = paste0("tool '", tool_name, "' not supported"),
-          toolTelemetry = list()
-        )))
-      }
-
-      invocation <- ToolInvocation$new(
-        session_id = session_id,
-        tool_call_id = tool_call_id,
-        tool_name = tool_name,
-        arguments = params$arguments
-      )
-
-      result <- tryCatch(
-        {
-          res <- handler(invocation)
-          if (is.null(res)) {
-            list(
-              textResultForLlm = "Tool returned no result.",
-              resultType = "failure",
-              error = "tool returned no result",
-              toolTelemetry = list()
-            )
-          } else if (inherits(res, "ToolResultObject")) {
-            res$to_list()
-          } else if (is.list(res) && !is.null(res$textResultForLlm)) {
-            res
-          } else if (is.character(res)) {
-            list(textResultForLlm = res, resultType = "success")
-          } else {
-            list(
-              textResultForLlm = jsonlite::toJSON(res, auto_unbox = TRUE),
-              resultType = "success"
-            )
-          }
-        },
-        error = function(e) {
-          list(
-            textResultForLlm = "Invoking this tool produced an error. Detailed information is not available.",
-            resultType = "failure",
-            error = e$message,
-            toolTelemetry = list()
-          )
-        }
-      )
-
-      list(result = result)
-    },
-
-    handle_permission_request = function(params) {
-      session_id <- params$sessionId
-      permission_request <- params$permissionRequest
-
-      if (is.null(session_id) || is.null(permission_request)) {
-        stop("Invalid permission request payload")
-      }
-
-      if (!exists(session_id, envir = private$sessions)) {
-        stop(paste0("Unknown session ", session_id))
-      }
-
-      session <- get(session_id, envir = private$sessions)
-
-      tryCatch(
-        {
-          result <- session$handle_permission_request(permission_request)
-          list(result = result)
-        },
-        error = function(e) {
-          list(result = list(kind = "denied-no-approval-rule-and-could-not-request-from-user"))
-        }
-      )
-    },
-
-    # SDK protocol 4 delivers tool calls and permission prompts as session events
-    # (external_tool.requested, permission.requested), answered with
-    # session.tools.handlePendingToolCall and
-    # session.permissions.handlePendingPermissionRequest. Replies are sent without waiting
-    # for their response because this runs inside the synchronous message loop.
-    handle_broadcast_event = function(session_id, session, event_dict) {
-      type <- event_dict[["type"]]
-      data <- event_dict[["data"]]
-      if (!is.character(type) || !is.list(data)) return(invisible(NULL))
-      request_id <- data[["requestId"]]
-      if (!is.character(request_id)) return(invisible(NULL))
-
-      if (identical(type, "external_tool.requested")) {
-        tool_name <- data[["toolName"]]
-        if (isFALSE(data[["hasHandler"]]) || !is.character(tool_name) ||
-            is.null(session$get_tool_handler(tool_name))) {
-          return(invisible(NULL))
-        }
-        params <- list(sessionId = session_id, requestId = request_id)
-        tryCatch(
-          {
-            outcome <- private$handle_tool_call(list(
-              sessionId = session_id,
-              toolCallId = data[["toolCallId"]] %||% "",
-              toolName = tool_name,
-              arguments = data[["arguments"]]
-            ))
-            result <- outcome[["result"]]
-            if (length(result[["toolTelemetry"]]) == 0) result[["toolTelemetry"]] <- NULL
-            params$result <- result
-          },
-          error = function(e) {
-            params$error <<- conditionMessage(e)
-          }
-        )
-        private$client$request_no_wait("session.tools.handlePendingToolCall", params)
-      } else if (identical(type, "permission.requested")) {
-        if (isTRUE(data[["resolvedByHook"]]) || !session$has_permission_handler()) {
-          return(invisible(NULL))
-        }
-        decision <- permission_decision_to_v4(
-          session$handle_permission_request(data[["permissionRequest"]])
-        )
-        if (!is.null(decision)) {
-          private$client$request_no_wait(
-            "session.permissions.handlePendingPermissionRequest",
-            list(sessionId = session_id, requestId = request_id, result = decision)
-          )
-        }
-      }
-      invisible(NULL)
-    },
-
     handle_user_input_request = function(params) {
       session_id <- params$sessionId
       question <- params$question
@@ -1437,6 +1381,93 @@ CopilotClient <- R6::R6Class(
       session <- get(session_id, envir = private$sessions, inherits = FALSE)
       session$handle_memory_store(params)
       json_rpc_null()
+    },
+
+    # hostPolicy.preCheck: route by sessionId to the session's experimental pre-check handler.
+    handle_host_policy_pre_check = function(params) {
+      session_id <- params$sessionId
+      session <- NULL
+      if (is_single_string(session_id) &&
+          exists(session_id, envir = private$sessions, inherits = FALSE)) {
+        session <- get(session_id, envir = private$sessions, inherits = FALSE)
+      }
+      if (is.null(session) || !session$has_host_policy_pre_check()) {
+        stop(json_rpc_error(-32600L, "Host policy pre-check owner is unavailable"))
+      }
+      session$handle_host_policy_pre_check(params)
+    },
+
+    # Wire a new session's handlers (before it is routed and opened).
+    register_session_handlers = function(session, tools = NULL, on_permission_request = NULL,
+                                         on_user_input_request = NULL, hooks = NULL,
+                                         on_elicitation_request = NULL, commands = NULL,
+                                         on_shell_authentication_request = NULL,
+                                         store_memory = NULL, on_mcp_auth_request = NULL,
+                                         host_policy_pre_check = NULL) {
+      if (!is.null(tools)) session$register_tools(tools)
+      if (!is.null(on_permission_request)) session$register_permission_handler(on_permission_request)
+      if (!is.null(on_user_input_request)) session$register_user_input_handler(on_user_input_request)
+      if (!is.null(hooks)) session$register_hooks(hooks)
+      if (!is.null(on_elicitation_request)) session$register_elicitation_handler(on_elicitation_request)
+      if (!is.null(commands)) session$register_commands(commands)
+      if (!is.null(on_shell_authentication_request)) {
+        session$register_shell_authentication_handler(on_shell_authentication_request)
+      }
+      if (!is.null(store_memory)) session$register_memory_store(store_memory)
+      if (!is.null(on_mcp_auth_request)) session$register_mcp_auth_handler(on_mcp_auth_request)
+      if (!is.null(host_policy_pre_check)) {
+        session$register_host_policy_pre_check(host_policy_pre_check)
+      }
+      invisible(NULL)
+    },
+
+    # Register a session before session.create / session.resume so requests and events the
+    # runtime sends while it opens the session are routed. Returns the session it replaced.
+    route_session = function(session) {
+      sid <- session$session_id
+      replaced <- get0(sid, envir = private$sessions, inherits = FALSE)
+      assign(sid, session, envir = private$sessions)
+      replaced
+    },
+
+    # Undo route_session after a failed create/resume.
+    unroute_session = function(session, replaced) {
+      sid <- session$session_id
+      current <- get0(sid, envir = private$sessions, inherits = FALSE)
+      if (identical(current, session)) {
+        if (is.null(replaced)) {
+          rm(list = sid, envir = private$sessions)
+        } else {
+          assign(sid, replaced, envir = private$sessions)
+        }
+      }
+      invisible(NULL)
+    },
+
+    # Enable the experimental host policy pre-check only when the runtime reports support.
+    configure_host_policy_pre_check = function(session, options) {
+      if (is.null(options)) return(invisible(NULL))
+      capabilities <- session$get_permission_capabilities()
+      if (!isTRUE(capabilities[["hostPolicyPreCheck"]])) return(invisible(NULL))
+      session$configure_permissions(list(
+        hostPolicyPreCheck = list(enabled = TRUE, policyRevision = options[["policy_revision"]])
+      ))
+      invisible(NULL)
+    },
+
+    # Ask the runtime to deliver mcp.oauth_required events to this connection. Best-effort:
+    # older runtimes without session.eventLog.registerInterest keep their own OAuth flow.
+    register_mcp_auth_interest = function(session) {
+      tryCatch(
+        private$client$request("session.eventLog.registerInterest", list(
+          sessionId = session$session_id, eventType = "mcp.oauth_required"
+        )),
+        error = function(e) {
+          warning(paste0("MCP OAuth handler not registered with the runtime: ",
+                         conditionMessage(e)), call. = FALSE)
+        }
+      )
+      invisible(NULL)
     },
 
     # --- GitHub token provider registry (gitHubToken.getToken) ---
@@ -2304,6 +2335,9 @@ group_session_params <- function(flat, is_resume = FALSE) {
 }
 
 #' Build the wire tool definitions (\code{tools.definitions}) for a list of Tool objects.
+#'
+#' A tool with a handler is declared with \code{hasHandler = TRUE}: the runtime then sends its
+#' calls to this client as \code{external_tool.requested} events.
 #' @keywords internal
 tool_definitions_to_wire <- function(tools) {
   tool_defs <- list()
@@ -2313,9 +2347,62 @@ tool_definitions_to_wire <- function(tools) {
     if (!is.null(tool$parameters)) defn$parameters <- tool$parameters
     if (!is.null(tool$idempotent)) defn$idempotent <- isTRUE(tool$idempotent)
     if (isTRUE(tool$skip_permission)) defn$skipPermission <- TRUE
+    if (is.function(tool$handler)) defn$hasHandler <- TRUE
     tool_defs <- c(tool_defs, list(defn))
   }
   tool_defs
+}
+
+#' Add the extension discovery options shared by session.create and session.resume.
+#'
+#' \code{extensionSources} carries only the members that are set; \code{extensionPaths} is sent
+#' whenever supplied, including an empty vector (on resume it removes earlier entries).
+#' @keywords internal
+add_extension_options <- function(payload, extension_sources = NULL, extension_paths = NULL) {
+  if (!is.null(extension_sources)) {
+    sources <- config_to_wire(extension_sources)
+    wire <- empty_json_object()
+    for (key in c("user", "project", "plugins")) {
+      value <- sources[[key]]
+      if (!is.null(value)) wire[[key]] <- isTRUE(value)
+    }
+    if (length(wire) > 0) payload$extensionSources <- wire
+  }
+  if (!is.null(extension_paths)) payload[["extensionPaths"]] <- as.list(as.character(extension_paths))
+  payload
+}
+
+#' Convert \code{mcp_servers} (a named list of MCPLocalServerConfig / MCPRemoteServerConfig
+#' objects or wire lists) to the wire map. A \code{defer_tools} member of a plain list is sent
+#' as \code{deferTools}.
+#' @keywords internal
+mcp_servers_to_wire <- function(mcp_servers) {
+  if (!is.list(mcp_servers) || is.null(names(mcp_servers))) return(mcp_servers)
+  for (name in names(mcp_servers)) {
+    server <- config_to_wire(mcp_servers[[name]])
+    if (is.list(server) && !is.null(server[["defer_tools"]])) {
+      if (is.null(server[["deferTools"]])) server[["deferTools"]] <- server[["defer_tools"]]
+      server[["defer_tools"]] <- NULL
+    }
+    mcp_servers[[name]] <- server
+  }
+  mcp_servers
+}
+
+#' Validate the experimental \code{host_policy_pre_check} option.
+#' @keywords internal
+validate_host_policy_pre_check <- function(options) {
+  if (is.null(options)) return(invisible(NULL))
+  revision <- if (is.list(options)) options[["policy_revision"]]
+  if (!is.list(options) || !is.function(options[["on_request"]]) ||
+      !is.numeric(revision) || length(revision) != 1L || is.na(revision) ||
+      revision < 0 || revision > 9007199254740991 || revision != floor(revision)) {
+    stop(paste0(
+      "host_policy_pre_check must be list(policy_revision = <integer from 0 to 2^53-1>, ",
+      "on_request = function(request))"
+    ))
+  }
+  invisible(NULL)
 }
 
 #' Wire (camelCase) names of NamedProviderConfig / ProviderModelConfig members.
@@ -2745,11 +2832,12 @@ with_policy_helper_failure <- function(e) {
 
 #' Map a permission handler result to an SDK protocol 4 permission decision
 #'
-#' Protocol 4 kinds ("approve-once", "approve-for-session", "approve-permanently", "reject",
-#' "user-not-available") are sent as given. Earlier kinds are mapped: "approved" to
-#' "approve-once", "denied-interactively-by-user" to "reject", and the other "denied-*"
-#' kinds to "user-not-available". \code{TRUE} / \code{FALSE} approve once or reject.
-#' "no-result" returns \code{NULL}, leaving the request pending for another client.
+#' Protocol 4 kinds ("approve-once", "approve-for-session", "approve-for-location", "reject",
+#' "user-not-available") are sent as given, with an optional \code{feedback} string. Earlier
+#' kinds are aliases: "approved" maps to "approve-once" and every "denied-*" kind maps to
+#' "reject" (the runtime fails the tool on the legacy denial kinds). \code{TRUE} / \code{FALSE}
+#' approve once or reject. "no-result" returns \code{NULL}, leaving the request pending for
+#' another client.
 #'
 #' @param result Handler result: a list with \code{kind}, a single string, or a logical.
 #' @return Named list or NULL.
@@ -2766,9 +2854,9 @@ permission_decision_to_v4 <- function(result) {
   legacy <- c(
     "approved" = "approve-once",
     "denied-interactively-by-user" = "reject",
-    "denied-by-rules" = "user-not-available",
-    "denied-no-approval-rule-and-could-not-request-from-user" = "user-not-available",
-    "denied-by-content-exclusion-policy" = "user-not-available"
+    "denied-by-rules" = "reject",
+    "denied-no-approval-rule-and-could-not-request-from-user" = "reject",
+    "denied-by-content-exclusion-policy" = "reject"
   )
   if (kind %in% names(legacy)) {
     return(list(kind = legacy[[kind]]))

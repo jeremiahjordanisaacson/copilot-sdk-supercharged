@@ -38,6 +38,8 @@ CopilotSession <- R6::R6Class(
       private$trace_context_provider <- NULL
       private$hooks <- NULL
       private$disconnect_callbacks <- list()
+      private$pending_tools <- new.env(parent = emptyenv())
+      private$disconnected <- FALSE
     },
 
     #' @description Send a message to this session.
@@ -211,12 +213,6 @@ CopilotSession <- R6::R6Class(
     #' @param event SessionEvent R6 object.
     #' @keywords internal
     dispatch_event = function(event) {
-      # Handle elicitation.requested events internally
-      if (identical(event$type, "elicitation.requested") &&
-          !is.null(private$elicitation_handler)) {
-        private$handle_elicitation_request(event$data)
-      }
-
       for (handler in private$event_handlers) {
         tryCatch(
           handler(event),
@@ -225,6 +221,33 @@ CopilotSession <- R6::R6Class(
           }
         )
       }
+    },
+
+    #' @description Answer a protocol 4 broadcast request event.
+    #'
+    #' The runtime delivers custom tool calls, permission prompts, elicitations, slash commands
+    #' and MCP OAuth requests as session events (\code{external_tool.requested},
+    #' \code{permission.requested}, \code{elicitation.requested}, \code{command.execute},
+    #' \code{mcp.oauth_required}) that this session answers with session RPCs. Answers are sent
+    #' without waiting for their response because this runs inside the message loop; a
+    #' \code{{success: false}} answer (another client answered first) is not an error.
+    #' @param event_dict Named list. The raw event (\code{type}, \code{data}, ...).
+    #' @keywords internal
+    handle_broadcast_event = function(event_dict) {
+      if (isTRUE(private$disconnected)) return(invisible(NULL))
+      type <- event_dict[["type"]]
+      data <- event_dict[["data"]]
+      if (!is_single_string(type) || !is.list(data)) return(invisible(NULL))
+      switch(type,
+        "external_tool.requested" = private$handle_external_tool_requested(data),
+        "external_tool.completed" = private$handle_external_tool_completed(data),
+        "permission.requested" = private$handle_permission_requested(data),
+        "elicitation.requested" = private$handle_elicitation_requested(data),
+        "command.execute" = private$handle_command_execute(data),
+        "mcp.oauth_required" = private$handle_mcp_oauth_required(data),
+        NULL
+      )
+      invisible(NULL)
     },
 
     #' @description Register custom tool handlers.
@@ -260,33 +283,6 @@ CopilotSession <- R6::R6Class(
     #' @keywords internal
     has_permission_handler = function() {
       !is.null(private$permission_handler)
-    },
-
-    #' @description Handle a permission request from the CLI.
-    #' @param request Named list. The permission request data.
-    #' @return Named list with permission decision.
-    #' @keywords internal
-    handle_permission_request = function(request) {
-      if (is.null(private$permission_handler)) {
-        return(list(kind = "denied-no-approval-rule-and-could-not-request-from-user"))
-      }
-
-      tryCatch(
-        {
-          result <- private$permission_handler(
-            request,
-            list(session_id = self$session_id)
-          )
-          if (inherits(result, "PermissionRequestResult")) {
-            result$to_list()
-          } else {
-            result
-          }
-        },
-        error = function(e) {
-          list(kind = "denied-no-approval-rule-and-could-not-request-from-user")
-        }
-      )
     },
 
     #' @description Register a user input handler.
@@ -338,7 +334,10 @@ CopilotSession <- R6::R6Class(
     },
 
     #' @description Register an elicitation request handler.
-    #' @param handler Function or NULL. Called with (context, request_id).
+    #' @param handler Function or NULL. Called with a context list (\code{session_id},
+    #'   \code{request_id}, \code{message}, \code{requested_schema}, \code{mode},
+    #'   \code{elicitation_source}, \code{url}, \code{meta}); returns an ElicitationResult or a
+    #'   list with \code{action} ("accept", "decline" or "cancel") and optional \code{content}.
     #' @keywords internal
     register_elicitation_handler = function(handler) {
       private$elicitation_handler <- handler
@@ -448,10 +447,91 @@ CopilotSession <- R6::R6Class(
     },
 
     #' @description Register slash commands for this session.
-    #' @param commands List of CommandDefinition objects or NULL.
+    #' @param commands List of CommandDefinition objects (or lists with \code{name} and
+    #'   \code{handler}) or NULL. A handler is called with a context list
+    #'   (\code{session_id}, \code{command}, \code{command_name}, \code{args}) when the command
+    #'   runs (\code{command.execute}); an error it raises is reported to the runtime.
     #' @keywords internal
     register_commands = function(commands) {
       private$commands <- commands
+      private$command_handlers <- list()
+      for (command in commands) {
+        name <- command[["name"]]
+        handler <- command[["handler"]]
+        if (is_single_string(name) && is.function(handler)) {
+          private$command_handlers[[name]] <- handler
+        }
+      }
+      invisible(NULL)
+    },
+
+    #' @description Register the MCP OAuth handler (\code{on_mcp_auth_request}).
+    #' @param handler Function or NULL. Called with the \code{mcp.oauth_required} event data
+    #'   and a context list (\code{session_id}).
+    #' @keywords internal
+    register_mcp_auth_handler = function(handler) {
+      private$mcp_auth_handler <- handler
+      invisible(NULL)
+    },
+
+    #' @description Register the experimental host policy pre-check option.
+    #' @param options List with \code{policy_revision} and \code{on_request}, or NULL.
+    #' @keywords internal
+    register_host_policy_pre_check = function(options) {
+      private$host_policy_pre_check <- options
+      invisible(NULL)
+    },
+
+    #' @description Whether a host policy pre-check handler is registered.
+    #' @return Logical.
+    #' @keywords internal
+    has_host_policy_pre_check = function() {
+      !isTRUE(private$disconnected) && is.function(private$host_policy_pre_check[["on_request"]])
+    },
+
+    #' @description Answer a \code{hostPolicy.preCheck} request with the registered handler.
+    #' @param params Named list. The HostPolicyPreCheckRequest.
+    #' @return Named list \code{list(decision = "approve" | "defer", policyRevision = ...)}.
+    #' @keywords internal
+    handle_host_policy_pre_check = function(params) {
+      handler <- private$host_policy_pre_check[["on_request"]]
+      if (!is.function(handler)) stop("Host policy pre-check owner is unavailable")
+      request <- list(
+        session_id = params[["sessionId"]],
+        request_id = params[["requestId"]],
+        permission_request = params[["permissionRequest"]],
+        prompt_request = params[["promptRequest"]],
+        agent_mode = params[["agentMode"]],
+        policy_revision = params[["policyRevision"]]
+      )
+      host_policy_result_to_wire(handler(request), params[["policyRevision"]])
+    },
+
+    #' @description Read the session's permission capabilities
+    #'   (\code{session.permissions.getCapabilities}, experimental).
+    #' @return Named list (\code{assistedApproval}, \code{bypassPermissions}, and
+    #'   \code{hostPolicyPreCheck} when the runtime supports it).
+    get_permission_capabilities = function() {
+      private$client$request(
+        "session.permissions.getCapabilities",
+        list(sessionId = self$session_id)
+      )
+    },
+
+    #' @description Configure the session's permission behavior
+    #'   (\code{session.permissions.configure}, experimental).
+    #' @param params Named list of PermissionsConfigureParams members, all optional and sent
+    #'   as given, for example
+    #'   \code{list(hostPolicyPreCheck = list(enabled = TRUE, policyRevision = 1))},
+    #'   \code{approveAllToolPermissionRequests}, \code{approveAllReadPermissionRequests},
+    #'   \code{assistedApprovalInstructions} or \code{hostPolicyPermissionHandler}.
+    #' @return Named list (\code{success}).
+    configure_permissions = function(params = list()) {
+      payload <- list(sessionId = self$session_id)
+      for (key in names(params)) {
+        if (!is.null(params[[key]])) payload[[key]] <- params[[key]]
+      }
+      private$client$request("session.permissions.configure", payload)
     },
 
     #' @description Set default message-send options applied to subsequent sends.
@@ -534,6 +614,11 @@ CopilotSession <- R6::R6Class(
       private$hooks <- NULL
       private$shell_authentication_handler <- NULL
       private$memory_store_handler <- NULL
+      private$elicitation_handler <- NULL
+      private$command_handlers <- list()
+      private$mcp_auth_handler <- NULL
+      private$host_policy_pre_check <- NULL
+      private$disconnected <- TRUE
       callbacks <- private$disconnect_callbacks
       private$disconnect_callbacks <- list()
       for (callback in callbacks) {
@@ -620,38 +705,295 @@ CopilotSession <- R6::R6Class(
     disconnect_callbacks = NULL,
     shell_authentication_handler = NULL,
     memory_store_handler = NULL,
+    command_handlers = NULL,
+    mcp_auth_handler = NULL,
+    host_policy_pre_check = NULL,
+    pending_tools = NULL,
+    disconnected = FALSE,
 
-    handle_elicitation_request = function(data) {
-      request_id <- data$requestId
+    # Send a session RPC answer without waiting for its response (we may be inside the message
+    # loop). A transport failure is reported as a warning: the runtime still owns the request.
+    answer = function(method, params) {
+      if (isTRUE(private$disconnected)) return(invisible(NULL))
+      tryCatch(
+        private$client$request_no_wait(method, params),
+        error = function(e) {
+          warning(paste0("Failed to send ", method, ": ", conditionMessage(e)), call. = FALSE)
+        }
+      )
+      invisible(NULL)
+    },
+
+    handle_external_tool_requested = function(data) {
+      request_id <- data[["requestId"]]
+      tool_name <- data[["toolName"]]
+      if (!is_single_string(request_id) || !is_single_string(tool_name)) return(invisible(NULL))
+      # Another connection may own the tool: never answer for a tool without a local handler.
+      if (isFALSE(data[["hasHandler"]])) return(invisible(NULL))
+      handler <- private$tool_handlers[[tool_name]]
+      if (!is.function(handler)) return(invisible(NULL))
+      pending <- private$pending_tools
+      if (exists(request_id, envir = pending, inherits = FALSE)) return(invisible(NULL))
+      assign(request_id, "running", envir = pending)
+
+      invocation <- ToolInvocation$new(
+        session_id = self$session_id,
+        tool_call_id = data[["toolCallId"]] %||% "",
+        tool_name = tool_name,
+        arguments = data[["arguments"]],
+        request_id = request_id
+      )
+      session_id <- self$session_id
+      client <- private$client
+      invocation$set_progress_reporter(function(message) {
+        if (isTRUE(private$disconnected)) return(invisible(NULL))
+        client$request_no_wait("session.tools.reportProgress", list(
+          sessionId = session_id, requestId = request_id, message = message
+        ))
+      })
+      outcome <- tryCatch(
+        list(result = tool_result_to_wire(handler(invocation))),
+        error = function(e) list(error = condition_message_or_default(e))
+      )
+      # The handler is done: progress reports from a retained invocation do nothing.
+      invocation$set_progress_reporter(NULL)
+
+      # Claim the request before answering. external_tool.completed for a request that has
+      # not been claimed (it can only arrive while the handler ran) means another client
+      # answered or the call was cancelled: do not answer it.
+      state <- get0(request_id, envir = pending, inherits = FALSE)
+      if (!is.null(state)) rm(list = request_id, envir = pending)
+      if (!identical(state, "running")) return(invisible(NULL))
+
+      params <- list(sessionId = self$session_id, requestId = request_id)
+      if (is.null(outcome$error)) {
+        # A result that cannot be encoded would leave the call unanswered: answer an error.
+        encoded <- tryCatch(
+          {
+            jsonlite::toJSON(outcome$result, auto_unbox = TRUE, null = "null")
+            TRUE
+          },
+          error = function(e) conditionMessage(e)
+        )
+        if (isTRUE(encoded)) {
+          params$result <- outcome$result
+        } else {
+          params$error <- paste0("failed to serialize tool result: ", encoded)
+        }
+      } else {
+        params$error <- outcome$error
+      }
+      private$answer("session.tools.handlePendingToolCall", params)
+    },
+
+    handle_external_tool_completed = function(data) {
+      request_id <- data[["requestId"]]
+      if (!is_single_string(request_id)) return(invisible(NULL))
+      if (exists(request_id, envir = private$pending_tools, inherits = FALSE)) {
+        assign(request_id, "completed", envir = private$pending_tools)
+      }
+      invisible(NULL)
+    },
+
+    handle_permission_requested = function(data) {
+      request_id <- data[["requestId"]]
+      if (!is_single_string(request_id)) return(invisible(NULL))
+      # Already resolved by a permissionRequest hook: no client action needed.
+      if (isTRUE(data[["resolvedByHook"]])) return(invisible(NULL))
+      handler <- private$permission_handler
+      if (!is.function(handler)) return(invisible(NULL))
+
+      context <- list(session_id = self$session_id, request_id = request_id)
+      optional <- c(
+        prompt_request = "promptRequest", agent_mode = "agentMode",
+        permission_mode = "permissionMode", owner_session_id = "ownerSessionId",
+        assisted_approval_assessment = "assistedApprovalAssessment",
+        program_tool_call_id = "programToolCallId"
+      )
+      for (name in names(optional)) {
+        value <- data[[optional[[name]]]]
+        if (!is.null(value)) context[[name]] <- value
+      }
+
+      decision <- tryCatch(
+        {
+          result <- handler(data[["permissionRequest"]], context)
+          if (inherits(result, "PermissionRequestResult")) result <- result$to_list()
+          permission_decision_to_v4(result)
+        },
+        error = function(e) list(kind = "user-not-available")
+      )
+      # "no-result" leaves the request for another client.
+      if (is.null(decision)) return(invisible(NULL))
+      private$answer("session.permissions.handlePendingPermissionRequest", list(
+        sessionId = self$session_id, requestId = request_id, result = decision
+      ))
+    },
+
+    handle_elicitation_requested = function(data) {
+      handler <- private$elicitation_handler
+      request_id <- data[["requestId"]]
+      if (!is.function(handler) || !is_single_string(request_id)) return(invisible(NULL))
       context <- list(
         session_id = self$session_id,
         request_id = request_id,
-        message = data$message,
-        requested_schema = data$requestedSchema,
-        mode = data$mode,
-        elicitation_source = data$elicitationSource,
-        url = data$url,
+        message = data[["message"]],
+        requested_schema = data[["requestedSchema"]],
+        mode = data[["mode"]],
+        elicitation_source = data[["elicitationSource"]],
+        url = data[["url"]],
         meta = data[["_meta"]]
       )
-
-      tryCatch(
-        {
-          result <- private$elicitation_handler(context)
-          private$client$request("ui.handlePendingElicitation", list(
-            requestId = request_id,
-            result = elicitation_result_to_wire(result)
-          ))
-        },
-        error = function(e) {
-          tryCatch(
-            private$client$request("ui.handlePendingElicitation", list(
-              requestId = request_id,
-              result = list(action = "cancel")
-            )),
-            error = function(e2) NULL
-          )
-        }
+      result <- tryCatch(
+        elicitation_result_to_wire(handler(context)),
+        error = function(e) NULL
       )
+      # A failed handler cancels so the request does not hang.
+      if (!is.list(result) || !is_single_string(result[["action"]])) {
+        result <- list(action = "cancel")
+      }
+      private$answer("session.ui.handlePendingElicitation", list(
+        sessionId = self$session_id, requestId = request_id, result = result
+      ))
+    },
+
+    handle_command_execute = function(data) {
+      request_id <- data[["requestId"]]
+      if (!is_single_string(request_id)) return(invisible(NULL))
+      command_name <- data[["commandName"]] %||% ""
+      params <- list(sessionId = self$session_id, requestId = request_id)
+      handler <- if (is_single_string(command_name)) private$command_handlers[[command_name]]
+      if (!is.function(handler)) {
+        params$error <- paste0("Unknown command: ", command_name)
+      } else {
+        context <- list(
+          session_id = self$session_id,
+          command = data[["command"]] %||% "",
+          command_name = command_name,
+          args = data[["args"]] %||% ""
+        )
+        failure <- tryCatch(
+          {
+            handler(context)
+            NULL
+          },
+          error = function(e) condition_message_or_default(e)
+        )
+        if (!is.null(failure)) params$error <- failure
+      }
+      private$answer("session.commands.handlePendingCommand", params)
+    },
+
+    handle_mcp_oauth_required = function(data) {
+      request_id <- data[["requestId"]]
+      if (!is_single_string(request_id)) return(invisible(NULL))
+      handler <- private$mcp_auth_handler
+      if (!is.function(handler)) {
+        warning(paste0(
+          "Received MCP OAuth request without a registered MCP auth handler. SessionId=",
+          self$session_id, ", RequestId=", request_id
+        ), call. = FALSE)
+        return(invisible(NULL))
+      }
+      response <- tryCatch(
+        mcp_auth_result_to_wire(
+          handler(data, list(session_id = self$session_id)),
+          isTRUE(data[["runtimeRefreshSupported"]])
+        ),
+        error = function(e) list(kind = "cancelled")
+      )
+      private$answer("session.mcp.oauth.handlePendingRequest", list(
+        sessionId = self$session_id, requestId = request_id, result = response
+      ))
     }
   )
 )
+
+#' TRUE for a single non-NA string.
+#' @keywords internal
+is_single_string <- function(x) {
+  is.character(x) && length(x) == 1L && !is.na(x)
+}
+
+#' The message of a condition, or its class when the message is empty (an empty error would
+#' read as no error).
+#' @keywords internal
+condition_message_or_default <- function(e) {
+  message <- conditionMessage(e)
+  if (!is_single_string(message) || !nzchar(message)) message <- class(e)[[1]] %||% "Error"
+  message
+}
+
+#' Convert a tool handler's return value to the \code{result} of
+#' \code{session.tools.handlePendingToolCall}.
+#'
+#' A ToolResultObject or a list with \code{textResultForLlm} is sent as a tool result object, a
+#' string as a success result, NULL as a failure ("Tool returned no result."), and anything
+#' else is JSON-encoded as a success result.
+#' @keywords internal
+tool_result_to_wire <- function(res) {
+  result <- if (is.null(res)) {
+    list(
+      textResultForLlm = "Tool returned no result.",
+      resultType = "failure",
+      error = "tool returned no result"
+    )
+  } else if (inherits(res, "ToolResultObject")) {
+    res$to_list()
+  } else if (is.list(res) && !is.null(res[["textResultForLlm"]])) {
+    res
+  } else if (is.character(res) && length(res) == 1L) {
+    list(textResultForLlm = res, resultType = "success")
+  } else {
+    list(
+      textResultForLlm = as.character(jsonlite::toJSON(res, auto_unbox = TRUE)),
+      resultType = "success"
+    )
+  }
+  # Empty telemetry would encode as a JSON array; the runtime expects an object.
+  if (length(result[["toolTelemetry"]]) == 0) result[["toolTelemetry"]] <- NULL
+  result
+}
+
+#' Convert an \code{on_mcp_auth_request} result to the \code{session.mcp.oauth.handlePendingRequest}
+#' result: a non-empty \code{accessToken} (or a single string) becomes \code{kind = "token"},
+#' \code{kind = "runtimeRefresh"} is kept when the request supports it, anything else cancels.
+#' @keywords internal
+mcp_auth_result_to_wire <- function(result, runtime_refresh_supported = FALSE) {
+  if (is_single_string(result) && nzchar(result)) return(list(kind = "token", accessToken = result))
+  result <- config_to_wire(result)
+  if (!is.list(result)) return(list(kind = "cancelled"))
+  kind <- result[["kind"]]
+  if (identical(kind, "cancelled")) return(list(kind = "cancelled"))
+  token <- result[["accessToken"]] %||% result[["access_token"]]
+  if (is_single_string(token) && nzchar(token)) {
+    wire <- list(kind = "token", accessToken = token)
+    token_type <- result[["tokenType"]] %||% result[["token_type"]]
+    if (!is.null(token_type)) wire$tokenType <- token_type
+    expires_in <- result[["expiresIn"]] %||% result[["expires_in"]]
+    if (!is.null(expires_in)) wire$expiresIn <- expires_in
+    refresh_token <- result[["refreshToken"]] %||% result[["refresh_token"]]
+    if (!is.null(refresh_token)) wire$refreshToken <- refresh_token
+    return(wire)
+  }
+  if (identical(kind, "runtimeRefresh") && isTRUE(runtime_refresh_supported)) {
+    return(list(kind = "runtimeRefresh"))
+  }
+  list(kind = "cancelled")
+}
+
+#' Convert a host policy pre-check handler result to a HostPolicyPreCheckResult.
+#'
+#' Accepts \code{"approve"} / \code{"defer"} or a list with \code{decision} and an optional
+#' \code{policy_revision} (or \code{policyRevision}); the revision defaults to the request's.
+#' @keywords internal
+host_policy_result_to_wire <- function(result, policy_revision) {
+  if (is_single_string(result)) result <- list(decision = result)
+  result <- config_to_wire(result)
+  decision <- if (is.list(result)) result[["decision"]]
+  if (!is_single_string(decision) || !(decision %in% c("approve", "defer"))) {
+    stop("Host policy pre-check handler must return decision \"approve\" or \"defer\"")
+  }
+  revision <- result[["policyRevision"]] %||% result[["policy_revision"]] %||% policy_revision
+  list(decision = decision, policyRevision = revision)
+}

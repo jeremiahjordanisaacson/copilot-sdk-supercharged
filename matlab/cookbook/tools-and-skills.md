@@ -27,11 +27,13 @@ end
 
 ## Registering Multiple Tools
 
-Pass a cell array of tools when creating the session:
+Pass a cell array of tools when creating the session. Custom tools need
+permission, so register a permission handler (or set `SkipPermission`):
 
 ```matlab
 tools = {fileTool, weatherTool, calcTool};
-config = copilot.SessionConfig('Model', 'gpt-5', 'Tools', tools);
+config = copilot.SessionConfig('Model', 'gpt-5', 'Tools', tools, ...
+    'OnPermissionRequest', @(request) 'approve-once');
 session = client.createSession(config);
 ```
 

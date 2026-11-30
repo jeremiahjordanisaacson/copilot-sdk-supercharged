@@ -17,6 +17,12 @@
 #' @field data List. Event-specific data payload.
 #' @field ephemeral Logical or NULL. Whether this event is ephemeral.
 #' @field parent_id Character or NULL. Parent event UUID.
+#' @field occurred_at Character or NULL. ISO 8601 time the event originally happened (wire
+#'   \code{occurredAt}). On copies recorded later, such as a sub-agent's event forwarded to its
+#'   parent, \code{timestamp} is when the copy was recorded and \code{occurred_at} is when the
+#'   event happened. NULL when the runtime does not send it.
+#' @field agent_id Character or NULL. Sub-agent that emitted the event (wire \code{agentId});
+#'   NULL for the main agent.
 #' @export
 SessionEvent <- R6::R6Class(
   "SessionEvent",
@@ -27,6 +33,8 @@ SessionEvent <- R6::R6Class(
     data = NULL,
     ephemeral = NULL,
     parent_id = NULL,
+    occurred_at = NULL,
+    agent_id = NULL,
 
     #' @description Create a new SessionEvent.
     #' @param type Event type string.
@@ -35,13 +43,18 @@ SessionEvent <- R6::R6Class(
     #' @param data Event data as a named list.
     #' @param ephemeral Logical or NULL.
     #' @param parent_id Parent event UUID string or NULL.
-    initialize = function(type, id, timestamp, data, ephemeral = NULL, parent_id = NULL) {
+    #' @param occurred_at ISO 8601 string or NULL (wire \code{occurredAt}).
+    #' @param agent_id Character or NULL (wire \code{agentId}).
+    initialize = function(type, id, timestamp, data, ephemeral = NULL, parent_id = NULL,
+                          occurred_at = NULL, agent_id = NULL) {
       self$type <- type
       self$id <- id
       self$timestamp <- timestamp
       self$data <- data
       self$ephemeral <- ephemeral
       self$parent_id <- parent_id
+      self$occurred_at <- occurred_at
+      self$agent_id <- agent_id
     },
 
     #' @description Convert to list for JSON serialization.
@@ -54,6 +67,8 @@ SessionEvent <- R6::R6Class(
       )
       if (!is.null(self$ephemeral)) result$ephemeral <- self$ephemeral
       if (!is.null(self$parent_id)) result$parentId <- self$parent_id
+      if (!is.null(self$occurred_at)) result$occurredAt <- self$occurred_at
+      if (!is.null(self$agent_id)) result$agentId <- self$agent_id
       result
     }
   )
@@ -71,7 +86,9 @@ session_event_from_list <- function(obj) {
     timestamp = obj$timestamp %||% "",
     data = obj$data %||% list(),
     ephemeral = obj$ephemeral,
-    parent_id = obj$parentId
+    parent_id = obj$parentId,
+    occurred_at = obj[["occurredAt"]],
+    agent_id = obj[["agentId"]]
   )
 }
 
@@ -1570,6 +1587,8 @@ ToolResultObject <- R6::R6Class(
 #' @field tool_call_id Character. Unique ID for this tool call.
 #' @field tool_name Character. Name of the tool being called.
 #' @field arguments Any. The arguments passed to the tool.
+#' @field request_id Character or NULL. The runtime's pending external tool request ID (the
+#'   \code{requestId} of the \code{external_tool.requested} event).
 #' @export
 ToolInvocation <- R6::R6Class(
   "ToolInvocation",
@@ -1578,18 +1597,48 @@ ToolInvocation <- R6::R6Class(
     tool_call_id = NULL,
     tool_name = NULL,
     arguments = NULL,
+    request_id = NULL,
 
     #' @description Create a new ToolInvocation.
     #' @param session_id Character.
     #' @param tool_call_id Character.
     #' @param tool_name Character.
     #' @param arguments Any.
-    initialize = function(session_id, tool_call_id, tool_name, arguments = NULL) {
+    #' @param request_id Character or NULL.
+    initialize = function(session_id, tool_call_id, tool_name, arguments = NULL,
+                          request_id = NULL) {
       self$session_id <- session_id
       self$tool_call_id <- tool_call_id
       self$tool_name <- tool_name
       self$arguments <- arguments
+      self$request_id <- request_id
+    },
+
+    #' @description Report progress for this tool call (experimental). Sends
+    #'   \code{session.tools.reportProgress}; the runtime turns each report into a
+    #'   \code{tool.execution_progress} event with this call's \code{toolCallId}. Best-effort:
+    #'   failures (including runtimes without the method) are ignored, and calls made after the
+    #'   handler returned or the session disconnected do nothing.
+    #' @param message Character. Progress message.
+    #' @return Invisible NULL.
+    report_progress = function(message) {
+      reporter <- private$reporter
+      if (is.function(reporter)) {
+        tryCatch(reporter(as.character(message)[[1]]), error = function(e) NULL)
+      }
+      invisible(NULL)
+    },
+
+    #' @description Set or clear (NULL) the function that sends progress reports.
+    #' @param reporter Function(message) or NULL.
+    #' @keywords internal
+    set_progress_reporter = function(reporter) {
+      private$reporter <- reporter
+      invisible(NULL)
     }
+  ),
+  private = list(
+    reporter = NULL
   )
 )
 
@@ -2042,6 +2091,10 @@ AgentConfig <- R6::R6Class(
 #' @field args Character vector. Command arguments.
 #' @field env Named character vector or NULL. Environment variables.
 #' @field cwd Character or NULL. Working directory.
+#' @field defer_tools Character or NULL. Tool deferral (wire \code{deferTools}):
+#'   \code{MCP_DEFER_TOOLS_NEVER} keeps the server's tools in the model's initial tool list even
+#'   when tool search is enabled, \code{MCP_DEFER_TOOLS_AUTO} lets the runtime defer them behind
+#'   tool search, NULL uses the runtime default.
 #' @export
 MCPLocalServerConfig <- R6::R6Class(
   "MCPLocalServerConfig",
@@ -2053,6 +2106,7 @@ MCPLocalServerConfig <- R6::R6Class(
     args = NULL,
     env = NULL,
     cwd = NULL,
+    defer_tools = NULL,
 
     #' @description Create a new MCPLocalServerConfig.
     #' @param command Character. Command to run.
@@ -2062,8 +2116,10 @@ MCPLocalServerConfig <- R6::R6Class(
     #' @param timeout Integer or NULL.
     #' @param env Named character vector or NULL.
     #' @param cwd Character or NULL.
+    #' @param defer_tools Character or NULL. "auto" or "never" (wire \code{deferTools}).
     initialize = function(command, args = character(0), tools = c("*"),
-                          type = NULL, timeout = NULL, env = NULL, cwd = NULL) {
+                          type = NULL, timeout = NULL, env = NULL, cwd = NULL,
+                          defer_tools = NULL) {
       self$command <- command
       self$args <- args
       self$tools <- tools
@@ -2071,6 +2127,7 @@ MCPLocalServerConfig <- R6::R6Class(
       self$timeout <- timeout
       self$env <- env
       self$cwd <- cwd
+      self$defer_tools <- defer_tools
     },
 
     #' @description Convert to list for JSON serialization.
@@ -2080,6 +2137,7 @@ MCPLocalServerConfig <- R6::R6Class(
       if (!is.null(self$timeout)) result$timeout <- self$timeout
       if (!is.null(self$env)) result$env <- self$env
       if (!is.null(self$cwd)) result$cwd <- self$cwd
+      if (!is.null(self$defer_tools)) result$deferTools <- self$defer_tools
       result
     }
   )
@@ -2094,6 +2152,8 @@ MCPLocalServerConfig <- R6::R6Class(
 #' @field timeout Integer or NULL. Tool call timeout in ms.
 #' @field url Character. Server URL.
 #' @field headers Named character vector or NULL. HTTP headers.
+#' @field defer_tools Character or NULL. Tool deferral (wire \code{deferTools}), see
+#'   \code{MCPLocalServerConfig}.
 #' @export
 MCPRemoteServerConfig <- R6::R6Class(
   "MCPRemoteServerConfig",
@@ -2103,6 +2163,7 @@ MCPRemoteServerConfig <- R6::R6Class(
     timeout = NULL,
     url = NULL,
     headers = NULL,
+    defer_tools = NULL,
 
     #' @description Create a new MCPRemoteServerConfig.
     #' @param url Character. Server URL.
@@ -2110,13 +2171,15 @@ MCPRemoteServerConfig <- R6::R6Class(
     #' @param tools Character vector. Default c("*").
     #' @param timeout Integer or NULL.
     #' @param headers Named character vector or NULL.
+    #' @param defer_tools Character or NULL. "auto" or "never" (wire \code{deferTools}).
     initialize = function(url, type = "http", tools = c("*"),
-                          timeout = NULL, headers = NULL) {
+                          timeout = NULL, headers = NULL, defer_tools = NULL) {
       self$url <- url
       self$type <- type
       self$tools <- tools
       self$timeout <- timeout
       self$headers <- headers
+      self$defer_tools <- defer_tools
     },
 
     #' @description Convert to list for JSON serialization.
@@ -2124,10 +2187,19 @@ MCPRemoteServerConfig <- R6::R6Class(
       result <- list(tools = self$tools, type = self$type, url = self$url)
       if (!is.null(self$timeout)) result$timeout <- self$timeout
       if (!is.null(self$headers)) result$headers <- self$headers
+      if (!is.null(self$defer_tools)) result$deferTools <- self$defer_tools
       result
     }
   )
 )
+
+#' MCP server tool deferral values (\code{defer_tools}, wire \code{deferTools}).
+#' @export
+MCP_DEFER_TOOLS_AUTO <- "auto"
+
+#' @rdname MCP_DEFER_TOOLS_AUTO
+#' @export
+MCP_DEFER_TOOLS_NEVER <- "never"
 
 
 # ---------------------------------------------------------------------------
