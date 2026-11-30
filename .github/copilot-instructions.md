@@ -29,47 +29,50 @@ There's no `justfile` or other task runner at the repo root, so run commands per
   - .NET: `cd dotnet && dotnet build test/Microsoft.Copilot.SDK.Test.csproj -p:CopilotSkipCliDownload=true`, then `dotnet test test/Microsoft.Copilot.SDK.Test.csproj --no-build -f net10.0 -p:CopilotSkipCliDownload=true` with the `--filter` from `core-sdk-tests.yml`.
   - **.NET testing note:** Never add `InternalsVisibleTo` to any project file when writing tests. Tests must only access public APIs.
 - Per-language (additional SDKs), as CI runs them:
-  - Java: `cd java && mvn test -q` (there's no `src/test`, so this only compiles; CI doesn't run the separate `java/e2e` Maven project)
+  - Java: `cd java && mvn test -q` (JUnit suite in `src/test`; CI doesn't run the separate `java/e2e` Maven project)
   - Rust: `cd rust && cargo test`
   - Ruby: `cd ruby && bundle install && bundle exec rake test`
   - PHP: `cd php && composer install --no-interaction && composer test`
   - Swift: `cd swift && swift test` (macOS)
   - Kotlin: `cd kotlin && gradle test` (no Gradle wrapper; the build needs a JDK 17 for `jvmToolchain(17)`)
-  - C++: `cd cpp && cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure` (ctest finds no registered tests, so the build is the check)
-  - C: `cd c && cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure` (same as C++)
+  - C++: `cd cpp && cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure`
+  - C: `cd c && cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure`
   - Dart: `cd dart && dart pub get && dart test`
   - Scala: `cd scala && sbt test`
   - R: `cd r && Rscript -e "devtools::test()"`
   - Perl: `cd perl && cpanm --notest Type::Tiny Moo File::Which Test::Exception HTTP::Tiny && cpanm --installdeps --notest . && prove -l e2e/`
   - Lua: `cd lua && luarocks install lua-cjson && luarocks install busted && busted`
-  - Shell: `cd shell && bash -c 'for f in lib/*.sh; do bash -n "$f" || exit 1; done'` (CI's `bash -n lib/*.sh` checks only the first file)
+  - Shell: `cd shell && bash -c 'for f in lib/*.sh; do bash -n "$f" || exit 1; done' && bash tests/unit_test.sh` (needs jq and node)
   - Elixir: `cd elixir && mix deps.get && mix test`
   - Haskell: `cd haskell && cabal update && cabal test`
-  - Clojure: `cd clojure && clojure -X:test` (currently runs 0 tests: the runner looks in `test/`, and the suite is in `e2e/`)
-  - Visual Basic: `cd visualbasic && dotnet test tests/CopilotSDK.Supercharged.VB.Tests.vbproj` (CI's plain `dotnet test` picks up the library project and runs no tests)
-  - Delphi: no working check yet; CI's non-blocking `fpc -Sd -v0 src/*.pas` step fails
+  - Clojure: `cd clojure && clojure -X:test`
+  - Visual Basic: `cd visualbasic && dotnet test tests/CopilotSDK.Supercharged.VB.Tests.vbproj` (a plain `dotnet test` picks up the library project)
+  - Delphi: `cd delphi/tests && mkdir -p obj && fpc -Sd -Fu../src -FUobj -FEobj ProtocolTests.dpr && ./obj/ProtocolTests` (Free Pascal 3.2 in Delphi mode; install the full `fpc` package)
   - Fortran: `cd fortran && fpm test`
-  - MATLAB: `cd matlab && octave --eval "addpath(genpath('.')); disp('MATLAB SDK loaded successfully')"` (a load check; it doesn't run `tests/TestClient.m`)
-  - Ada: `cd ada && gnatmake -c src/*.adb` (CI's compile check); unit tests: `cd ada/tests && gnatmake test_client.adb -I../src -aI../src && ./test_client`
-  - Objective-C: no working check yet; CI's non-blocking `xcodebuild test -scheme CopilotSDK` step fails (the package's targets are `CopilotObjCSDK` and `CopilotObjCSDKTests`)
+  - MATLAB: `cd matlab && octave-cli --no-gui --quiet --eval "addpath(pwd); addpath(fullfile(pwd, 'tests')); run_tests"` (unit tests under GNU Octave)
+  - Ada: `cd ada && mkdir -p obj && gnatmake -c -gnat2012 -D obj src/*.adb`, then `cd ada/tests && gnatmake test_client.adb -I../src -aI../src && ./test_client`
+  - Objective-C: `cd objc && swift test` (macOS; the package targets are `CopilotObjCSDK` and `CopilotObjCSDKTests`)
   - F#: `cd fsharp && dotnet test tests/CopilotSDK.Supercharged.FSharp.Tests.fsproj`
   - Groovy: `cd groovy && gradle test` (no Gradle wrapper)
   - Julia: `cd julia && julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'`
-  - COBOL: no working check yet; the sources don't compile with GnuCOBOL 3.2, and CI's non-blocking `cobc -fsyntax-only src/*.cob` step fails
+  - COBOL: `cd cobol && cobc -fsyntax-only -I src src/*.cob && make test` (GnuCOBOL 3.x plus a C compiler; CI also syntax-checks `examples/` and `tests/`)
   - OCaml: `cd ocaml && opam install . --deps-only --with-test -y && opam exec -- dune test`
   - Zig: `cd zig && zig build test` (Zig 0.13.0)
   - Nim: `cd nim && nimble test -y`
   - D: `cd dlang && dub test`
   - Erlang: `cd erlang && rebar3 ct`
   - Crystal: `cd crystal && shards install --without-development --skip-postinstall && crystal spec`
-  - Tcl: `cd tcl && make test` (runs `tests/client_test.tcl`; CI's non-blocking step points at a missing `tests/run_tests.tcl`)
+  - Tcl: `cd tcl && tclsh tests/client_test.tcl` (exits 1 on any failure; `make test` runs the same suite)
   - Solidity: build the Node SDK first (`cd nodejs && npm install --ignore-scripts && npm run build`), then `cd solidity && npm install --legacy-peer-deps && npm test` (Vitest; the SDK is TypeScript)
-  - V: `cd vlang && v test src/` (CI's non-blocking `v src/*.v` step fails because V takes a single target)
-- Feature parity check: `node scripts/verify-sdk-coverage.mjs` from the repo root. CI runs it on every pull request and on pushes to main (`.github/workflows/sdk-coverage.yml`).
+  - V: `cd vlang && v test src/`
+- Feature parity check: `node scripts/verify-sdk-coverage.mjs` from the repo root. CI runs it on every pull request and on pushes to main (`.github/workflows/sdk-coverage.yml`). It also fails any SDK whose source still handles the legacy `tool.call` / `permission.request` requests or invented method names.
+- Real-CLI protocol conformance: every additional SDK has `<sdk>/conformance/` (`client.sh`, optional `build.sh`). From the SDK directory run `bash conformance/build.sh` (if present), then `node ../test/conformance/run.mjs --scenario all -- bash conformance/client.sh` with `COPILOT_CLI_PATH` set and `test/harness` installed. Every SDK job in `additional-sdk-tests.yml` runs it; see `test/conformance/README.md`.
 
 ## Testing & E2E tips⚙️
 
 - E2E runs against a local **replaying CAPI proxy** (see `test/harness/server.ts`). Most language E2E harnesses spawn that server automatically (see `python/e2e/testharness/proxy.py`).
+- **Protocol 4 dispatch (verified against the real CLI):** the CLI never sends the legacy `tool.call` or `permission.request` requests. Custom tools, permission prompts, elicitation and slash commands arrive as broadcast session events (`external_tool.requested`, `permission.requested`, `elicitation.requested`, `command.execute`) that SDKs answer with `session.tools.handlePendingToolCall`, `session.permissions.handlePendingPermissionRequest`, `session.ui.handlePendingElicitation` and `session.commands.handlePendingCommand`. Permission answers must use the protocol 4 kinds (`approve-once`, `approve-for-session`, `approve-for-location`, `reject`, `user-not-available`). Mock-only unit tests cannot prove this; the conformance runner can.
+- Running E2E suites locally (outside GitHub Actions) lets the proxy rewrite `test/snapshots`: restore them with `git checkout -- test/snapshots` before committing.
 - Tests rely on YAML snapshot exchanges under `test/snapshots/` — to add test scenarios, add or edit the appropriate YAML files and update tests.
 - The harness prints `Listening: http://...` — tests parse this URL to configure CLI or proxy.
 
