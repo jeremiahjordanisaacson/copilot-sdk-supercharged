@@ -97,6 +97,11 @@ public:
     /// Start the background reader thread.
     void start();
 
+    /// Stops sending: marks the client stopped, waits for in-flight writes and fails
+    /// pending requests. The reader thread keeps running until stop() joins it, so the
+    /// owner can end the transport (for example terminate the CLI) in between.
+    void beginStop();
+
     /// Stop the client and join the reader thread.
     void stop();
 
@@ -105,7 +110,12 @@ public:
 
     /// Send a JSON-RPC request and wait for the response.
     /// @return The result field of the response, or throws std::runtime_error on error.
+    /// Throws immediately once the client is stopped or the connection has closed.
     nlohmann::json request(const std::string& method, const nlohmann::json& params);
+
+    /// Send a JSON-RPC request without waiting for its response. The response, or any
+    /// error, is ignored; transport failures are swallowed. Used for best-effort calls.
+    void requestFireAndForget(const std::string& method, const nlohmann::json& params);
 
     /// Send a JSON-RPC notification (no response expected).
     void notify(const std::string& method, const nlohmann::json& params);
@@ -122,12 +132,15 @@ private:
     void sendMessage(const nlohmann::json& msg);
     void sendResponse(const nlohmann::json& id, const nlohmann::json& result);
     void sendErrorResponse(const nlohmann::json& id, int code, const std::string& message);
+    void failPendingRequests(const std::string& reason);
 
     static std::string generateUUID();
 
     int readFd_;
     int writeFd_;
     std::atomic<bool> running_{false};
+    // Set when the reader reaches EOF or a read error (the CLI went away).
+    std::atomic<bool> closed_{false};
     std::thread readerThread_;
 
     std::mutex writeMutex_;

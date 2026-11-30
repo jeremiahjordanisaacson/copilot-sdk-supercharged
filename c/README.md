@@ -7,7 +7,7 @@ A C11 SDK for interacting with the GitHub Copilot CLI server via JSON-RPC 2.0 ov
 - **C11 compiler** (GCC, Clang, or MSVC)
 - **CMake** 3.14 or later
 - **pthreads** (POSIX threads; included on Linux/macOS, via pthreads-win32 or native on Windows with MSVC)
-- **Copilot CLI** 1.0.113 or newer, installed and on PATH (or specify `cli_path`; `.js` entry points such as `npm-loader.js` run under `node`)
+- **Copilot CLI** 1.0.113 or newer, installed and on PATH (or specify `cli_path`, or set the `COPILOT_CLI_PATH` environment variable, which is used when `cli_path` is NULL; `.js` entry points such as `npm-loader.js` run under `node`)
 - **GitHub authentication** (OAuth token, `gh` CLI auth, or `GITHUB_TOKEN` environment variable)
 
 ### Dependencies (automatically fetched)
@@ -27,6 +27,14 @@ To build without examples:
 ```bash
 cmake -DCOPILOT_SDK_BUILD_EXAMPLES=OFF ..
 ```
+
+A top-level build also builds the unit tests (`COPILOT_SDK_BUILD_TESTS`, which run against a fake CLI process). From `c/`:
+
+```bash
+cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure
+```
+
+[conformance/README.md](conformance/README.md) explains how to run the conformance client against the real Copilot CLI.
 
 ## Quick Start
 
@@ -65,9 +73,123 @@ int main(void)
 }
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+New in v3.2.0 (parity with the Microsoft Copilot SDK 2.0.3-preview.5). This release also fixes custom tools and permission prompts: protocol 4 CLIs deliver them only as session events, which the SDK now answers (see [Tools](#tools) and [Permission Handling](#permission-handling)). APIs marked experimental follow upstream experimental APIs and may change. The new client and session functions block until the runtime answers; call them from your own thread or from a tool, permission, elicitation or command handler, not from an event handler or another callback that runs on the reader thread (see [Thread Safety](#thread-safety)).
+
+### Tool progress (experimental)
+
+A tool handler can report progress while it runs. The runtime publishes each message as a `tool.execution_progress` session event (`data.toolCallId`, `data.progressMessage`):
+
+```c
+static copilot_error_t fetch_handler(const copilot_tool_invocation_t *invocation,
+                                     void *user_data, copilot_tool_result_t *out_result)
+{
+    (void)user_data;
+    copilot_tool_invocation_report_progress(invocation, "Downloading the dataset");
+    /* ... long-running work ... */
+    out_result->text_result_for_llm = "done";
+    out_result->result_type = COPILOT_TOOL_RESULT_SUCCESS;
+    return COPILOT_OK;
+}
+
+static void on_progress(const copilot_session_event_t *event, void *user_data)
+{
+    (void)user_data;
+    printf("%s\n", event->raw_json);  /* the whole event; the message is data.progressMessage */
+}
+
+copilot_session_on_type(session, "tool.execution_progress", on_progress, NULL);
+```
+
+`copilot_tool_invocation_report_progress()` sends `session.tools.reportProgress {sessionId, requestId, message}` for the call (its `requestId` is also in `invocation->request_id`) and returns without waiting for the runtime. It is best-effort: failures, including runtimes without the method (Copilot CLI 1.0.113 answers `-32601`), are ignored and never fail the tool call, and calls do nothing once the handler has returned, after the session or client disconnects, or for an invocation the SDK did not create. Call it from the handler (or from a thread the handler waits for): like every callback argument, the invocation is valid only until the handler returns.
+
+### MCP tool deferral
+
+`copilot_session_config_t.mcp_servers` (an array of `copilot_mcp_server_config_t`, each keyed by its `name`, with `mcp_servers_count`) configures MCP servers. Their `defer_tools` member (sent as `deferTools` only when non-NULL) chooses whether a server's tools may be deferred behind tool search: `COPILOT_TOOL_DEFER_NEVER` keeps them in the model's initial tool list even when tool search is enabled, `COPILOT_TOOL_DEFER_AUTO` lets the runtime defer them, and NULL uses the runtime default.
+
+```c
+const char *github_tools[] = {"*", NULL};
+copilot_mcp_server_config_t servers[1] = {0};
+servers[0].name = "github";
+servers[0].type = COPILOT_MCP_SERVER_STDIO;
+servers[0].command = "github-mcp-server";
+servers[0].tools = github_tools;
+servers[0].tools_count = 1;
+servers[0].defer_tools = COPILOT_TOOL_DEFER_NEVER;
+config.mcp_servers = servers;
+config.mcp_servers_count = 1;
+```
+
+### Extension sources and host extension paths
+
+`copilot_session_config_t` (used by create and resume) has two optional root-level options:
+
+- `extension_sources` (`copilot_extension_sources_t`: `user`, `project`, `plugins`, each sent only when its `has_*` flag is set) selects the extension discovery sources; for example `plugins = false` excludes plugin extension processes.
+- `extension_paths` (a NULL-terminated array) lists standalone `extension.mjs`, `extension.cjs` or `extension.js` modules trusted by the host. It is sent whenever it is non-NULL, including an empty list (`{NULL}`), which on resume removes previously supplied entries. Relative paths resolve against the session working directory.
+
+Neither option enables extensions or grants trust, warm resumes cannot change source overrides, and both require a runtime that supports them.
+
+```c
+copilot_extension_sources_t sources = {0};
+sources.plugins = false;
+sources.has_plugins = true;
+const char *extension_paths[] = {"./tools/extension.mjs", NULL};
+config.extension_sources = &sources;
+config.extension_paths = extension_paths;
+```
+
+### Host policy pre-check (experimental)
+
+`host_policy_pre_check` lets the host approve eligible permission requests (path, read and custom-tool) from its own policy before the Assisted Permissions judge runs. It is client-side only and never sent in the create/resume payload: after the session is created or resumed, the SDK calls `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck: true`, declares the option with `session.permissions.configure`. The runtime then sends `hostPolicy.preCheck` requests, which the SDK routes to your callback:
+
+```c
+static copilot_error_t pre_check(const copilot_host_policy_pre_check_request_t *request,
+                                 void *user_data,
+                                 copilot_host_policy_pre_check_result_t *out_result)
+{
+    (void)user_data;
+    /* out_result is prefilled with COPILOT_HOST_POLICY_DEFER and request->policy_revision */
+    if (is_allowed_by_policy(request->permission_request_json)) {
+        out_result->decision = COPILOT_HOST_POLICY_APPROVE;
+    }
+    return COPILOT_OK;
+}
+
+copilot_host_policy_pre_check_options_t pre_check_options = {0};
+pre_check_options.policy_revision = 3;  /* 0 to 2^53-1 */
+pre_check_options.on_request = pre_check;
+config.host_policy_pre_check = &pre_check_options;
+```
+
+The callback runs on the reader thread and must decide without prompting, side effects or calls into the SDK. `COPILOT_HOST_POLICY_APPROVE` lets the request proceed; `COPILOT_HOST_POLICY_DEFER` hands it to the normal Assisted Permissions flow. Returning an error code answers the runtime with a JSON-RPC error, and a request for a session without a callback gets error `-32600` (`Host policy pre-check owner is unavailable`). Re-supply the option on every resume; unsupported and remote runtimes ignore it. `copilot_session_get_permission_capabilities()` and `copilot_session_configure_permissions()` expose the two underlying RPCs (`params_json` is a `PermissionsConfigureParams` JSON object; the SDK adds the session ID).
+
+### Runtime command catalog (experimental)
+
+```c
+copilot_runtime_command_catalog_request_t request = {0};
+request.include_unavailable = true;  /* include commands unavailable before session creation */
+request.has_include_unavailable = true;
+char *catalog_json = NULL;
+if (copilot_client_list_commands(client, &request, &catalog_json) == COPILOT_OK) {
+    printf("%s\n", catalog_json);  /* {"commands":[{"name":..., "description":..., "kind":...}, ...]} */
+    free(catalog_json);
+}
+```
+
+`copilot_client_list_commands()` calls the server-scoped `commands.list` (not the session-scoped `session.commands.list`) and returns the `CommandList` JSON: `SlashCommandInfo` entries with `name`, `description`, `kind` (runtime built-in, skill-backed or client-owned), `allowDuringAgentExecution` and optional metadata such as `aliases`, `input` and `availableAtSessionStart`. Pass NULL as the request for the runtime defaults; `forge_agent_enabled` / `has_forge_agent_enabled` is also available.
+
+### Context board consolidation prompt (experimental)
+
+`copilot_client_get_context_board_consolidation_prompt(client, &prompt)` returns (in a string you must `free()`) the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+
+### Event `occurredAt`
+
+`copilot_session_event_t.occurred_at` holds the event's optional `occurredAt` timestamp (ISO 8601, NULL when absent). For copies recorded later, such as a sub-agent's event forwarded to its parent, the envelope `timestamp` is when the copy was recorded and `occurred_at` is when the event originally happened. `copilot_session_event_t.agent_id` names the sub-agent that produced an event (NULL for the main agent).
+
 ## What's New in v3.1.0
 
-Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client functions below call server-scoped RPCs that require **Copilot CLI 1.0.116 or newer**; older CLIs answer with a JSON-RPC method-not-found error, returned as `COPILOT_ERROR_RPC` like any other RPC error. Each call blocks until the runtime answers, and SDK callbacks run on the reader thread, so call these functions from your own thread rather than from inside an SDK callback.
+Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client functions below call server-scoped RPCs that require **Copilot CLI 1.0.116 or newer**; older CLIs answer with a JSON-RPC method-not-found error, returned as `COPILOT_ERROR_RPC` like any other RPC error. Each call blocks until the runtime answers, and event handlers and server callbacks run on the reader thread, so call these functions from your own thread (or from a tool, permission, elicitation or command handler) rather than from inside those callbacks.
 
 ### MCP secret store
 
@@ -360,8 +482,7 @@ copilot_session_destroy(session);  /* session.detach: the session can be resumed
 
 * The runtime-supervised AHP host (`startAhpHost` and the `ahp.*` / `host.*` RPC families) is not implemented. It is an experimental upstream surface that depends on the runtime's in-process hosting library.
 * In-process native runtime hosting is not the default connection. The C SDK keeps spawning the CLI over stdio.
-* Server callbacks (tools, permissions, shell authentication, memory store, network) run synchronously on the SDK's reader thread. A `shellAuthentication.cancel` therefore always arrives after its request was answered, and the SDK acknowledges it without further action.
-* Elicitation requests are not dispatched to `on_elicitation_request`, so the elicitation `requestId` / `_meta` passthrough added upstream in 2.0.3-preview.0 does not apply to this SDK.
+* Server requests (user input, hooks, exit plan mode, GitHub token, shell authentication, memory store, network and host policy pre-check callbacks) run synchronously on the SDK's reader thread, so they must not call SDK functions that wait for a response. A `shellAuthentication.cancel` therefore always arrives after its request was answered, and the SDK acknowledges it without further action.
 
 ## Architecture
 
@@ -381,6 +502,8 @@ copilot_client_create_session()
 copilot_session_send() / copilot_session_send_and_wait()
     |-- Sends session.send RPC request
     |-- Events delivered via registered callbacks
+    |-- Tool, permission, elicitation, command and MCP OAuth request events
+    |   answered from handlers running on their own threads
     |-- send_and_wait blocks on pthread_cond_wait until session.idle
     |
 copilot_session_destroy() + copilot_session_free()
@@ -414,6 +537,8 @@ copilot_client_stop() + copilot_client_free()
 | `copilot_client_extension_approvals_revoke(client, name, key, sid, out)` | Revokes a plugin extension approval |
 | `copilot_client_get_last_policy_helper_failure(client, out)` | Policy Helper failure of the last failed create/resume |
 | `copilot_policy_helper_failure_parse(json, out)` | Parses a Policy Helper failure from JSON |
+| `copilot_client_list_commands(client, request, out)` | Runtime command catalog (`commands.list`, experimental) |
+| `copilot_client_get_context_board_consolidation_prompt(client, out)` | Context board consolidation prompt (experimental) |
 
 ### Session
 
@@ -432,6 +557,9 @@ copilot_client_stop() + copilot_client_free()
 | `copilot_session_set_auto_tier(session, tier, out)` | Switches the Auto routing tier |
 | `copilot_session_set_permission_mode(session, mode, out)` | Requests a permission mode |
 | `copilot_session_recheck_policy_helper(session, out)` | Re-runs the managed-settings Policy Helper |
+| `copilot_session_get_permission_capabilities(session, out)` | Permission capabilities (`session.permissions.getCapabilities`) |
+| `copilot_session_configure_permissions(session, params, out)` | Applies a permission policy patch (`session.permissions.configure`) |
+| `copilot_tool_invocation_report_progress(invocation, msg)` | Reports tool progress from a tool handler (experimental) |
 
 ### Tools
 
@@ -464,7 +592,11 @@ config.tools = tools;
 config.tools_count = 1;
 ```
 
+The CLI announces a call with the `external_tool.requested` session event. The session runs the handler on its own thread (so it may block and may call other SDK functions) and answers with `session.tools.handlePendingToolCall`. Returning an error code, or no `text_result_for_llm`, answers the call with an error (the result's `error` text when set). Tools are declared with `hasHandler` set from `handler`, and a session answers only the tools it registered, so a tool declared without a handler is left to another client. `invocation->request_id` identifies the pending call, and `copilot_tool_invocation_report_progress()` reports progress (see [Tool progress](#tool-progress-experimental)). The invocation and its strings are valid only until the handler returns.
+
 ### Permission Handling
+
+The CLI announces permission prompts with the `permission.requested` session event; the session runs the handler on its own thread and answers with `session.permissions.handlePendingPermissionRequest`:
 
 ```c
 static copilot_error_t on_permission(
@@ -473,13 +605,48 @@ static copilot_error_t on_permission(
     void *user_data,
     copilot_permission_result_t *out_result)
 {
-    /* Decide based on request->kind: "shell", "write", "read", etc. */
-    out_result->kind = COPILOT_PERMISSION_APPROVED;
+    /* Decide based on request->kind: "shell", "write", "read", "custom-tool", etc. */
+    if (strcmp(request->kind, "read") == 0 || strcmp(request->kind, "custom-tool") == 0) {
+        out_result->kind = COPILOT_PERMISSION_APPROVE_ONCE;
+    } else {
+        out_result->kind = COPILOT_PERMISSION_REJECT;
+        out_result->feedback = "Not allowed here";
+    }
     return COPILOT_OK;
 }
 
 config.on_permission_request = on_permission;
 ```
+
+Decision kinds: `COPILOT_PERMISSION_APPROVE_ONCE`, `COPILOT_PERMISSION_APPROVE_FOR_SESSION`, `COPILOT_PERMISSION_APPROVE_FOR_LOCATION`, `COPILOT_PERMISSION_REJECT` (with optional `feedback`), `COPILOT_PERMISSION_USER_NOT_AVAILABLE`, and `COPILOT_PERMISSION_NO_RESULT` (do not answer, for example when another client owns the decision). The legacy values remain accepted as aliases: `COPILOT_PERMISSION_APPROVED` is sent as `approve-once` and `COPILOT_PERMISSION_DENIED_BY_RULES`, `COPILOT_PERMISSION_DENIED_NO_RULE` and `COPILOT_PERMISSION_DENIED_BY_USER` as `reject`. A handler that returns an error code answers `user-not-available`. `request->request_id` and `request->prompt_request_json` carry the event's request ID and user-facing gate; requests already resolved by a hook (`resolvedByHook`) never reach the handler.
+
+### Elicitation and Slash Commands
+
+```c
+static copilot_elicitation_result_t on_elicitation(const copilot_elicitation_context_t *ctx,
+                                                   void *user_data)
+{
+    (void)user_data;
+    /* ctx->message, ctx->requested_schema_json, ctx->mode, ctx->request_id, ctx->meta_json */
+    copilot_elicitation_result_t result = { .action = "accept", .content_json = "{\"name\":\"Mona\"}" };
+    return result;
+}
+
+static void on_deploy(const copilot_command_context_t *ctx, void *user_data)
+{
+    (void)user_data;
+    printf("deploying %s\n", ctx->args);
+}
+
+copilot_command_definition_t commands[] = {
+    { .name = "deploy", .description = "Deploy the app", .handler = on_deploy },
+};
+config.on_elicitation_request = on_elicitation;
+config.commands = commands;
+config.commands_count = 1;
+```
+
+Setting `on_elicitation_request` sends `interaction.requestElicitation`; the session answers `elicitation.requested` with `session.ui.handlePendingElicitation` (`action`, `content` and `_meta` from `meta_json`), and a NULL or empty action, or unparsable JSON, answers `cancel`. `commands` are declared under `interaction.commands`; each `command.execute` event is answered with `session.commands.handlePendingCommand`, with the error `Unknown command: <name>` when no handler matches. Both handlers run on their own threads.
 
 ### Event Handling
 
@@ -593,8 +760,9 @@ SDK                             CLI Server
  |<-- {messageId} ------------------|
  |                                   |
  |<-- session.event (tool.executing)|
- |<-- tool.call --------------------|
- |--- {result} -------------------->|
+ |<-- session.event (external_tool.requested)|
+ |--- session.tools.handlePendingToolCall -->|
+ |<-- {success} --------------------|
  |<-- session.event (tool.executed) |
  |<-- session.event (assistant.message)|
  |<-- session.event (session.idle)  |
@@ -617,10 +785,11 @@ The SDK uses a create/destroy/free pattern:
 ## Thread Safety
 
 - The JSON-RPC client uses a background reader thread (pthread)
-- Event handlers are called from the reader thread context
+- Event handlers are called from the reader thread context; do not call SDK functions that wait for a response (such as `copilot_session_send_and_wait`) from them
 - `send_and_wait` uses pthread_cond_wait for blocking synchronization
 - The session and client structures use mutexes for handler registration
-- Tool handlers, permission handlers, and hook handlers are called synchronously from the reader thread; avoid blocking for extended periods
+- Tool, permission, elicitation, command and MCP OAuth handlers each run on their own detached thread, so they may block and may call other SDK functions; make them thread-safe
+- Server request callbacks (user input, hooks, exit plan mode, GitHub token, shell authentication, memory store, network, host policy pre-check) are called synchronously from the reader thread; avoid blocking for extended periods and do not call SDK functions that wait for a response from them
 
 ## Error Handling
 

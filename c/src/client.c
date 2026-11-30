@@ -47,11 +47,36 @@ typedef struct session_handler_entry {
     struct session_handler_entry *next;
 } session_handler_entry_t;
 
+/* An external tool request whose handler was dispatched (protocol 4 event path).
+ * The handler thread owns the memory; list membership means "not yet claimed". */
+typedef struct pending_tool {
+    char *request_id;
+    bool cancelled;   /* settled elsewhere (external_tool.completed) before the SDK claimed it */
+    bool running;     /* the handler is running: progress reports are allowed */
+    struct pending_tool *next;
+} pending_tool_t;
+
+/* A registered slash command (copied from the session config). */
+typedef struct {
+    char *name;
+    copilot_command_handler_fn handler;
+    void *user_data;
+} session_command_t;
+
 struct copilot_session {
     char *session_id;
     char *workspace_path;
-    json_rpc_client_t *rpc;
-    struct copilot_client *owner;
+    json_rpc_client_t *rpc;   /* retained: stays valid (stopped) after the client stops */
+    struct copilot_client *owner;  /* set while the client lists the session */
+
+    /* Lifetime: one reference for the handle plus one per running handler thread */
+    pthread_mutex_t ref_mutex;
+    int refcount;
+
+    /* Protocol 4 broadcast requests (guarded by state_mutex) */
+    pthread_mutex_t state_mutex;
+    bool disconnected;
+    pending_tool_t *pending_tools;
 
     /* Event handlers */
     session_handler_entry_t *handlers;
@@ -85,6 +110,22 @@ struct copilot_session {
     /* Memory store callback (memoryStore.store) */
     copilot_memory_store_handler_fn memory_store_handler;
     void *memory_store_user_data;
+
+    /* Elicitation handler (elicitation.requested) */
+    copilot_elicitation_handler_fn elicitation_handler;
+    void *elicitation_user_data;
+
+    /* Slash commands (command.execute) */
+    session_command_t *commands;
+    size_t commands_count;
+
+    /* MCP OAuth handler (mcp.oauth_required) */
+    copilot_mcp_auth_handler_fn mcp_auth_handler;
+    void *mcp_auth_user_data;
+
+    /* Host policy pre-check (hostPolicy.preCheck) */
+    copilot_host_policy_pre_check_fn host_policy_pre_check;
+    void *host_policy_pre_check_user_data;
 
     /* GitHub token provider registration (removed on destroy) */
     char *github_token_registration_id;
@@ -232,23 +273,8 @@ copilot_session_config_t copilot_session_config_default(void)
 }
 
 /* ============================================================================
- * Internal: find session by ID
+ * Internal: session list
  * ============================================================================ */
-
-static copilot_session_t *find_session(copilot_client_t *client, const char *session_id)
-{
-    pthread_mutex_lock(&client->sessions_mutex);
-    copilot_session_t *s = client->sessions;
-    while (s) {
-        if (strcmp(s->session_id, session_id) == 0) {
-            pthread_mutex_unlock(&client->sessions_mutex);
-            return s;
-        }
-        s = s->next;
-    }
-    pthread_mutex_unlock(&client->sessions_mutex);
-    return NULL;
-}
 
 static void add_session(copilot_client_t *client, copilot_session_t *session)
 {
@@ -270,6 +296,74 @@ static void remove_session(copilot_client_t *client, copilot_session_t *session)
         pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&client->sessions_mutex);
+}
+
+/* ============================================================================
+ * Internal: session lifetime (handler threads keep a session alive)
+ * ============================================================================ */
+
+static void session_free_memory(copilot_session_t *session);
+
+static void session_retain(copilot_session_t *session)
+{
+    pthread_mutex_lock(&session->ref_mutex);
+    session->refcount++;
+    pthread_mutex_unlock(&session->ref_mutex);
+}
+
+static void session_release(copilot_session_t *session)
+{
+    pthread_mutex_lock(&session->ref_mutex);
+    int remaining = --session->refcount;
+    pthread_mutex_unlock(&session->ref_mutex);
+    if (remaining == 0) session_free_memory(session);
+}
+
+/* Finds a session by ID; returns a reference the caller must release, or NULL. */
+static copilot_session_t *find_session_retained(copilot_client_t *client, const char *session_id)
+{
+    pthread_mutex_lock(&client->sessions_mutex);
+    copilot_session_t *s = client->sessions;
+    while (s && strcmp(s->session_id, session_id) != 0) s = s->next;
+    if (s) session_retain(s);
+    pthread_mutex_unlock(&client->sessions_mutex);
+    return s;
+}
+
+static bool session_is_disconnected(copilot_session_t *session)
+{
+    pthread_mutex_lock(&session->state_mutex);
+    bool disconnected = session->disconnected;
+    pthread_mutex_unlock(&session->state_mutex);
+    return disconnected;
+}
+
+/* Unlinks entry from the pending tool list; returns whether it was linked. Caller holds state_mutex. */
+static bool unlink_pending_tool_locked(copilot_session_t *session, pending_tool_t *entry)
+{
+    for (pending_tool_t **pp = &session->pending_tools; *pp; pp = &(*pp)->next) {
+        if (*pp == entry) {
+            *pp = entry->next;
+            entry->next = NULL;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Marks the session disconnected: broadcast events are ignored and late answers dropped. */
+static void session_mark_disconnected(copilot_session_t *session)
+{
+    pthread_mutex_lock(&session->state_mutex);
+    session->disconnected = true;
+    for (pending_tool_t *p = session->pending_tools; p; ) {
+        pending_tool_t *next = p->next;
+        p->cancelled = true;
+        p->next = NULL;  /* memory stays owned by its handler thread */
+        p = next;
+    }
+    session->pending_tools = NULL;
+    pthread_mutex_unlock(&session->state_mutex);
 }
 
 /* ============================================================================
@@ -450,11 +544,545 @@ static void dispatch_session_event(copilot_session_t *session,
 }
 
 /* ============================================================================
+ * Internal: protocol 4 broadcast requests (tools, permissions, elicitation,
+ * commands, MCP OAuth)
+ *
+ * The CLI publishes these as session events and waits for the answering session
+ * RPC. Handlers run on their own detached threads, never on the reader thread:
+ * the answer is an RPC whose response the reader thread must read.
+ * ============================================================================ */
+
+typedef enum {
+    JOB_TOOL,
+    JOB_PERMISSION,
+    JOB_ELICITATION,
+    JOB_COMMAND,
+    JOB_MCP_AUTH,
+} broadcast_job_kind_t;
+
+typedef struct {
+    broadcast_job_kind_t kind;
+    copilot_session_t *session;   /* retained */
+    json_rpc_client_t *rpc;       /* retained */
+    char *request_id;
+    cJSON *data;                  /* copy of the event data */
+    pending_tool_t *pending;      /* JOB_TOOL: owned by the job */
+    copilot_tool_handler_fn tool_handler;
+    copilot_permission_handler_fn permission_handler;
+    copilot_elicitation_handler_fn elicitation_handler;
+    copilot_mcp_auth_handler_fn mcp_auth_handler;
+    void *user_data;
+} broadcast_job_t;
+
+/* Returns obj[key] when it is a string, else NULL. */
+static const char *json_string_item(cJSON *obj, const char *key)
+{
+    cJSON *item = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : NULL;
+    return (item && cJSON_IsString(item)) ? item->valuestring : NULL;
+}
+
+/* Returns obj[key] printed as JSON when present and not null, else NULL (caller frees). */
+static char *json_print_item(cJSON *obj, const char *key)
+{
+    cJSON *item = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : NULL;
+    return (item && !cJSON_IsNull(item)) ? cJSON_PrintUnformatted(item) : NULL;
+}
+
+static broadcast_job_t *job_create(copilot_session_t *session, broadcast_job_kind_t kind,
+                                   const char *request_id, cJSON *data)
+{
+    broadcast_job_t *job = calloc(1, sizeof(broadcast_job_t));
+    if (!job) return NULL;
+    job->kind = kind;
+    job->request_id = strdup(request_id);
+    job->data = cJSON_Duplicate(data, 1);
+    if (!job->request_id || !job->data) {
+        free(job->request_id);
+        cJSON_Delete(job->data);
+        free(job);
+        return NULL;
+    }
+    session_retain(session);
+    job->session = session;
+    json_rpc_client_retain(session->rpc);
+    job->rpc = session->rpc;
+    return job;
+}
+
+static void job_free(broadcast_job_t *job)
+{
+    if (!job) return;
+    free(job->request_id);
+    cJSON_Delete(job->data);
+    json_rpc_client_free(job->rpc);
+    session_release(job->session);
+    free(job);
+}
+
+/* Sends an answering session RPC (consumes params). Returns true when the runtime
+ * answered: {"success": false} (answered elsewhere, or the request is gone) is not an error. */
+static bool send_answer(broadcast_job_t *job, const char *method, cJSON *params)
+{
+    int err_code = 0;
+    char *err_msg = NULL;
+    cJSON *result = json_rpc_client_request(job->rpc, method, params, 30000, &err_code, &err_msg);
+    cJSON_Delete(params);
+    bool answered = result != NULL;
+    cJSON_Delete(result);
+    free(err_msg);
+    return answered;
+}
+
+static cJSON *answer_params(broadcast_job_t *job)
+{
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddStringToObject(params, "sessionId", job->session->session_id);
+    cJSON_AddStringToObject(params, "requestId", job->request_id);
+    return params;
+}
+
+static void run_tool_job(broadcast_job_t *job)
+{
+    copilot_session_t *session = job->session;
+    pending_tool_t *pending = job->pending;
+
+    pthread_mutex_lock(&session->state_mutex);
+    bool skip = pending->cancelled || session->disconnected;
+    if (!skip) pending->running = true;
+    pthread_mutex_unlock(&session->state_mutex);
+
+    copilot_tool_result_t result;
+    memset(&result, 0, sizeof(result));
+    copilot_error_t err = COPILOT_OK;
+    if (!skip) {
+        char *args_json = json_print_item(job->data, "arguments");
+        const char *tool_call_id = json_string_item(job->data, "toolCallId");
+        const char *tool_name = json_string_item(job->data, "toolName");
+
+        copilot_tool_invocation_t invocation;
+        memset(&invocation, 0, sizeof(invocation));
+        invocation.session_id = session->session_id;
+        invocation.tool_call_id = tool_call_id ? tool_call_id : "";
+        invocation.tool_name = tool_name ? tool_name : "";
+        invocation.arguments_json = args_json ? args_json : "{}";
+        invocation.request_id = job->request_id;
+        invocation.session = session;
+
+        err = job->tool_handler(&invocation, job->user_data, &result);
+        free(args_json);
+    }
+
+    /* Claim the request before answering: external_tool.completed for it can arrive
+     * before the answer's response and must not cancel the answer. */
+    pthread_mutex_lock(&session->state_mutex);
+    pending->running = false;
+    bool linked = unlink_pending_tool_locked(session, pending);
+    bool claimed = !skip && linked && !pending->cancelled && !session->disconnected;
+    pthread_mutex_unlock(&session->state_mutex);
+
+    if (claimed) {
+        bool failed = err != COPILOT_OK || !result.text_result_for_llm;
+        char *error_message = NULL;
+        if (failed) {
+            error_message = strdup((result.error && result.error[0]) ? result.error
+                                   : err != COPILOT_OK ? copilot_error_string(err)
+                                   : "Tool handler returned no result");
+        }
+
+        cJSON *params = answer_params(job);
+        if (failed) {
+            cJSON_AddStringToObject(params, "error", error_message ? error_message : "Tool handler failed");
+        } else {
+            const char *type_str;
+            switch (result.result_type) {
+            case COPILOT_TOOL_RESULT_FAILURE:  type_str = "failure"; break;
+            case COPILOT_TOOL_RESULT_REJECTED: type_str = "rejected"; break;
+            case COPILOT_TOOL_RESULT_DENIED:   type_str = "denied"; break;
+            default:                           type_str = "success"; break;
+            }
+            cJSON *inner = cJSON_AddObjectToObject(params, "result");
+            cJSON_AddStringToObject(inner, "textResultForLlm", result.text_result_for_llm);
+            cJSON_AddStringToObject(inner, "resultType", type_str);
+            if (result.error) cJSON_AddStringToObject(inner, "error", result.error);
+            if (result.session_log) cJSON_AddStringToObject(inner, "sessionLog", result.session_log);
+        }
+
+        if (!send_answer(job, "session.tools.handlePendingToolCall", params) &&
+            !session_is_disconnected(session)) {
+            /* The runtime is still waiting for this call: answer it with the failure, once. */
+            cJSON *retry = answer_params(job);
+            cJSON_AddStringToObject(retry, "error",
+                                    error_message ? error_message : "Failed to deliver the tool result");
+            send_answer(job, "session.tools.handlePendingToolCall", retry);
+        }
+        free(error_message);
+    }
+
+    free(pending->request_id);
+    free(pending);
+    job->pending = NULL;
+}
+
+/* The protocol 4 decision kind for a permission result (NULL for no answer). */
+static const char *permission_kind_wire(copilot_permission_kind_t kind)
+{
+    switch (kind) {
+    case COPILOT_PERMISSION_APPROVED:
+    case COPILOT_PERMISSION_APPROVE_ONCE:          return "approve-once";
+    case COPILOT_PERMISSION_APPROVE_FOR_SESSION:   return "approve-for-session";
+    case COPILOT_PERMISSION_APPROVE_FOR_LOCATION:  return "approve-for-location";
+    case COPILOT_PERMISSION_DENIED_BY_RULES:
+    case COPILOT_PERMISSION_DENIED_NO_RULE:
+    case COPILOT_PERMISSION_DENIED_BY_USER:
+    case COPILOT_PERMISSION_REJECT:                return "reject";
+    case COPILOT_PERMISSION_NO_RESULT:             return NULL;
+    case COPILOT_PERMISSION_USER_NOT_AVAILABLE:
+    default:                                       return "user-not-available";
+    }
+}
+
+static void run_permission_job(broadcast_job_t *job)
+{
+    copilot_session_t *session = job->session;
+    cJSON *permission_request = cJSON_GetObjectItemCaseSensitive(job->data, "permissionRequest");
+
+    copilot_permission_request_t request;
+    memset(&request, 0, sizeof(request));
+    const char *kind = json_string_item(permission_request, "kind");
+    request.kind = kind ? kind : "";
+    request.tool_call_id = json_string_item(permission_request, "toolCallId");
+    char *raw = cJSON_PrintUnformatted(permission_request);
+    request.raw_json = raw;
+    request.request_id = job->request_id;
+    char *prompt_json = json_print_item(job->data, "promptRequest");
+    request.prompt_request_json = prompt_json;
+
+    copilot_permission_result_t decision;
+    memset(&decision, 0, sizeof(decision));
+    copilot_error_t err = job->permission_handler(&request, session->session_id, job->user_data, &decision);
+    free(raw);
+    free(prompt_json);
+
+    const char *wire_kind = err == COPILOT_OK ? permission_kind_wire(decision.kind) : "user-not-available";
+    if (!wire_kind || session_is_disconnected(session)) return;
+
+    cJSON *params = answer_params(job);
+    cJSON *result = cJSON_AddObjectToObject(params, "result");
+    cJSON_AddStringToObject(result, "kind", wire_kind);
+    if (err == COPILOT_OK && decision.feedback && strcmp(wire_kind, "reject") == 0) {
+        cJSON_AddStringToObject(result, "feedback", decision.feedback);
+    }
+    if (err == COPILOT_OK && decision.decision_context_json) {
+        cJSON *context = cJSON_Parse(decision.decision_context_json);
+        if (context) cJSON_AddItemToObject(params, "decisionContext", context);
+    }
+
+    /* Permission events reach every attached connection; a late answer gets
+     * {"success": false}, which is not an error. */
+    if (!send_answer(job, "session.permissions.handlePendingPermissionRequest", params) &&
+        !session_is_disconnected(session) && strcmp(wire_kind, "user-not-available") != 0) {
+        cJSON *fallback = answer_params(job);
+        cJSON *fallback_result = cJSON_AddObjectToObject(fallback, "result");
+        cJSON_AddStringToObject(fallback_result, "kind", "user-not-available");
+        send_answer(job, "session.permissions.handlePendingPermissionRequest", fallback);
+    }
+}
+
+static void run_elicitation_job(broadcast_job_t *job)
+{
+    copilot_session_t *session = job->session;
+
+    copilot_elicitation_context_t context;
+    memset(&context, 0, sizeof(context));
+    const char *message = json_string_item(job->data, "message");
+    context.session_id = session->session_id;
+    context.message = message ? message : "";
+    char *schema_json = json_print_item(job->data, "requestedSchema");
+    context.requested_schema_json = schema_json;
+    context.mode = json_string_item(job->data, "mode");
+    context.elicitation_source = json_string_item(job->data, "elicitationSource");
+    context.url = json_string_item(job->data, "url");
+    context.request_id = job->request_id;
+    char *meta_json = json_print_item(job->data, "_meta");
+    context.meta_json = meta_json;
+
+    copilot_elicitation_result_t answer = job->elicitation_handler(&context, job->user_data);
+    free(schema_json);
+    free(meta_json);
+
+    /* A missing action or unparsable JSON counts as a failed handler: cancel. */
+    cJSON *result = cJSON_CreateObject();
+    bool cancel = !answer.action || !answer.action[0];
+    cJSON *content = (!cancel && answer.content_json) ? cJSON_Parse(answer.content_json) : NULL;
+    cJSON *meta = (!cancel && answer.meta_json) ? cJSON_Parse(answer.meta_json) : NULL;
+    if ((answer.content_json && !content) || (answer.meta_json && !meta)) cancel = true;
+    if (cancel) {
+        cJSON_Delete(content);
+        cJSON_Delete(meta);
+        cJSON_AddStringToObject(result, "action", "cancel");
+    } else {
+        cJSON_AddStringToObject(result, "action", answer.action);
+        if (content) cJSON_AddItemToObject(result, "content", content);
+        if (meta) cJSON_AddItemToObject(result, "_meta", meta);
+    }
+    if (session_is_disconnected(session)) {
+        cJSON_Delete(result);
+        return;
+    }
+
+    cJSON *params = answer_params(job);
+    cJSON_AddItemToObject(params, "result", result);
+    if (!send_answer(job, "session.ui.handlePendingElicitation", params) && !cancel &&
+        !session_is_disconnected(session)) {
+        /* Cancel so the request does not hang. */
+        cJSON *fallback = answer_params(job);
+        cJSON *fallback_result = cJSON_AddObjectToObject(fallback, "result");
+        cJSON_AddStringToObject(fallback_result, "action", "cancel");
+        send_answer(job, "session.ui.handlePendingElicitation", fallback);
+    }
+}
+
+static void run_command_job(broadcast_job_t *job)
+{
+    copilot_session_t *session = job->session;
+    const char *command_name = json_string_item(job->data, "commandName");
+    if (!command_name) command_name = "";
+
+    const session_command_t *command = NULL;
+    for (size_t i = 0; i < session->commands_count; i++) {
+        if (session->commands[i].handler && strcmp(session->commands[i].name, command_name) == 0) {
+            command = &session->commands[i];
+            break;
+        }
+    }
+
+    cJSON *params = answer_params(job);
+    if (!command) {
+        size_t len = strlen(command_name) + sizeof("Unknown command: ");
+        char *error = malloc(len);
+        if (error) {
+            snprintf(error, len, "Unknown command: %s", command_name);
+            cJSON_AddStringToObject(params, "error", error);
+            free(error);
+        }
+    } else {
+        const char *command_text = json_string_item(job->data, "command");
+        const char *args = json_string_item(job->data, "args");
+        copilot_command_context_t context;
+        context.session_id = session->session_id;
+        context.command = command_text ? command_text : "";
+        context.command_name = command_name;
+        context.args = args ? args : "";
+        command->handler(&context, command->user_data);
+    }
+    if (session_is_disconnected(session)) {
+        cJSON_Delete(params);
+        return;
+    }
+    send_answer(job, "session.commands.handlePendingCommand", params);
+}
+
+static void run_mcp_auth_job(broadcast_job_t *job)
+{
+    copilot_session_t *session = job->session;
+    copilot_provider_token_args_t args;
+    args.session_id = session->session_id;
+    char *token = job->mcp_auth_handler(&args, job->user_data);
+
+    cJSON *params = answer_params(job);
+    cJSON *result = cJSON_AddObjectToObject(params, "result");
+    if (token && token[0]) {
+        cJSON_AddStringToObject(result, "kind", "token");
+        cJSON_AddStringToObject(result, "accessToken", token);
+    } else {
+        cJSON_AddStringToObject(result, "kind", "cancelled");
+    }
+    free(token);
+    if (session_is_disconnected(session)) {
+        cJSON_Delete(params);
+        return;
+    }
+    send_answer(job, "session.mcp.oauth.handlePendingRequest", params);
+}
+
+static void *broadcast_job_main(void *arg)
+{
+    broadcast_job_t *job = (broadcast_job_t *)arg;
+    switch (job->kind) {
+    case JOB_TOOL:        run_tool_job(job); break;
+    case JOB_PERMISSION:  run_permission_job(job); break;
+    case JOB_ELICITATION: run_elicitation_job(job); break;
+    case JOB_COMMAND:     run_command_job(job); break;
+    case JOB_MCP_AUTH:    run_mcp_auth_job(job); break;
+    }
+    job_free(job);
+    return NULL;
+}
+
+/* Starts a job on a detached thread; on failure the caller still owns the job. */
+static bool job_start(broadcast_job_t *job)
+{
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, broadcast_job_main, job) != 0) return false;
+    pthread_detach(thread);
+    return true;
+}
+
+/* Starts a job, or frees it when the thread cannot be created. */
+static void job_start_or_free(broadcast_job_t *job)
+{
+    if (job && !job_start(job)) job_free(job);
+}
+
+/* Answers broadcast request events. Runs on the reader thread before the observers. */
+static void handle_broadcast_event(copilot_session_t *session, const char *type, cJSON *data)
+{
+    if (!data || !cJSON_IsObject(data) || session_is_disconnected(session)) return;
+    const char *request_id = json_string_item(data, "requestId");
+
+    if (strcmp(type, "external_tool.requested") == 0) {
+        cJSON *has_handler = cJSON_GetObjectItemCaseSensitive(data, "hasHandler");
+        if (has_handler && cJSON_IsFalse(has_handler)) return;
+        const char *tool_name = json_string_item(data, "toolName");
+        if (!request_id || !tool_name) return;
+
+        /* Another connection may own the tool: never answer for a tool without a handler here. */
+        copilot_tool_handler_fn handler = NULL;
+        void *handler_user_data = NULL;
+        for (size_t i = 0; i < session->tools_count; i++) {
+            if (session->tools[i].name && strcmp(session->tools[i].name, tool_name) == 0) {
+                handler = session->tools[i].handler;
+                handler_user_data = session->tools[i].user_data;
+                break;
+            }
+        }
+        if (!handler) return;
+
+        pending_tool_t *pending = calloc(1, sizeof(pending_tool_t));
+        if (!pending) return;
+        pending->request_id = strdup(request_id);
+        if (!pending->request_id) {
+            free(pending);
+            return;
+        }
+        pthread_mutex_lock(&session->state_mutex);
+        bool duplicate = session->disconnected;
+        for (pending_tool_t *p = session->pending_tools; p && !duplicate; p = p->next) {
+            if (strcmp(p->request_id, request_id) == 0) duplicate = true;
+        }
+        if (!duplicate) {
+            pending->next = session->pending_tools;
+            session->pending_tools = pending;
+        }
+        pthread_mutex_unlock(&session->state_mutex);
+        if (duplicate) {
+            free(pending->request_id);
+            free(pending);
+            return;
+        }
+
+        broadcast_job_t *job = job_create(session, JOB_TOOL, request_id, data);
+        if (job) {
+            job->tool_handler = handler;
+            job->user_data = handler_user_data;
+            job->pending = pending;
+        }
+        if (!job || !job_start(job)) {
+            pthread_mutex_lock(&session->state_mutex);
+            unlink_pending_tool_locked(session, pending);
+            pthread_mutex_unlock(&session->state_mutex);
+            free(pending->request_id);
+            free(pending);
+            if (job) {
+                job->pending = NULL;
+                job_free(job);
+            }
+        }
+    } else if (strcmp(type, "external_tool.completed") == 0) {
+        /* Settled elsewhere (or cancelled) before this session claimed it: stop tracking. */
+        if (!request_id) return;
+        pthread_mutex_lock(&session->state_mutex);
+        for (pending_tool_t *p = session->pending_tools; p; p = p->next) {
+            if (strcmp(p->request_id, request_id) == 0) {
+                p->cancelled = true;
+                unlink_pending_tool_locked(session, p);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&session->state_mutex);
+    } else if (strcmp(type, "permission.requested") == 0) {
+        cJSON *resolved_by_hook = cJSON_GetObjectItemCaseSensitive(data, "resolvedByHook");
+        if (resolved_by_hook && cJSON_IsTrue(resolved_by_hook)) return;
+        cJSON *permission_request = cJSON_GetObjectItemCaseSensitive(data, "permissionRequest");
+        if (!session->permission_handler || !request_id || !permission_request ||
+            !cJSON_IsObject(permission_request)) {
+            return;
+        }
+        broadcast_job_t *job = job_create(session, JOB_PERMISSION, request_id, data);
+        if (job) {
+            job->permission_handler = session->permission_handler;
+            job->user_data = session->permission_user_data;
+        }
+        job_start_or_free(job);
+    } else if (strcmp(type, "elicitation.requested") == 0) {
+        if (!session->elicitation_handler || !request_id) return;
+        broadcast_job_t *job = job_create(session, JOB_ELICITATION, request_id, data);
+        if (job) {
+            job->elicitation_handler = session->elicitation_handler;
+            job->user_data = session->elicitation_user_data;
+        }
+        job_start_or_free(job);
+    } else if (strcmp(type, "command.execute") == 0) {
+        if (!request_id) return;
+        job_start_or_free(job_create(session, JOB_COMMAND, request_id, data));
+    } else if (strcmp(type, "mcp.oauth_required") == 0) {
+        if (!session->mcp_auth_handler || !request_id) return;
+        broadcast_job_t *job = job_create(session, JOB_MCP_AUTH, request_id, data);
+        if (job) {
+            job->mcp_auth_handler = session->mcp_auth_handler;
+            job->user_data = session->mcp_auth_user_data;
+        }
+        job_start_or_free(job);
+    }
+}
+
+void copilot_tool_invocation_report_progress(const copilot_tool_invocation_t *invocation,
+                                             const char *message)
+{
+    if (!invocation || !invocation->session || !invocation->request_id || !message) return;
+    copilot_session_t *session = invocation->session;
+
+    /* Only while the handler of this request runs */
+    bool active = false;
+    pthread_mutex_lock(&session->state_mutex);
+    if (!session->disconnected) {
+        for (pending_tool_t *p = session->pending_tools; p; p = p->next) {
+            if (p->running && strcmp(p->request_id, invocation->request_id) == 0) {
+                active = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&session->state_mutex);
+    if (!active) return;
+
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddStringToObject(params, "sessionId", session->session_id);
+    cJSON_AddStringToObject(params, "requestId", invocation->request_id);
+    cJSON_AddStringToObject(params, "message", message);
+    /* Fire-and-forget: never blocks, and errors (including -32601 from runtimes
+     * without the method) are ignored. */
+    json_rpc_client_request_no_wait(session->rpc, "session.tools.reportProgress", params);
+    cJSON_Delete(params);
+}
+
+/* ============================================================================
  * Internal: session event notification handler
  * ============================================================================ */
 
 static void on_session_event_notification(const char *method, cJSON *params, void *user_data)
 {
+    (void)method;
     copilot_client_t *client = (copilot_client_t *)user_data;
 
     cJSON *session_id_item = cJSON_GetObjectItem(params, "sessionId");
@@ -462,7 +1090,7 @@ static void on_session_event_notification(const char *method, cJSON *params, voi
     if (!session_id_item || !cJSON_IsString(session_id_item) || !event_item) return;
 
     const char *session_id = session_id_item->valuestring;
-    copilot_session_t *session = find_session(client, session_id);
+    copilot_session_t *session = find_session_retained(client, session_id);
     if (!session) return;
 
     /* Build event struct */
@@ -480,6 +1108,8 @@ static void on_session_event_notification(const char *method, cJSON *params, voi
 
     char *raw = cJSON_PrintUnformatted(event_item);
     event.raw_json = raw;
+    event.occurred_at = json_string_item(event_item, "occurredAt");
+    event.agent_id = json_string_item(event_item, "agentId");
 
     /* Parse convenience fields */
     cJSON *data = cJSON_GetObjectItem(event_item, "data");
@@ -517,6 +1147,9 @@ static void on_session_event_notification(const char *method, cJSON *params, voi
         }
     }
 
+    /* Answer broadcast request events first (handlers run on their own threads) */
+    handle_broadcast_event(session, event.type, data);
+
     /* Dispatch to handlers */
     dispatch_session_event(session, &event);
 
@@ -541,181 +1174,7 @@ static void on_session_event_notification(const char *method, cJSON *params, voi
     }
 
     free(raw);
-}
-
-/* ============================================================================
- * Internal: tool call request handler
- * ============================================================================ */
-
-static cJSON *on_tool_call_request(const char *method, cJSON *params, void *user_data,
-                                   int *out_error_code, char **out_error_message)
-{
-    copilot_client_t *client = (copilot_client_t *)user_data;
-
-    cJSON *session_id_item = cJSON_GetObjectItem(params, "sessionId");
-    cJSON *tool_call_id_item = cJSON_GetObjectItem(params, "toolCallId");
-    cJSON *tool_name_item = cJSON_GetObjectItem(params, "toolName");
-    cJSON *arguments_item = cJSON_GetObjectItem(params, "arguments");
-
-    if (!session_id_item || !tool_call_id_item || !tool_name_item) {
-        *out_error_code = -32602;
-        *out_error_message = strdup("Invalid tool call params");
-        return NULL;
-    }
-
-    const char *session_id = session_id_item->valuestring;
-    const char *tool_name = tool_name_item->valuestring;
-    const char *tool_call_id = tool_call_id_item->valuestring;
-
-    copilot_session_t *session = find_session(client, session_id);
-    if (!session) {
-        *out_error_code = -32000;
-        *out_error_message = strdup("Session not found");
-        return NULL;
-    }
-
-    /* Find tool handler */
-    copilot_tool_handler_fn handler = NULL;
-    void *handler_user_data = NULL;
-    for (size_t i = 0; i < session->tools_count; i++) {
-        if (strcmp(session->tools[i].name, tool_name) == 0) {
-            handler = session->tools[i].handler;
-            handler_user_data = session->tools[i].user_data;
-            break;
-        }
-    }
-
-    cJSON *result_obj = cJSON_CreateObject();
-    cJSON *result_inner = cJSON_CreateObject();
-
-    if (!handler) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Tool '%s' is not supported by this client instance.", tool_name);
-        cJSON_AddStringToObject(result_inner, "textResultForLlm", msg);
-        cJSON_AddStringToObject(result_inner, "resultType", "failure");
-        snprintf(msg, sizeof(msg), "tool '%s' not supported", tool_name);
-        cJSON_AddStringToObject(result_inner, "error", msg);
-    } else {
-        char *args_json = arguments_item ? cJSON_PrintUnformatted(arguments_item) : strdup("{}");
-
-        copilot_tool_invocation_t invocation;
-        invocation.session_id = session_id;
-        invocation.tool_call_id = tool_call_id;
-        invocation.tool_name = tool_name;
-        invocation.arguments_json = args_json;
-
-        copilot_tool_result_t tool_result;
-        memset(&tool_result, 0, sizeof(tool_result));
-
-        copilot_error_t err = handler(&invocation, handler_user_data, &tool_result);
-
-        if (err != COPILOT_OK || !tool_result.text_result_for_llm) {
-            cJSON_AddStringToObject(result_inner, "textResultForLlm",
-                "Invoking this tool produced an error. Detailed information is not available.");
-            cJSON_AddStringToObject(result_inner, "resultType", "failure");
-            if (tool_result.error) {
-                cJSON_AddStringToObject(result_inner, "error", tool_result.error);
-            }
-        } else {
-            cJSON_AddStringToObject(result_inner, "textResultForLlm",
-                                    tool_result.text_result_for_llm);
-            const char *type_str;
-            switch (tool_result.result_type) {
-            case COPILOT_TOOL_RESULT_FAILURE:  type_str = "failure"; break;
-            case COPILOT_TOOL_RESULT_REJECTED: type_str = "rejected"; break;
-            case COPILOT_TOOL_RESULT_DENIED:   type_str = "denied"; break;
-            default:                           type_str = "success"; break;
-            }
-            cJSON_AddStringToObject(result_inner, "resultType", type_str);
-            if (tool_result.error) {
-                cJSON_AddStringToObject(result_inner, "error", tool_result.error);
-            }
-        }
-        free(args_json);
-    }
-
-    cJSON_AddItemToObject(result_obj, "result", result_inner);
-    return result_obj;
-}
-
-/* ============================================================================
- * Internal: permission request handler
- * ============================================================================ */
-
-static cJSON *on_permission_request(const char *method, cJSON *params, void *user_data,
-                                    int *out_error_code, char **out_error_message)
-{
-    copilot_client_t *client = (copilot_client_t *)user_data;
-
-    cJSON *session_id_item = cJSON_GetObjectItem(params, "sessionId");
-    cJSON *perm_req_item = cJSON_GetObjectItem(params, "permissionRequest");
-
-    if (!session_id_item || !cJSON_IsString(session_id_item) || !perm_req_item) {
-        *out_error_code = -32602;
-        *out_error_message = strdup("Invalid permission request params");
-        return NULL;
-    }
-
-    copilot_session_t *session = find_session(client, session_id_item->valuestring);
-    if (!session || !session->permission_handler) {
-        /* Deny by default */
-        cJSON *result = cJSON_CreateObject();
-        cJSON *inner = cJSON_CreateObject();
-        cJSON_AddStringToObject(inner, "kind",
-            "denied-no-approval-rule-and-could-not-request-from-user");
-        cJSON_AddItemToObject(result, "result", inner);
-        return result;
-    }
-
-    copilot_permission_request_t request;
-    memset(&request, 0, sizeof(request));
-
-    cJSON *kind_item = cJSON_GetObjectItem(perm_req_item, "kind");
-    if (kind_item && cJSON_IsString(kind_item)) {
-        request.kind = kind_item->valuestring;
-    }
-    cJSON *tcid = cJSON_GetObjectItem(perm_req_item, "toolCallId");
-    if (tcid && cJSON_IsString(tcid)) {
-        request.tool_call_id = tcid->valuestring;
-    }
-    char *raw = cJSON_PrintUnformatted(perm_req_item);
-    request.raw_json = raw;
-
-    copilot_permission_result_t perm_result;
-    memset(&perm_result, 0, sizeof(perm_result));
-
-    copilot_error_t err = session->permission_handler(
-        &request, session->session_id, session->permission_user_data, &perm_result);
-
-    free(raw);
-
-    cJSON *result = cJSON_CreateObject();
-    cJSON *inner = cJSON_CreateObject();
-
-    if (err != COPILOT_OK) {
-        cJSON_AddStringToObject(inner, "kind",
-            "denied-no-approval-rule-and-could-not-request-from-user");
-    } else {
-        const char *kind_str;
-        switch (perm_result.kind) {
-        case COPILOT_PERMISSION_APPROVED:        kind_str = "approved"; break;
-        case COPILOT_PERMISSION_DENIED_BY_RULES: kind_str = "denied-by-rules"; break;
-        case COPILOT_PERMISSION_DENIED_BY_USER:  kind_str = "denied-interactively-by-user"; break;
-        default:
-            kind_str = "denied-no-approval-rule-and-could-not-request-from-user"; break;
-        }
-        cJSON_AddStringToObject(inner, "kind", kind_str);
-    }
-
-    if (perm_result.decision_context_json) {
-        cJSON *dctx = cJSON_Parse(perm_result.decision_context_json);
-        if (dctx) {
-            cJSON_AddItemToObject(inner, "decisionContext", dctx);
-        }
-    }
-
-    cJSON_AddItemToObject(result, "result", inner);
-    return result;
+    session_release(session);
 }
 
 /* ============================================================================
@@ -749,8 +1208,9 @@ static cJSON *on_user_input_request(const char *method, cJSON *params, void *use
         return NULL;
     }
 
-    copilot_session_t *session = find_session(client, session_id_item->valuestring);
+    copilot_session_t *session = find_session_retained(client, session_id_item->valuestring);
     if (!session || !session->user_input_handler) {
+        if (session) session_release(session);
         *out_error_code = -32000;
         *out_error_message = strdup("No user input handler registered");
         return NULL;
@@ -822,6 +1282,7 @@ static cJSON *on_user_input_request(const char *method, cJSON *params, void *use
 
     copilot_error_t err = session->user_input_handler(
         &request, session->session_id, session->user_input_user_data, &response);
+    session_release(session);
     free(meta_json);
 
     if (err != COPILOT_OK || !response.answer) {
@@ -873,8 +1334,9 @@ static cJSON *on_hooks_invoke(const char *method, cJSON *params, void *user_data
         return NULL;
     }
 
-    copilot_session_t *session = find_session(client, session_id_item->valuestring);
+    copilot_session_t *session = find_session_retained(client, session_id_item->valuestring);
     if (!session || !session->hook_handler) {
+        if (session) session_release(session);
         cJSON *result = cJSON_CreateObject();
         return result;
     }
@@ -883,6 +1345,7 @@ static cJSON *on_hooks_invoke(const char *method, cJSON *params, void *user_data
     char *output_json = session->hook_handler(
         hook_type_item->valuestring, input_json,
         session->session_id, session->hook_user_data);
+    session_release(session);
     free(input_json);
 
     cJSON *result = cJSON_CreateObject();
@@ -912,7 +1375,7 @@ static cJSON *on_exit_plan_mode_request(const char *method, cJSON *params, void 
     cJSON *sid_json = cJSON_GetObjectItem(params, "sessionId");
     const char *sid = (sid_json && cJSON_IsString(sid_json)) ? sid_json->valuestring : "";
 
-    copilot_session_t *session = find_session(client, sid);
+    copilot_session_t *session = find_session_retained(client, sid);
 
     cJSON *response = cJSON_CreateObject();
 
@@ -960,6 +1423,7 @@ static cJSON *on_exit_plan_mode_request(const char *method, cJSON *params, void 
         /* Default: approve */
         cJSON_AddBoolToObject(response, "approved", true);
     }
+    if (session) session_release(session);
 
     return response;
 }
@@ -1089,8 +1553,9 @@ static cJSON *on_shell_authentication_request(const char *method, cJSON *params,
     }
 
     cJSON *result = cJSON_CreateObject();
-    copilot_session_t *session = find_session(client, session_id);
+    copilot_session_t *session = find_session_retained(client, session_id);
     if (!session || !session->shell_authentication_handler) {
+        if (session) session_release(session);
         cJSON_AddStringToObject(result, "action", "cancel");
         return result;
     }
@@ -1111,6 +1576,7 @@ static cJSON *on_shell_authentication_request(const char *method, cJSON *params,
 
     copilot_error_t err = session->shell_authentication_handler(
         &request, session->shell_authentication_user_data, &response);
+    session_release(session);
 
     if (err == COPILOT_OK && response.action == COPILOT_SHELL_AUTH_ACCEPT && response.value) {
         cJSON_AddStringToObject(result, "action", "accept");
@@ -1146,8 +1612,9 @@ static cJSON *on_memory_store(const char *method, cJSON *params, void *user_data
     copilot_client_t *client = (copilot_client_t *)user_data;
 
     const char *session_id = json_string_or(params, "sessionId", NULL);
-    copilot_session_t *session = session_id ? find_session(client, session_id) : NULL;
+    copilot_session_t *session = session_id ? find_session_retained(client, session_id) : NULL;
     if (!session || !session->memory_store_handler) {
+        if (session) session_release(session);
         *out_error_code = -32603;
         *out_error_message = strdup("Memory store owner is unavailable");
         return NULL;
@@ -1161,7 +1628,9 @@ static cJSON *on_memory_store(const char *method, cJSON *params, void *user_data
     memory.citations = json_string_or(params, "citations", "");
     memory.reason = json_string_or(params, "reason", "");
 
-    if (session->memory_store_handler(&memory, session->memory_store_user_data) != COPILOT_OK) {
+    copilot_error_t err = session->memory_store_handler(&memory, session->memory_store_user_data);
+    session_release(session);
+    if (err != COPILOT_OK) {
         *out_error_code = -32603;
         *out_error_message = strdup("Memory store callback failed");
         return NULL;
@@ -1466,6 +1935,10 @@ static copilot_error_t spawn_cli_process(copilot_client_t *client)
  * Internal: verify protocol version
  * ============================================================================ */
 
+/* The first requests wait for the CLI to boot, which includes extracting its runtime
+ * package on a first start (tens of seconds on slow disks). */
+#define COPILOT_STARTUP_TIMEOUT_MS 120000
+
 static copilot_error_t verify_protocol_version(copilot_client_t *client)
 {
     cJSON *params = cJSON_CreateObject();
@@ -1473,7 +1946,7 @@ static copilot_error_t verify_protocol_version(copilot_client_t *client)
 
     int err_code = 0;
     char *err_msg = NULL;
-    cJSON *result = json_rpc_client_request(client->rpc, "ping", params, 10000,
+    cJSON *result = json_rpc_client_request(client->rpc, "ping", params, COPILOT_STARTUP_TIMEOUT_MS,
                                             &err_code, &err_msg);
     cJSON_Delete(params);
 
@@ -1582,7 +2055,7 @@ static copilot_error_t send_connect_handshake(copilot_client_t *client)
 
     int err_code = 0;
     char *err_msg = NULL;
-    cJSON *result = json_rpc_client_request(client->rpc, "connect", params, 10000,
+    cJSON *result = json_rpc_client_request(client->rpc, "connect", params, COPILOT_STARTUP_TIMEOUT_MS,
                                             &err_code, &err_msg);
     cJSON_Delete(params);
 
@@ -1616,6 +2089,51 @@ static void inject_trace_context(copilot_client_t *client, cJSON *params)
 /* ============================================================================
  * Internal: build session create/resume params
  * ============================================================================ */
+
+/* Converts a counted (count > 0) or NULL-terminated string list into a JSON array. */
+static cJSON *string_list_to_json(const char **list, size_t count)
+{
+    cJSON *arr = cJSON_CreateArray();
+    for (size_t i = 0; list && (count > 0 ? i < count : list[i] != NULL); i++) {
+        if (list[i]) cJSON_AddItemToArray(arr, cJSON_CreateString(list[i]));
+    }
+    return arr;
+}
+
+/* Converts a NULL-terminated key list and its parallel value list into a JSON object. */
+static cJSON *string_map_to_json(const char **keys, const char **values)
+{
+    cJSON *obj = cJSON_CreateObject();
+    for (size_t i = 0; keys && values && keys[i]; i++) {
+        if (values[i]) cJSON_AddStringToObject(obj, keys[i], values[i]);
+    }
+    return obj;
+}
+
+/* One MCP server definition (mcp.servers value); unset fields are omitted. */
+static cJSON *mcp_server_to_json(const copilot_mcp_server_config_t *server)
+{
+    cJSON *obj = cJSON_CreateObject();
+    if (server->type == COPILOT_MCP_SERVER_HTTP) {
+        cJSON_AddStringToObject(obj, "type", "http");
+    } else if (server->type == COPILOT_MCP_SERVER_SSE) {
+        cJSON_AddStringToObject(obj, "type", "sse");
+    }
+    if (server->tools) cJSON_AddItemToObject(obj, "tools", string_list_to_json(server->tools, server->tools_count));
+    if (server->has_timeout) cJSON_AddNumberToObject(obj, "timeout", server->timeout);
+    if (server->command) cJSON_AddStringToObject(obj, "command", server->command);
+    if (server->args) cJSON_AddItemToObject(obj, "args", string_list_to_json(server->args, server->args_count));
+    if (server->env_keys && server->env_values) {
+        cJSON_AddItemToObject(obj, "env", string_map_to_json(server->env_keys, server->env_values));
+    }
+    if (server->cwd) cJSON_AddStringToObject(obj, "cwd", server->cwd);
+    if (server->url) cJSON_AddStringToObject(obj, "url", server->url);
+    if (server->headers_keys && server->headers_values) {
+        cJSON_AddItemToObject(obj, "headers", string_map_to_json(server->headers_keys, server->headers_values));
+    }
+    if (server->defer_tools) cJSON_AddStringToObject(obj, "deferTools", server->defer_tools);
+    return obj;
+}
 
 static cJSON *build_session_params(const copilot_session_config_t *config, bool is_resume)
 {
@@ -1661,6 +2179,8 @@ static cJSON *build_session_params(const copilot_session_config_t *config, bool 
             if (config->tools[i].idempotent) {
                 cJSON_AddBoolToObject(tool, "idempotent", true);
             }
+            /* The runtime sends external_tool.requested to clients that declare a handler */
+            cJSON_AddBoolToObject(tool, "hasHandler", config->tools[i].handler != NULL);
             cJSON_AddItemToArray(tools, tool);
         }
         cJSON_AddItemToObject(params, "tools", tools);
@@ -1756,6 +2276,21 @@ static cJSON *build_session_params(const copilot_session_config_t *config, bool 
     if (config->on_exit_plan_mode) {
         cJSON_AddBoolToObject(params, "requestExitPlanMode", true);
     }
+    if (config->on_elicitation_request) {
+        cJSON_AddBoolToObject(params, "requestElicitation", true);
+    }
+    if (config->commands && config->commands_count > 0) {
+        cJSON *commands = cJSON_CreateArray();
+        for (size_t i = 0; i < config->commands_count; i++) {
+            if (!config->commands[i].name) continue;
+            cJSON *command = cJSON_CreateObject();
+            cJSON_AddStringToObject(command, "name", config->commands[i].name);
+            cJSON_AddStringToObject(command, "description",
+                                    config->commands[i].description ? config->commands[i].description : "");
+            cJSON_AddItemToArray(commands, command);
+        }
+        cJSON_AddItemToObject(params, "commands", commands);
+    }
 
     /* --- Upstream-sync session options (parity with @github/copilot-sdk) --- */
     if (config->has_enable_citations) {
@@ -1790,9 +2325,6 @@ static cJSON *build_session_params(const copilot_session_config_t *config, bool 
         if (exp) {
             cJSON_AddItemToObject(params, "expAssignments", exp);
         }
-    }
-    if (config->on_mcp_auth_request) {
-        cJSON_AddBoolToObject(params, "mcpAuthHandler", true);
     }
 
     /* --- 2026-08 upstream-sync session options (parity with @github/copilot-sdk) --- */
@@ -2047,6 +2579,33 @@ static cJSON *build_session_params(const copilot_session_config_t *config, bool 
         cJSON_AddItemToObject(params, "instructionDirectories", arr);
     }
 
+    /* --- v3.2.0 session options (parity with @github/copilot-sdk 2.0.3-preview.5) --- */
+    if (config->mcp_servers && config->mcp_servers_count > 0) {
+        cJSON *servers = cJSON_CreateObject();
+        for (size_t i = 0; i < config->mcp_servers_count; i++) {
+            const copilot_mcp_server_config_t *server = &config->mcp_servers[i];
+            if (!server->name) continue;
+            cJSON_AddItemToObject(servers, server->name, mcp_server_to_json(server));
+        }
+        cJSON_AddItemToObject(params, "mcpServers", servers);
+    }
+    /* Root-level keys; extensionPaths is sent whenever supplied, including an empty list */
+    if (config->extension_sources) {
+        const copilot_extension_sources_t *sources = config->extension_sources;
+        cJSON *obj = cJSON_CreateObject();
+        if (sources->has_user) cJSON_AddBoolToObject(obj, "user", sources->user);
+        if (sources->has_project) cJSON_AddBoolToObject(obj, "project", sources->project);
+        if (sources->has_plugins) cJSON_AddBoolToObject(obj, "plugins", sources->plugins);
+        cJSON_AddItemToObject(params, "extensionSources", obj);
+    }
+    if (config->extension_paths) {
+        cJSON *arr = cJSON_CreateArray();
+        for (const char **p = config->extension_paths; *p; p++) {
+            cJSON_AddItemToArray(arr, cJSON_CreateString(*p));
+        }
+        cJSON_AddItemToObject(params, "extensionPaths", arr);
+    }
+
     if (is_resume) {
         if (config->has_allow_transcript_recovery) {
             cJSON_AddBoolToObject(params, "allowTranscriptRecovery", config->allow_transcript_recovery);
@@ -2108,6 +2667,8 @@ static const session_param_rule_t k_session_param_rules[] = {
     { "disableResume",                 NULL, "suppressResumeEvent",           PARAM_SCOPE_RESUME },
     { "continuePendingWork",           NULL, "continuePendingWork",           PARAM_SCOPE_RESUME },
     { "allowTranscriptRecovery",       NULL, "allowTranscriptRecovery",       PARAM_SCOPE_RESUME },
+    { "extensionSources",              NULL, "extensionSources",              PARAM_SCOPE_BOTH },
+    { "extensionPaths",                NULL, "extensionPaths",                PARAM_SCOPE_BOTH },
     { "requestedEnvironmentVariables", NULL, "requestedEnvironmentVariables", PARAM_SCOPE_RESUME },
     /* inference */
     { "reasoningEffort",        "inference", "reasoningEffort",        PARAM_SCOPE_BOTH },
@@ -2516,7 +3077,13 @@ static copilot_session_t *create_session_from_response(
 
     session->session_id = strdup(sid->valuestring);
     session->rpc = client->rpc;
+    json_rpc_client_retain(client->rpc);
     session->owner = client;
+    session->refcount = 1;
+    pthread_mutex_init(&session->ref_mutex, NULL);
+    pthread_mutex_init(&session->state_mutex, NULL);
+    session->disconnected = false;
+    session->pending_tools = NULL;
     session->handlers = NULL;
     session->next_handler_id = 0;
     pthread_mutex_init(&session->handlers_mutex, NULL);
@@ -2559,6 +3126,31 @@ static copilot_session_t *create_session_from_response(
         session->shell_authentication_user_data = config->shell_authentication_user_data;
         session->memory_store_handler = config->on_memory_store;
         session->memory_store_user_data = config->memory_store_user_data;
+        session->elicitation_handler = config->on_elicitation_request;
+        session->elicitation_user_data = config->elicitation_user_data;
+        session->mcp_auth_handler = config->on_mcp_auth_request;
+        session->mcp_auth_user_data = config->mcp_auth_user_data;
+        if (config->host_policy_pre_check) {
+            session->host_policy_pre_check = config->host_policy_pre_check->on_request;
+            session->host_policy_pre_check_user_data = config->host_policy_pre_check->user_data;
+        }
+
+        /* Copy slash commands (names are owned copies) */
+        if (config->commands && config->commands_count > 0) {
+            session->commands = calloc(config->commands_count, sizeof(session_command_t));
+            if (session->commands) {
+                for (size_t i = 0; i < config->commands_count; i++) {
+                    const copilot_command_definition_t *def = &config->commands[i];
+                    if (!def->name) continue;
+                    session_command_t *command = &session->commands[session->commands_count];
+                    command->name = strdup(def->name);
+                    if (!command->name) continue;
+                    command->handler = def->handler;
+                    command->user_data = def->user_data;
+                    session->commands_count++;
+                }
+            }
+        }
     }
 
     return session;
@@ -2587,7 +3179,13 @@ copilot_client_t *copilot_client_create(const copilot_client_options_t *options)
     if (!client) return NULL;
 
     client->empty_mode = empty_mode;
-    client->cli_path = opts.cli_path ? strdup(opts.cli_path) : NULL;
+    /* An unset cli_path honors COPILOT_CLI_PATH, like the other SDKs */
+    const char *cli_path = opts.cli_path;
+    if (!cli_path) {
+        const char *env_cli_path = getenv("COPILOT_CLI_PATH");
+        if (env_cli_path && env_cli_path[0]) cli_path = env_cli_path;
+    }
+    client->cli_path = cli_path ? strdup(cli_path) : NULL;
     client->cwd = opts.cwd ? strdup(opts.cwd) : NULL;
     client->log_level = strdup(opts.log_level ? opts.log_level : "info");
     client->use_stdio = opts.use_stdio;
@@ -2660,6 +3258,113 @@ copilot_client_t *copilot_client_create(const copilot_client_options_t *options)
     return client;
 }
 
+/*
+ * Ends the connection: stops sending first (once the CLI exits, writing to its pipe
+ * would fail or raise SIGPIPE), terminates the CLI so the reader thread reaches EOF,
+ * then joins the reader and drops the client's reference to the JSON-RPC client.
+ * Sessions keep their own (stopped) reference.
+ */
+static void shutdown_transport(copilot_client_t *client)
+{
+    if (client->rpc) {
+        json_rpc_client_begin_stop(client->rpc);
+    }
+
+#ifdef _WIN32
+    if (client->stdin_write) {
+        CloseHandle(client->stdin_write);
+        client->stdin_write = NULL;
+    }
+    if (client->process_handle) {
+        TerminateProcess(client->process_handle, 0);
+        WaitForSingleObject(client->process_handle, 5000);
+        CloseHandle(client->process_handle);
+        client->process_handle = NULL;
+    }
+#else
+    if (client->stdin_write_fd >= 0) {
+        close(client->stdin_write_fd);
+        client->stdin_write_fd = -1;
+    }
+    if (client->cli_pid > 0) {
+        kill(client->cli_pid, SIGTERM);
+        int status;
+        waitpid(client->cli_pid, &status, 0);
+        client->cli_pid = 0;
+    }
+#endif
+
+    if (client->rpc) {
+        /* Closes the read side (stdout_read) after joining the reader */
+        json_rpc_client_stop(client->rpc);
+        json_rpc_client_free(client->rpc);
+        client->rpc = NULL;
+    }
+#ifdef _WIN32
+    client->stdout_read = NULL;
+#else
+    client->stdout_read_fd = -1;
+#endif
+}
+
+/* hostPolicy.preCheck: a non-prompting host policy decision (experimental). */
+static cJSON *on_host_policy_pre_check(const char *method, cJSON *params, void *user_data,
+                                       int *out_error_code, char **out_error_message)
+{
+    (void)method;
+    copilot_client_t *client = (copilot_client_t *)user_data;
+
+    const char *session_id = json_string_item(params, "sessionId");
+    copilot_session_t *session = session_id ? find_session_retained(client, session_id) : NULL;
+    copilot_host_policy_pre_check_fn handler = NULL;
+    void *handler_user_data = NULL;
+    if (session) {
+        pthread_mutex_lock(&session->state_mutex);
+        if (!session->disconnected) {
+            handler = session->host_policy_pre_check;
+            handler_user_data = session->host_policy_pre_check_user_data;
+        }
+        pthread_mutex_unlock(&session->state_mutex);
+    }
+    if (!handler) {
+        if (session) session_release(session);
+        *out_error_code = -32600;  /* InvalidRequest */
+        *out_error_message = strdup("Host policy pre-check owner is unavailable");
+        return NULL;
+    }
+
+    copilot_host_policy_pre_check_request_t request;
+    memset(&request, 0, sizeof(request));
+    request.session_id = session_id;
+    request.request_id = json_string_item(params, "requestId");
+    char *permission_json = json_print_item(params, "permissionRequest");
+    char *prompt_json = json_print_item(params, "promptRequest");
+    request.permission_request_json = permission_json;
+    request.prompt_request_json = prompt_json;
+    request.agent_mode = json_string_item(params, "agentMode");
+    cJSON *revision = cJSON_GetObjectItemCaseSensitive(params, "policyRevision");
+    request.policy_revision = (revision && cJSON_IsNumber(revision)) ? (int64_t)revision->valuedouble : 0;
+
+    copilot_host_policy_pre_check_result_t result;
+    result.decision = COPILOT_HOST_POLICY_DEFER;
+    result.policy_revision = request.policy_revision;
+    copilot_error_t err = handler(&request, handler_user_data, &result);
+    free(permission_json);
+    free(prompt_json);
+    session_release(session);
+
+    if (err != COPILOT_OK) {
+        *out_error_code = -32603;
+        *out_error_message = strdup("Host policy pre-check handler failed");
+        return NULL;
+    }
+    cJSON *response = cJSON_CreateObject();
+    cJSON_AddStringToObject(response, "decision",
+                            result.decision == COPILOT_HOST_POLICY_APPROVE ? "approve" : "defer");
+    cJSON_AddNumberToObject(response, "policyRevision", (double)result.policy_revision);
+    return response;
+}
+
 copilot_error_t copilot_client_start(copilot_client_t *client)
 {
     if (!client) return COPILOT_ERROR_INVALID_ARGUMENT;
@@ -2688,13 +3393,11 @@ copilot_error_t copilot_client_start(copilot_client_t *client)
         return COPILOT_ERROR_OUT_OF_MEMORY;
     }
 
-    /* Register handlers */
+    /* Register handlers. Custom tools, permissions, elicitation and commands are not
+     * requests in SDK protocol 4: they arrive as session.event broadcasts that
+     * handle_broadcast_event() answers with session RPCs. */
     json_rpc_client_set_notification_handler(client->rpc, "session.event",
                                              on_session_event_notification, client);
-    json_rpc_client_set_request_handler(client->rpc, "tool.call",
-                                        on_tool_call_request, client);
-    json_rpc_client_set_request_handler(client->rpc, "permission.request",
-                                        on_permission_request, client);
     json_rpc_client_set_request_handler(client->rpc, "userInput.request",
                                         on_user_input_request, client);
     json_rpc_client_set_request_handler(client->rpc, "hooks.invoke",
@@ -2709,6 +3412,8 @@ copilot_error_t copilot_client_start(copilot_client_t *client)
                                         on_shell_authentication_cancel, client);
     json_rpc_client_set_request_handler(client->rpc, "memoryStore.store",
                                         on_memory_store, client);
+    json_rpc_client_set_request_handler(client->rpc, "hostPolicy.preCheck",
+                                        on_host_policy_pre_check, client);
     if (client->network_resolve_proxy) {
         json_rpc_client_set_request_handler(client->rpc, "network.resolveProxy",
                                             on_network_resolve_proxy, client);
@@ -2724,8 +3429,7 @@ copilot_error_t copilot_client_start(copilot_client_t *client)
 
     /* Start reader thread */
     if (json_rpc_client_start(client->rpc) != 0) {
-        json_rpc_client_free(client->rpc);
-        client->rpc = NULL;
+        shutdown_transport(client);
         client->state = COPILOT_STATE_ERROR;
         return COPILOT_ERROR_IO;
     }
@@ -2733,9 +3437,7 @@ copilot_error_t copilot_client_start(copilot_client_t *client)
     /* Declare the integrating application's identity (no-op without client_info) */
     err = send_connect_handshake(client);
     if (err != COPILOT_OK) {
-        json_rpc_client_stop(client->rpc);
-        json_rpc_client_free(client->rpc);
-        client->rpc = NULL;
+        shutdown_transport(client);
         client->state = COPILOT_STATE_ERROR;
         return err;
     }
@@ -2747,9 +3449,7 @@ copilot_error_t copilot_client_start(copilot_client_t *client)
         err = register_network_provider(client);
     }
     if (err != COPILOT_OK) {
-        json_rpc_client_stop(client->rpc);
-        json_rpc_client_free(client->rpc);
-        client->rpc = NULL;
+        shutdown_transport(client);
         client->state = COPILOT_STATE_ERROR;
         return err;
     }
@@ -2762,52 +3462,37 @@ copilot_error_t copilot_client_stop(copilot_client_t *client)
 {
     if (!client) return COPILOT_ERROR_INVALID_ARGUMENT;
 
-    /* Destroy all sessions */
+    /* Release all sessions on the server (best-effort; session.detach, falling back to
+     * session.destroy). The list lock is not held during the RPCs: the reader thread
+     * needs it to dispatch events while waiting for the answers. */
+    size_t count = 0;
+    char **session_ids = NULL;
     pthread_mutex_lock(&client->sessions_mutex);
-    copilot_session_t *s = client->sessions;
-    while (s) {
-        copilot_session_t *next = s->next;
-        /* Best-effort release (session.detach, falling back to session.destroy) */
-        if (client->rpc) {
-            release_session_on_server(client->rpc, s->session_id, 5000);
+    for (copilot_session_t *s = client->sessions; s; s = s->next) count++;
+    if (count > 0) session_ids = calloc(count, sizeof(char *));
+    if (session_ids) {
+        size_t i = 0;
+        for (copilot_session_t *s = client->sessions; s; s = s->next) {
+            session_ids[i++] = strdup(s->session_id);
         }
-        s = next;
+    }
+    pthread_mutex_unlock(&client->sessions_mutex);
+    for (size_t i = 0; session_ids && i < count; i++) {
+        if (client->rpc && session_ids[i]) {
+            release_session_on_server(client->rpc, session_ids[i], 5000);
+        }
+        free(session_ids[i]);
+    }
+    free(session_ids);
+
+    pthread_mutex_lock(&client->sessions_mutex);
+    for (copilot_session_t *s = client->sessions; s; s = s->next) {
+        session_mark_disconnected(s);
     }
     pthread_mutex_unlock(&client->sessions_mutex);
 
-    /* Stop RPC client */
-    if (client->rpc) {
-        json_rpc_client_stop(client->rpc);
-        json_rpc_client_free(client->rpc);
-        client->rpc = NULL;
-    }
-
+    shutdown_transport(client);
     clear_github_token_providers(client);
-
-    /* Kill CLI process */
-#ifdef _WIN32
-    if (client->stdin_write) {
-        CloseHandle(client->stdin_write);
-        client->stdin_write = NULL;
-    }
-    if (client->process_handle) {
-        TerminateProcess(client->process_handle, 0);
-        WaitForSingleObject(client->process_handle, 5000);
-        CloseHandle(client->process_handle);
-        client->process_handle = NULL;
-    }
-#else
-    if (client->stdin_write_fd >= 0) {
-        close(client->stdin_write_fd);
-        client->stdin_write_fd = -1;
-    }
-    if (client->cli_pid > 0) {
-        kill(client->cli_pid, SIGTERM);
-        int status;
-        waitpid(client->cli_pid, &status, 0);
-        client->cli_pid = 0;
-    }
-#endif
 
     client->state = COPILOT_STATE_DISCONNECTED;
     return COPILOT_OK;
@@ -2818,9 +3503,13 @@ void copilot_client_free(copilot_client_t *client)
     if (!client) return;
 
     /* Free sessions */
+    pthread_mutex_lock(&client->sessions_mutex);
     copilot_session_t *s = client->sessions;
+    client->sessions = NULL;
+    pthread_mutex_unlock(&client->sessions_mutex);
     while (s) {
         copilot_session_t *next = s->next;
+        s->owner = NULL;
         copilot_session_free(s);
         s = next;
     }
@@ -3096,10 +3785,17 @@ copilot_error_t copilot_client_delete_session(
 
     if (!ok) return COPILOT_ERROR_RPC;
 
-    /* Remove from local tracking */
-    copilot_session_t *s = find_session(client, session_id);
+    /* Remove from local tracking and stop answering for it (in-flight handlers included);
+     * the caller still owns (and frees) the session handle */
+    copilot_session_t *s = find_session_retained(client, session_id);
     if (s) {
         remove_session(client, s);
+        session_mark_disconnected(s);
+        if (s->github_token_registration_id) {
+            unregister_github_token_provider(client, s->github_token_registration_id);
+        }
+        s->owner = NULL;
+        session_release(s);
     }
 
     return COPILOT_OK;
@@ -3532,6 +4228,65 @@ copilot_error_t copilot_client_extension_approvals_revoke(
  * Public API: Session creation
  * ============================================================================ */
 
+static copilot_error_t session_request_json(copilot_session_t *session, const char *method,
+                                            cJSON *params, char **out_json);
+
+/*
+ * Post-create/resume steps: declares the host policy pre-check when the runtime supports
+ * it (session.permissions.getCapabilities, then session.permissions.configure) and
+ * registers interest in MCP OAuth requests. Errors fail the create/resume, as in Node.
+ */
+static copilot_error_t finish_session_setup(copilot_client_t *client, copilot_session_t *session,
+                                            const copilot_session_config_t *config)
+{
+    if (config->host_policy_pre_check) {
+        copilot_permissions_capabilities_t capabilities;
+        copilot_error_t err = copilot_session_get_permission_capabilities(session, &capabilities);
+        if (err != COPILOT_OK) return err;
+        if (capabilities.has_host_policy_pre_check && capabilities.host_policy_pre_check) {
+            cJSON *params = cJSON_CreateObject();
+            cJSON_AddStringToObject(params, "sessionId", session->session_id);
+            cJSON *pre_check = cJSON_AddObjectToObject(params, "hostPolicyPreCheck");
+            cJSON_AddTrueToObject(pre_check, "enabled");
+            cJSON_AddNumberToObject(pre_check, "policyRevision",
+                                    (double)config->host_policy_pre_check->policy_revision);
+            err = session_request_json(session, "session.permissions.configure", params, NULL);
+            cJSON_Delete(params);
+            if (err != COPILOT_OK) return err;
+        }
+    }
+
+    if (config->on_mcp_auth_request) {
+        cJSON *params = cJSON_CreateObject();
+        cJSON_AddStringToObject(params, "sessionId", session->session_id);
+        cJSON_AddStringToObject(params, "eventType", "mcp.oauth_required");
+        int err_code = 0;
+        char *err_msg = NULL;
+        cJSON *result = json_rpc_client_request(client->rpc, "session.eventLog.registerInterest",
+                                                params, 30000, &err_code, &err_msg);
+        cJSON_Delete(params);
+        if (!result) {
+            /* Older runtimes emit mcp.oauth_required without a registered interest */
+            bool not_found = is_method_not_found_error(err_code, err_msg);
+            free(err_msg);
+            if (!not_found) return COPILOT_ERROR_RPC;
+        }
+        cJSON_Delete(result);
+    }
+    return COPILOT_OK;
+}
+
+/* Undoes add_session() for a session whose setup failed, then frees it. */
+static void discard_session(copilot_client_t *client, copilot_session_t *session)
+{
+    remove_session(client, session);
+    session->owner = NULL;
+    if (session->github_token_registration_id) {
+        unregister_github_token_provider(client, session->github_token_registration_id);
+    }
+    copilot_session_free(session);
+}
+
 copilot_error_t copilot_client_create_session(
     copilot_client_t *client,
     const copilot_session_config_t *config,
@@ -3621,6 +4376,11 @@ copilot_error_t copilot_client_create_session(
     }
 
     add_session(client, session);
+    copilot_error_t setup_err = finish_session_setup(client, session, config);
+    if (setup_err != COPILOT_OK) {
+        discard_session(client, session);
+        return setup_err;
+    }
     *out = session;
     return COPILOT_OK;
 }
@@ -3717,6 +4477,11 @@ copilot_error_t copilot_client_resume_session(
     }
 
     add_session(client, session);
+    copilot_error_t setup_err = finish_session_setup(client, session, config);
+    if (setup_err != COPILOT_OK) {
+        discard_session(client, session);
+        return setup_err;
+    }
     *out = session;
     return COPILOT_OK;
 }
@@ -4064,6 +4829,9 @@ copilot_error_t copilot_session_destroy(copilot_session_t *session)
     /* session.detach, falling back to session.destroy on older CLIs */
     release_session_on_server(session->rpc, session->session_id, 10000);
 
+    /* Broadcast events are ignored and late handler answers dropped from now on */
+    session_mark_disconnected(session);
+
     /* Remove from client tracking */
     if (session->owner) {
         remove_session(session->owner, session);
@@ -4077,6 +4845,7 @@ copilot_error_t copilot_session_destroy(copilot_session_t *session)
         free(session->github_token_registration_id);
         session->github_token_registration_id = NULL;
     }
+    session->owner = NULL;
 
     /* Clear handlers */
     pthread_mutex_lock(&session->handlers_mutex);
@@ -4096,12 +4865,29 @@ void copilot_session_free(copilot_session_t *session)
 {
     if (!session) return;
 
+    /* A session freed without copilot_session_destroy() leaves the client's list now */
+    if (session->owner) {
+        remove_session(session->owner, session);
+        session->owner = NULL;
+    }
+    session_mark_disconnected(session);
+
+    /* Handler threads still running hold references; the last one frees the memory */
+    session_release(session);
+}
+
+static void session_free_memory(copilot_session_t *session)
+{
     free(session->session_id);
     free(session->workspace_path);
     free(session->tools);
     free(session->last_assistant_content);
     free(session->error_message);
     free(session->github_token_registration_id);
+    for (size_t i = 0; i < session->commands_count; i++) {
+        free(session->commands[i].name);
+    }
+    free(session->commands);
 
     /* Free remaining handlers */
     session_handler_entry_t *h = session->handlers;
@@ -4114,6 +4900,9 @@ void copilot_session_free(copilot_session_t *session)
     pthread_mutex_destroy(&session->handlers_mutex);
     pthread_mutex_destroy(&session->idle_mutex);
     pthread_cond_destroy(&session->idle_cond);
+    pthread_mutex_destroy(&session->state_mutex);
+    pthread_mutex_destroy(&session->ref_mutex);
+    json_rpc_client_free(session->rpc);
 
     free(session);
 }
@@ -4305,6 +5094,106 @@ void copilot_permission_mode_result_free(copilot_permission_mode_result_t *resul
     free(result->mode);
     free(result->reason);
     memset(result, 0, sizeof(*result));
+}
+
+/* ============================================================================
+ * Public API: v3.2.0 (experimental)
+ * ============================================================================ */
+
+copilot_error_t copilot_session_get_permission_capabilities(
+    copilot_session_t *session,
+    copilot_permissions_capabilities_t *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!session || !out) return COPILOT_ERROR_INVALID_ARGUMENT;
+    if (!session->rpc) return COPILOT_ERROR_NOT_CONNECTED;
+
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddStringToObject(params, "sessionId", session->session_id);
+    int err_code = 0;
+    char *err_msg = NULL;
+    cJSON *result = json_rpc_client_request(session->rpc, "session.permissions.getCapabilities", params,
+                                            30000, &err_code, &err_msg);
+    cJSON_Delete(params);
+    if (!result) {
+        copilot_error_t err = err_code ? COPILOT_ERROR_RPC : COPILOT_ERROR_IO;
+        free(err_msg);
+        return err;
+    }
+
+    cJSON *assisted = cJSON_GetObjectItemCaseSensitive(result, "assistedApproval");
+    cJSON *bypass = cJSON_GetObjectItemCaseSensitive(result, "bypassPermissions");
+    cJSON *pre_check = cJSON_GetObjectItemCaseSensitive(result, "hostPolicyPreCheck");
+    out->assisted_approval = assisted && cJSON_IsTrue(assisted);
+    out->bypass_permissions = bypass && cJSON_IsTrue(bypass);
+    out->has_host_policy_pre_check = pre_check && cJSON_IsBool(pre_check);
+    out->host_policy_pre_check = pre_check && cJSON_IsTrue(pre_check);
+    cJSON_Delete(result);
+    return COPILOT_OK;
+}
+
+copilot_error_t copilot_session_configure_permissions(
+    copilot_session_t *session,
+    const char *params_json,
+    char **out_json)
+{
+    if (out_json) *out_json = NULL;
+    if (!session) return COPILOT_ERROR_INVALID_ARGUMENT;
+    if (!session->rpc) return COPILOT_ERROR_NOT_CONNECTED;
+
+    cJSON *params = params_json ? cJSON_Parse(params_json) : cJSON_CreateObject();
+    if (!params || !cJSON_IsObject(params)) {
+        cJSON_Delete(params);
+        return COPILOT_ERROR_JSON_PARSE;
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(params, "sessionId");
+    cJSON_AddStringToObject(params, "sessionId", session->session_id);
+
+    copilot_error_t err = session_request_json(session, "session.permissions.configure", params, out_json);
+    cJSON_Delete(params);
+    return err;
+}
+
+copilot_error_t copilot_client_list_commands(
+    copilot_client_t *client,
+    const copilot_runtime_command_catalog_request_t *request,
+    char **out_json)
+{
+    if (out_json) *out_json = NULL;
+    if (!client || !out_json) return COPILOT_ERROR_INVALID_ARGUMENT;
+    if (!client->rpc) return COPILOT_ERROR_NOT_CONNECTED;
+
+    /* Each option is sent only when set ({} when none) */
+    cJSON *params = cJSON_CreateObject();
+    if (request && request->has_include_unavailable) {
+        cJSON_AddBoolToObject(params, "includeUnavailable", request->include_unavailable);
+    }
+    if (request && request->has_forge_agent_enabled) {
+        cJSON_AddBoolToObject(params, "forgeAgentEnabled", request->forge_agent_enabled);
+    }
+    cJSON *result = client_request_consume_params(client, "commands.list", params);
+    if (!result) return COPILOT_ERROR_RPC;
+
+    *out_json = cJSON_PrintUnformatted(result);
+    cJSON_Delete(result);
+    return *out_json ? COPILOT_OK : COPILOT_ERROR_OUT_OF_MEMORY;
+}
+
+copilot_error_t copilot_client_get_context_board_consolidation_prompt(
+    copilot_client_t *client,
+    char **out_prompt)
+{
+    if (out_prompt) *out_prompt = NULL;
+    if (!client || !out_prompt) return COPILOT_ERROR_INVALID_ARGUMENT;
+    if (!client->rpc) return COPILOT_ERROR_NOT_CONNECTED;
+
+    cJSON *result = client_request_consume_params(client, "contextBoard.getConsolidationPrompt",
+                                                  cJSON_CreateObject());
+    if (!result) return COPILOT_ERROR_RPC;
+
+    *out_prompt = dup_json_string_or(result, "prompt", "");
+    cJSON_Delete(result);
+    return *out_prompt ? COPILOT_OK : COPILOT_ERROR_OUT_OF_MEMORY;
 }
 
 /* ============================================================================

@@ -6,16 +6,59 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 namespace copilot {
+
+namespace {
+
+/// obj[key] when it is a string, else an empty string.
+std::string jsonString(const nlohmann::json& obj, const char* key) {
+    auto it = obj.find(key);
+    return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string();
+}
+
+/// obj[key] when it is a string, else std::nullopt.
+std::optional<std::string> optionalJsonString(const nlohmann::json& obj, const char* key) {
+    auto it = obj.find(key);
+    if (it != obj.end() && it->is_string()) return it->get<std::string>();
+    return std::nullopt;
+}
+
+/// The message of the in-flight exception, never empty (an empty error reads as success).
+std::string currentExceptionMessage(const char* fallback) {
+    try {
+        throw;
+    } catch (const std::exception& e) {
+        std::string message = e.what();
+        return message.empty() ? std::string(fallback) : message;
+    } catch (...) {
+        return fallback;
+    }
+}
+
+/// Runs fn on a detached thread. Handlers never run on the transport's reader thread:
+/// they answer with RPCs whose responses that thread reads.
+template <typename Fn>
+bool runDetached(Fn&& fn) {
+    try {
+        std::thread(std::forward<Fn>(fn)).detach();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace
 
 // ============================================================================
 // Construction
 // ============================================================================
 
-CopilotSession::CopilotSession(const std::string& sessionId, JsonRpcClient* client,
+CopilotSession::CopilotSession(const std::string& sessionId, std::shared_ptr<JsonRpcClient> client,
                                 const std::string& workspacePath)
-    : sessionId(sessionId), client_(client), workspacePath_(workspacePath) {}
+    : sessionId(sessionId), client_(std::move(client)), workspacePath_(workspacePath) {}
 
 std::string CopilotSession::workspacePath() const {
     return workspacePath_;
@@ -171,6 +214,13 @@ void CopilotSession::off(uint64_t handlerId) {
 }
 
 void CopilotSession::dispatchEvent(const SessionEvent& event) {
+    // Answer broadcast request events first (handlers run on their own threads).
+    try {
+        handleBroadcastEvent(event);
+    } catch (...) {
+        // Malformed event data must not stop the observers below.
+    }
+
     // Take a snapshot of handlers under lock
     std::vector<HandlerEntry> snapshot;
     {
@@ -187,6 +237,342 @@ void CopilotSession::dispatchEvent(const SessionEvent& event) {
             }
         }
     }
+}
+
+// ============================================================================
+// Broadcast request events (SDK protocol 4)
+// ============================================================================
+
+void CopilotSession::handleBroadcastEvent(const SessionEvent& event) {
+    if (disconnected_.load() || !event.data.is_object()) return;
+    const nlohmann::json& data = event.data;
+
+    if (event.type == "external_tool.requested") {
+        auto hasHandler = data.find("hasHandler");
+        if (hasHandler != data.end() && hasHandler->is_boolean() && !hasHandler->get<bool>()) return;
+        const std::string requestId = jsonString(data, "requestId");
+        const std::string toolName = jsonString(data, "toolName");
+        if (requestId.empty() || toolName.empty()) return;
+        // Another connection may own the tool: never answer for a tool without a handler here.
+        ToolHandler handler = getToolHandler(toolName);
+        if (!handler) return;
+
+        auto pending = std::make_shared<PendingExternalTool>();
+        {
+            std::lock_guard<std::mutex> lock(pendingToolsMutex_);
+            if (pendingExternalTools_.count(requestId)) return; // duplicate
+            pendingExternalTools_[requestId] = pending;
+        }
+
+        ToolInvocation invocation;
+        invocation.sessionId = sessionId;
+        invocation.toolCallId = jsonString(data, "toolCallId");
+        invocation.toolName = toolName;
+        invocation.arguments = data.contains("arguments") ? data["arguments"] : nlohmann::json::object();
+        invocation.requestId = requestId;
+        invocation.traceparent = optionalJsonString(data, "traceparent");
+        invocation.tracestate = optionalJsonString(data, "tracestate");
+
+        auto self = shared_from_this();
+        if (!runDetached([self, handler, invocation, pending]() {
+                self->executeToolAndRespond(handler, invocation, pending);
+            })) {
+            forgetExternalTool(requestId, pending);
+        }
+    } else if (event.type == "external_tool.completed") {
+        // The request was settled elsewhere (or cancelled) before this session claimed it.
+        const std::string requestId = jsonString(data, "requestId");
+        if (requestId.empty()) return;
+        std::lock_guard<std::mutex> lock(pendingToolsMutex_);
+        auto it = pendingExternalTools_.find(requestId);
+        if (it != pendingExternalTools_.end()) {
+            it->second->cancelled.store(true);
+            pendingExternalTools_.erase(it);
+        }
+    } else if (event.type == "permission.requested") {
+        auto resolvedByHook = data.find("resolvedByHook");
+        if (resolvedByHook != data.end() && resolvedByHook->is_boolean() && resolvedByHook->get<bool>()) return;
+        PermissionHandler handler;
+        {
+            std::lock_guard<std::mutex> lock(permissionMutex_);
+            handler = permissionHandler_;
+        }
+        if (!handler) return;
+        const std::string requestId = jsonString(data, "requestId");
+        auto permissionRequest = data.find("permissionRequest");
+        if (requestId.empty() || permissionRequest == data.end() || !permissionRequest->is_object()) return;
+
+        PermissionRequest request;
+        request.kind = jsonString(*permissionRequest, "kind");
+        request.toolCallId = optionalJsonString(*permissionRequest, "toolCallId");
+        request.extra = *permissionRequest;
+        request.requestId = requestId;
+        if (data.contains("promptRequest") && !data["promptRequest"].is_null()) {
+            request.promptRequest = data["promptRequest"];
+        }
+
+        auto self = shared_from_this();
+        runDetached([self, handler, requestId, request]() {
+            self->executePermissionAndRespond(handler, requestId, request);
+        });
+    } else if (event.type == "elicitation.requested") {
+        ElicitationHandler handler;
+        {
+            std::lock_guard<std::mutex> lock(interactionMutex_);
+            handler = elicitationHandler_;
+        }
+        if (!handler) return;
+        ElicitationContext context;
+        context.sessionId = sessionId;
+        context.requestId = jsonString(data, "requestId");
+        if (context.requestId.empty()) return;
+        context.message = jsonString(data, "message");
+        if (data.contains("requestedSchema") && !data["requestedSchema"].is_null()) {
+            context.requestedSchema = data["requestedSchema"];
+        }
+        context.mode = optionalJsonString(data, "mode");
+        context.elicitationSource = optionalJsonString(data, "elicitationSource");
+        context.url = optionalJsonString(data, "url");
+        if (data.contains("_meta") && !data["_meta"].is_null()) context.meta = data["_meta"];
+
+        auto self = shared_from_this();
+        runDetached([self, handler, context]() {
+            self->executeElicitationAndRespond(handler, context);
+        });
+    } else if (event.type == "command.execute") {
+        const std::string requestId = jsonString(data, "requestId");
+        if (requestId.empty()) return;
+        CommandContext context;
+        context.sessionId = sessionId;
+        context.command = jsonString(data, "command");
+        context.commandName = jsonString(data, "commandName");
+        context.args = jsonString(data, "args");
+
+        auto self = shared_from_this();
+        runDetached([self, requestId, context]() {
+            self->executeCommandAndRespond(requestId, context);
+        });
+    } else if (event.type == "mcp.oauth_required") {
+        McpAuthHandler handler;
+        {
+            std::lock_guard<std::mutex> lock(interactionMutex_);
+            handler = mcpAuthHandler_;
+        }
+        const std::string requestId = jsonString(data, "requestId");
+        if (!handler || requestId.empty()) return;
+
+        auto self = shared_from_this();
+        runDetached([self, handler, requestId]() {
+            self->executeMcpAuthAndRespond(handler, requestId);
+        });
+    }
+}
+
+void CopilotSession::executeToolAndRespond(ToolHandler handler, ToolInvocation invocation,
+                                           std::shared_ptr<PendingExternalTool> pending) {
+    const std::string requestId = invocation.requestId;
+    if (pending->cancelled.load() || disconnected_.load()) {
+        forgetExternalTool(requestId, pending);
+        return;
+    }
+
+    // Progress reporting is enabled only while the handler runs.
+    auto reporter = std::make_shared<detail::ToolProgressReporter>();
+    std::weak_ptr<CopilotSession> weakSelf = shared_from_this();
+    reporter->send = [weakSelf, requestId](const std::string& message) {
+        if (auto self = weakSelf.lock()) self->sendToolProgress(requestId, message);
+    };
+    invocation.progressReporter = reporter;
+
+    bool failed = false;
+    std::string errorMessage;
+    nlohmann::json result;
+    try {
+        ToolResultObject toolResult = handler(invocation.arguments, invocation);
+        result = toolResult;
+    } catch (...) {
+        failed = true;
+        errorMessage = currentExceptionMessage("Tool handler failed");
+    }
+    reporter->disable();
+
+    // Claim the request before answering: external_tool.completed for this request can
+    // arrive before the answer's response and must not cancel the answer.
+    if (!claimExternalTool(requestId, pending)) return;
+
+    const nlohmann::json base = {{"sessionId", sessionId}, {"requestId", requestId}};
+    if (!failed) {
+        try {
+            nlohmann::json params = base;
+            params["result"] = result;
+            // {"success": false} (answered elsewhere, or the request is gone) is not an error.
+            client_->request("session.tools.handlePendingToolCall", params);
+            return;
+        } catch (...) {
+            if (disconnected_.load()) return;
+            // The result never reached the runtime, which is still waiting: answer with the failure.
+            errorMessage = currentExceptionMessage("Failed to deliver the tool result");
+        }
+        try {
+            nlohmann::json params = base;
+            params["error"] = errorMessage;
+            client_->request("session.tools.handlePendingToolCall", params);
+        } catch (...) {
+            // Nothing more can be done for this request.
+        }
+        return;
+    }
+
+    // Handler errors are initial replies too: retry a failed delivery once.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        try {
+            nlohmann::json params = base;
+            params["error"] = errorMessage;
+            client_->request("session.tools.handlePendingToolCall", params);
+            return;
+        } catch (...) {
+            if (disconnected_.load()) return;
+        }
+    }
+}
+
+bool CopilotSession::claimExternalTool(const std::string& requestId,
+                                       const std::shared_ptr<PendingExternalTool>& pending) {
+    std::lock_guard<std::mutex> lock(pendingToolsMutex_);
+    auto it = pendingExternalTools_.find(requestId);
+    if (it == pendingExternalTools_.end() || it->second != pending) return false;
+    pendingExternalTools_.erase(it);
+    return !disconnected_.load();
+}
+
+void CopilotSession::forgetExternalTool(const std::string& requestId,
+                                        const std::shared_ptr<PendingExternalTool>& pending) {
+    std::lock_guard<std::mutex> lock(pendingToolsMutex_);
+    auto it = pendingExternalTools_.find(requestId);
+    if (it != pendingExternalTools_.end() && it->second == pending) pendingExternalTools_.erase(it);
+}
+
+void CopilotSession::sendToolProgress(const std::string& requestId, const std::string& message) {
+    if (disconnected_.load()) return;
+    // Fire-and-forget: never blocks the handler, and errors (including -32601 from
+    // runtimes without the method) are ignored.
+    client_->requestFireAndForget("session.tools.reportProgress",
+                                  {{"sessionId", sessionId}, {"requestId", requestId}, {"message", message}});
+}
+
+void CopilotSession::executePermissionAndRespond(PermissionHandler handler, std::string requestId,
+                                                 PermissionRequest request) {
+    nlohmann::json result;
+    try {
+        PermissionRequestResult decision = handler(request, sessionId);
+        const std::string kind = detail::toProtocolPermissionKind(decision.kind);
+        if (kind == PermissionResultKind::NoResult) return;
+        result = {{"kind", kind}};
+        if (decision.feedback && kind == PermissionResultKind::Reject) result["feedback"] = *decision.feedback;
+    } catch (...) {
+        result = {{"kind", PermissionResultKind::UserNotAvailable}};
+    }
+    if (disconnected_.load()) return;
+
+    try {
+        // Permission events reach every attached connection: {"success": false} means
+        // another one answered first and is not an error.
+        client_->request("session.permissions.handlePendingPermissionRequest",
+                         {{"sessionId", sessionId}, {"requestId", requestId}, {"result", result}});
+    } catch (...) {
+        if (disconnected_.load() || result["kind"] == PermissionResultKind::UserNotAvailable) return;
+        try {
+            client_->request("session.permissions.handlePendingPermissionRequest",
+                             {{"sessionId", sessionId},
+                              {"requestId", requestId},
+                              {"result", {{"kind", PermissionResultKind::UserNotAvailable}}}});
+        } catch (...) {
+            // Connection lost or RPC error: nothing more can be done.
+        }
+    }
+}
+
+void CopilotSession::executeElicitationAndRespond(ElicitationHandler handler, ElicitationContext context) {
+    nlohmann::json result;
+    try {
+        ElicitationResult answer = handler(context);
+        result = {{"action", answer.action.empty() ? std::string("cancel") : answer.action}};
+        if (answer.content && !answer.content->is_null()) result["content"] = *answer.content;
+        if (answer.meta) result["_meta"] = *answer.meta;
+    } catch (...) {
+        result = {{"action", "cancel"}};
+    }
+    if (disconnected_.load()) return;
+
+    try {
+        client_->request("session.ui.handlePendingElicitation",
+                         {{"sessionId", sessionId}, {"requestId", context.requestId}, {"result", result}});
+    } catch (...) {
+        if (disconnected_.load() || result["action"] == "cancel") return;
+        try {
+            // Cancel so the request does not hang.
+            client_->request("session.ui.handlePendingElicitation",
+                             {{"sessionId", sessionId},
+                              {"requestId", context.requestId},
+                              {"result", {{"action", "cancel"}}}});
+        } catch (...) {
+            // Connection lost or RPC error: nothing more can be done.
+        }
+    }
+}
+
+void CopilotSession::executeCommandAndRespond(std::string requestId, CommandContext context) {
+    CommandHandler handler;
+    {
+        std::lock_guard<std::mutex> lock(interactionMutex_);
+        auto it = commandHandlers_.find(context.commandName);
+        if (it != commandHandlers_.end()) handler = it->second;
+    }
+
+    nlohmann::json params = {{"sessionId", sessionId}, {"requestId", requestId}};
+    if (!handler) {
+        params["error"] = "Unknown command: " + context.commandName;
+    } else {
+        try {
+            handler(context);
+        } catch (...) {
+            params["error"] = currentExceptionMessage("Command handler failed");
+        }
+    }
+    if (disconnected_.load()) return;
+
+    try {
+        client_->request("session.commands.handlePendingCommand", params);
+    } catch (...) {
+        // Connection lost or RPC error: nothing more can be done.
+    }
+}
+
+void CopilotSession::executeMcpAuthAndRespond(McpAuthHandler handler, std::string requestId) {
+    nlohmann::json result = {{"kind", "cancelled"}};
+    try {
+        std::string token = handler(ProviderTokenArgs{sessionId});
+        if (!token.empty()) result = {{"kind", "token"}, {"accessToken", token}};
+    } catch (...) {
+        // A failing handler cancels the request.
+    }
+    if (disconnected_.load()) return;
+
+    try {
+        client_->request("session.mcp.oauth.handlePendingRequest",
+                         {{"sessionId", sessionId}, {"requestId", requestId}, {"result", result}});
+    } catch (...) {
+        // Connection lost or RPC error: nothing more can be done.
+    }
+}
+
+void CopilotSession::markDisconnected() {
+    disconnected_.store(true);
+    std::lock_guard<std::mutex> lock(pendingToolsMutex_);
+    for (auto& [requestId, pending] : pendingExternalTools_) {
+        pending->cancelled.store(true);
+    }
+    pendingExternalTools_.clear();
 }
 
 // ============================================================================
@@ -330,6 +716,41 @@ bool CopilotSession::handleMemoryStore(const StoredMemory& memory) {
 }
 
 // ============================================================================
+// Elicitation / Commands / MCP OAuth / Host Policy Pre-Check
+// ============================================================================
+
+void CopilotSession::registerElicitationHandler(ElicitationHandler handler) {
+    std::lock_guard<std::mutex> lock(interactionMutex_);
+    elicitationHandler_ = std::move(handler);
+}
+
+void CopilotSession::registerCommands(const std::vector<CommandDefinition>& commands) {
+    std::lock_guard<std::mutex> lock(interactionMutex_);
+    commandHandlers_.clear();
+    for (const auto& command : commands) {
+        if (!command.name.empty() && command.handler) {
+            commandHandlers_[command.name] = command.handler;
+        }
+    }
+}
+
+void CopilotSession::registerMcpAuthHandler(McpAuthHandler handler) {
+    std::lock_guard<std::mutex> lock(interactionMutex_);
+    mcpAuthHandler_ = std::move(handler);
+}
+
+void CopilotSession::registerHostPolicyPreCheckHandler(HostPolicyPreCheckHandler handler) {
+    std::lock_guard<std::mutex> lock(interactionMutex_);
+    hostPolicyPreCheckHandler_ = std::move(handler);
+}
+
+HostPolicyPreCheckHandler CopilotSession::getHostPolicyPreCheckHandler() const {
+    if (disconnected_.load()) return nullptr;
+    std::lock_guard<std::mutex> lock(interactionMutex_);
+    return hostPolicyPreCheckHandler_;
+}
+
+// ============================================================================
 // Hooks Handling
 // ============================================================================
 
@@ -433,6 +854,17 @@ PermissionModeResult CopilotSession::setPermissionMode(const std::string& mode) 
     return result.is_object() ? result.get<PermissionModeResult>() : PermissionModeResult{};
 }
 
+PermissionsCapabilities CopilotSession::getPermissionCapabilities() {
+    auto result = client_->request("session.permissions.getCapabilities", {{"sessionId", sessionId}});
+    return result.is_object() ? result.get<PermissionsCapabilities>() : PermissionsCapabilities{};
+}
+
+nlohmann::json CopilotSession::configurePermissions(const nlohmann::json& params) {
+    nlohmann::json payload = params.is_object() ? params : nlohmann::json::object();
+    payload["sessionId"] = sessionId;
+    return client_->request("session.permissions.configure", payload);
+}
+
 void CopilotSession::destroy() {
     try {
         client_->request("session.detach", {{"sessionId", sessionId}});
@@ -443,11 +875,19 @@ void CopilotSession::destroy() {
     }
 
     // Clear all handlers
+    markDisconnected();
     std::function<void()> onDisconnected;
     {
         std::lock_guard<std::mutex> lock(handlerMutex_);
         handlers_.clear();
         onDisconnected.swap(onDisconnected_);
+    }
+    {
+        std::lock_guard<std::mutex> lock(interactionMutex_);
+        elicitationHandler_ = nullptr;
+        commandHandlers_.clear();
+        mcpAuthHandler_ = nullptr;
+        hostPolicyPreCheckHandler_ = nullptr;
     }
     {
         std::lock_guard<std::mutex> lock(toolMutex_);

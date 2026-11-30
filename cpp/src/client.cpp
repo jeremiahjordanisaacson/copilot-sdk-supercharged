@@ -92,7 +92,24 @@ void appendSharedSessionParams(nlohmann::json& params, const Config& config) {
     if (config.permissionMode) params["permissionMode"] = *config.permissionMode;
     if (config.onShellAuthenticationRequest) params["requestShellAuthentication"] = true;
     if (config.storeMemory) params["hasMemoryStore"] = true;
+
+    // --- v3.2.0 options ---
+    if (!config.commands.empty()) {
+        nlohmann::json commands = nlohmann::json::array();
+        for (const auto& command : config.commands) {
+            commands.push_back({{"name", command.name}, {"description", command.description.value_or("")}});
+        }
+        params["commands"] = std::move(commands);
+    }
+    if (config.onElicitationRequest) params["requestElicitation"] = true;
+    // Root-level keys: extensionPaths is sent whenever supplied, including an empty list.
+    if (config.extensionSources) params["extensionSources"] = *config.extensionSources;
+    if (config.extensionPaths) params["extensionPaths"] = *config.extensionPaths;
 }
+
+/// The MCP OAuth handler of a session config (session.create only).
+McpAuthHandler mcpAuthHandlerOf(const SessionConfig& config) { return config.onMcpAuthRequest; }
+McpAuthHandler mcpAuthHandlerOf(const ResumeSessionConfig&) { return nullptr; }
 
 /// True when the CLI path is a JavaScript entry point (npm-loader.js, legacy index.js).
 bool isJavaScriptPath(const std::string& path) {
@@ -136,6 +153,8 @@ const SessionParamRule kSessionParamRules[] = {
     {"continuePendingWork", nullptr, "continuePendingWork", ParamScope::Resume},
     {"allowTranscriptRecovery", nullptr, "allowTranscriptRecovery", ParamScope::Resume},
     {"requestedEnvironmentVariables", nullptr, "requestedEnvironmentVariables", ParamScope::Resume},
+    {"extensionSources", nullptr, "extensionSources", ParamScope::Both},
+    {"extensionPaths", nullptr, "extensionPaths", ParamScope::Both},
     // inference
     {"reasoningEffort", "inference", "reasoningEffort", ParamScope::Both},
     {"reasoningSummary", "inference", "reasoningSummary", ParamScope::Both},
@@ -515,43 +534,20 @@ std::vector<std::string> CopilotClient::stop() {
 
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
+        for (auto& [id, session] : sessions_) {
+            session->markDisconnected();
+        }
         sessions_.clear();
     }
 
     clearGitHubTokenProviders();
 
-    // Stop JSON-RPC client
-    if (rpcClient_) {
-        rpcClient_->stop();
-        rpcClient_.reset();
-    }
+    shutdownTransport(false);
 
     // Clear models cache
     {
         std::lock_guard<std::mutex> lock(modelsCacheMutex_);
         modelsCache_.reset();
-    }
-
-    // Kill CLI process (only if we spawned it)
-    if (!isExternalServer_) {
-#ifdef _WIN32
-        if (processHandle_) {
-            TerminateProcess(processHandle_, 0);
-            CloseHandle(processHandle_);
-            processHandle_ = nullptr;
-        }
-        if (stdinWrite_) { CloseHandle(stdinWrite_); stdinWrite_ = nullptr; }
-        if (stdoutRead_) { CloseHandle(stdoutRead_); stdoutRead_ = nullptr; }
-#else
-        if (processPid_ > 0) {
-            kill(processPid_, SIGTERM);
-            int status;
-            waitpid(processPid_, &status, 0);
-            processPid_ = -1;
-        }
-        if (stdinWriteFd_ >= 0) { close(stdinWriteFd_); stdinWriteFd_ = -1; }
-        if (stdoutReadFd_ >= 0) { close(stdoutReadFd_); stdoutReadFd_ = -1; }
-#endif
     }
 
     state_ = ConnectionState::Disconnected;
@@ -562,16 +558,15 @@ void CopilotClient::forceStop() {
     // Clear sessions immediately
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
+        for (auto& [id, session] : sessions_) {
+            session->markDisconnected();
+        }
         sessions_.clear();
     }
 
     clearGitHubTokenProviders();
 
-    // Stop JSON-RPC client
-    if (rpcClient_) {
-        rpcClient_->stop();
-        rpcClient_.reset();
-    }
+    shutdownTransport(true);
 
     // Clear models cache
     {
@@ -579,29 +574,52 @@ void CopilotClient::forceStop() {
         modelsCache_.reset();
     }
 
-    // Kill process
+    state_ = ConnectionState::Disconnected;
+}
+
+void CopilotClient::shutdownTransport(bool force) {
+    // Stop sending first: once the CLI exits, writing to its pipe fails (or raises SIGPIPE).
+    if (rpcClient_) {
+        rpcClient_->beginStop();
+    }
+
+    // Terminate the CLI (only if we spawned it) so the reader thread reaches EOF. Closing
+    // its stdin first also ends a CLI that outlives the process we signal (for example the
+    // native binary behind the npm loader when the loader is killed).
     if (!isExternalServer_) {
 #ifdef _WIN32
+        if (stdinWrite_) { CloseHandle(stdinWrite_); stdinWrite_ = nullptr; }
         if (processHandle_) {
             TerminateProcess(processHandle_, 0);
+            WaitForSingleObject(processHandle_, 5000);
             CloseHandle(processHandle_);
             processHandle_ = nullptr;
         }
-        if (stdinWrite_) { CloseHandle(stdinWrite_); stdinWrite_ = nullptr; }
-        if (stdoutRead_) { CloseHandle(stdoutRead_); stdoutRead_ = nullptr; }
 #else
+        if (stdinWriteFd_ >= 0) { close(stdinWriteFd_); stdinWriteFd_ = -1; }
         if (processPid_ > 0) {
-            kill(processPid_, SIGKILL);
+            kill(processPid_, force ? SIGKILL : SIGTERM);
             int status;
-            waitpid(processPid_, &status, WNOHANG);
+            waitpid(processPid_, &status, force ? WNOHANG : 0);
             processPid_ = -1;
         }
-        if (stdinWriteFd_ >= 0) { close(stdinWriteFd_); stdinWriteFd_ = -1; }
-        if (stdoutReadFd_ >= 0) { close(stdoutReadFd_); stdoutReadFd_ = -1; }
 #endif
     }
 
-    state_ = ConnectionState::Disconnected;
+    // Join the reader thread. Sessions keep the JSON-RPC client alive (stopped) while
+    // their handler threads finish.
+    if (rpcClient_) {
+        rpcClient_->stop();
+        rpcClient_.reset();
+    }
+
+    if (!isExternalServer_) {
+#ifdef _WIN32
+        if (stdoutRead_) { CloseHandle(stdoutRead_); stdoutRead_ = nullptr; }
+#else
+        if (stdoutReadFd_ >= 0) { close(stdoutReadFd_); stdoutReadFd_ = -1; }
+#endif
+    }
 }
 
 // ============================================================================
@@ -653,11 +671,20 @@ std::shared_ptr<CopilotSession> CopilotClient::createSession(const SessionConfig
         throw;
     }
 
-    std::string sid = result.value("sessionId", "");
-    std::string wp = result.value("workspacePath", "");
+    return finishSessionSetup(result, config.sessionId.value_or(""), config, gitHubTokenRegistrationId);
+}
+
+template <typename Config>
+std::shared_ptr<CopilotSession> CopilotClient::finishSessionSetup(const nlohmann::json& result,
+                                                                  const std::string& requestedSessionId,
+                                                                  const Config& config,
+                                                                  const std::string& gitHubTokenRegistrationId) {
+    std::string sid = result.is_object() ? result.value("sessionId", "") : "";
+    if (sid.empty()) sid = requestedSessionId;
+    std::string wp = result.is_object() ? result.value("workspacePath", "") : "";
 
     auto session = std::shared_ptr<CopilotSession>(
-        new CopilotSession(sid, rpcClient_.get(), wp));
+        new CopilotSession(sid, rpcClient_, wp));
 
     if (!gitHubTokenRegistrationId.empty()) {
         assignGitHubTokenProviderSession(gitHubTokenRegistrationId, sid);
@@ -685,10 +712,53 @@ std::shared_ptr<CopilotSession> CopilotClient::createSession(const SessionConfig
     if (config.storeMemory) {
         session->registerMemoryStoreHandler(config.storeMemory);
     }
+    session->registerCommands(config.commands);
+    if (config.onElicitationRequest) {
+        session->registerElicitationHandler(config.onElicitationRequest);
+    }
+    const McpAuthHandler mcpAuthHandler = mcpAuthHandlerOf(config);
+    if (mcpAuthHandler) {
+        session->registerMcpAuthHandler(mcpAuthHandler);
+    }
+    if (config.hostPolicyPreCheck && config.hostPolicyPreCheck->onRequest) {
+        session->registerHostPolicyPreCheckHandler(config.hostPolicyPreCheck->onRequest);
+    }
 
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
         sessions_[sid] = session;
+    }
+
+    try {
+        // Declare the host policy pre-check only when the runtime supports it.
+        if (config.hostPolicyPreCheck) {
+            const PermissionsCapabilities capabilities = session->getPermissionCapabilities();
+            if (capabilities.hostPolicyPreCheck.value_or(false)) {
+                session->configurePermissions(
+                    {{"hostPolicyPreCheck",
+                      {{"enabled", true}, {"policyRevision", config.hostPolicyPreCheck->policyRevision}}}});
+            }
+        }
+        if (mcpAuthHandler) {
+            try {
+                rpcClient_->request("session.eventLog.registerInterest",
+                                    {{"sessionId", sid}, {"eventType", "mcp.oauth_required"}});
+            } catch (const std::exception& e) {
+                // Older runtimes emit mcp.oauth_required without a registered interest.
+                if (!isMethodNotFoundError(e)) throw;
+            }
+        }
+    } catch (...) {
+        session->markDisconnected();
+        {
+            std::lock_guard<std::mutex> lock(sessionsMutex_);
+            auto it = sessions_.find(sid);
+            if (it != sessions_.end() && it->second == session) sessions_.erase(it);
+        }
+        if (!gitHubTokenRegistrationId.empty()) {
+            unregisterGitHubTokenProvider(gitHubTokenRegistrationId);
+        }
+        throw;
     }
 
     return session;
@@ -730,45 +800,7 @@ std::shared_ptr<CopilotSession> CopilotClient::resumeSession(
         throw;
     }
 
-    std::string sid = result.value("sessionId", "");
-    std::string wp = result.value("workspacePath", "");
-
-    auto session = std::shared_ptr<CopilotSession>(
-        new CopilotSession(sid, rpcClient_.get(), wp));
-
-    if (!gitHubTokenRegistrationId.empty()) {
-        assignGitHubTokenProviderSession(gitHubTokenRegistrationId, sid.empty() ? sessionId : sid);
-        session->onDisconnected_ = [this, gitHubTokenRegistrationId]() {
-            unregisterGitHubTokenProvider(gitHubTokenRegistrationId);
-        };
-    }
-
-    session->registerTools(config.tools);
-    if (config.onPermissionRequest) {
-        session->registerPermissionHandler(config.onPermissionRequest);
-    }
-    if (config.onUserInputRequest) {
-        session->registerUserInputHandler(config.onUserInputRequest);
-    }
-    if (config.hooks && config.hooks->hasAny()) {
-        session->registerHooks(*config.hooks);
-    }
-    if (config.onExitPlanMode) {
-        session->registerExitPlanModeHandler(config.onExitPlanMode);
-    }
-    if (config.onShellAuthenticationRequest) {
-        session->registerShellAuthenticationHandler(config.onShellAuthenticationRequest);
-    }
-    if (config.storeMemory) {
-        session->registerMemoryStoreHandler(config.storeMemory);
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(sessionsMutex_);
-        sessions_[sid] = session;
-    }
-
-    return session;
+    return finishSessionSetup(result, sessionId, config, gitHubTokenRegistrationId);
 }
 
 ConnectionState CopilotClient::getState() const {
@@ -837,7 +869,12 @@ void CopilotClient::deleteSession(const std::string& sessionId) {
         throw std::runtime_error("Failed to delete session " + sessionId + ": " + error);
     }
     std::lock_guard<std::mutex> lock(sessionsMutex_);
-    sessions_.erase(sessionId);
+    auto it = sessions_.find(sessionId);
+    if (it != sessions_.end()) {
+        // Handlers still running for the deleted session must not answer for it.
+        it->second->markDisconnected();
+        sessions_.erase(it);
+    }
 }
 
 std::vector<SessionMetadata> CopilotClient::listSessions() {
@@ -960,6 +997,25 @@ PermissionsExtensionApprovalsRevokeResult CopilotClient::extensionApprovalsRevok
     auto result = rpcClient_->request("permissions.extensionApprovals.revoke", params);
     return result.is_object() ? result.get<PermissionsExtensionApprovalsRevokeResult>()
                               : PermissionsExtensionApprovalsRevokeResult{};
+}
+
+// ============================================================================
+// Runtime Command Catalog / Context Board (experimental)
+// ============================================================================
+
+CommandList CopilotClient::listCommands(const RuntimeCommandCatalogRequest& request) {
+    if (!rpcClient_) throw std::runtime_error("Client not connected");
+    auto result = rpcClient_->request("commands.list", nlohmann::json(request));
+    return result.is_object() ? result.get<CommandList>() : CommandList{};
+}
+
+std::string CopilotClient::getContextBoardConsolidationPrompt() {
+    if (!rpcClient_) throw std::runtime_error("Client not connected");
+    auto result = rpcClient_->request("contextBoard.getConsolidationPrompt", nlohmann::json::object());
+    if (result.is_object() && result.contains("prompt") && result["prompt"].is_string()) {
+        return result["prompt"].get<std::string>();
+    }
+    return std::string();
 }
 
 // ============================================================================
@@ -1099,7 +1155,6 @@ void CopilotClient::startCLIServer() {
 
     HANDLE childStdinRead, childStdinWrite;
     HANDLE childStdoutRead, childStdoutWrite;
-    HANDLE childStderrRead, childStderrWrite;
 
     if (!CreatePipe(&childStdinRead, &childStdinWrite, &sa, 0))
         throw std::runtime_error("Failed to create stdin pipe");
@@ -1108,10 +1163,6 @@ void CopilotClient::startCLIServer() {
     if (!CreatePipe(&childStdoutRead, &childStdoutWrite, &sa, 0))
         throw std::runtime_error("Failed to create stdout pipe");
     SetHandleInformation(childStdoutRead, HANDLE_FLAG_INHERIT, 0);
-
-    if (!CreatePipe(&childStderrRead, &childStderrWrite, &sa, 0))
-        throw std::runtime_error("Failed to create stderr pipe");
-    SetHandleInformation(childStderrRead, HANDLE_FLAG_INHERIT, 0);
 
     // Build command line
     std::string cmdLine = "\"" + program + "\"";
@@ -1125,7 +1176,8 @@ void CopilotClient::startCLIServer() {
     si.cb = sizeof(si);
     si.hStdInput = childStdinRead;
     si.hStdOutput = childStdoutWrite;
-    si.hStdError = childStderrWrite;
+    // The CLI inherits stderr: diagnostics written to a pipe nobody reads would fail.
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     si.dwFlags |= STARTF_USESTDHANDLES;
 
     ZeroMemory(&pi, sizeof(pi));
@@ -1153,29 +1205,26 @@ void CopilotClient::startCLIServer() {
     // Close child-side handles
     CloseHandle(childStdinRead);
     CloseHandle(childStdoutWrite);
-    CloseHandle(childStderrWrite);
 
     if (!success) {
         CloseHandle(childStdinWrite);
         CloseHandle(childStdoutRead);
-        CloseHandle(childStderrRead);
         throw std::runtime_error("Failed to start CLI server: CreateProcess failed");
     }
 
     CloseHandle(pi.hThread);
-    CloseHandle(childStderrRead); // We don't read stderr for now
 
     processHandle_ = pi.hProcess;
     stdinWrite_ = childStdinWrite;
     stdoutRead_ = childStdoutRead;
 
 #else
-    // POSIX: fork + exec with pipes
+    // POSIX: fork + exec with pipes; the CLI inherits stderr (writing diagnostics to a
+    // pipe nobody reads would fail or raise SIGPIPE in the CLI).
     int stdinPipe[2];
     int stdoutPipe[2];
-    int stderrPipe[2];
 
-    if (pipe(stdinPipe) < 0 || pipe(stdoutPipe) < 0 || pipe(stderrPipe) < 0) {
+    if (pipe(stdinPipe) < 0 || pipe(stdoutPipe) < 0) {
         throw std::runtime_error("Failed to create pipes");
     }
 
@@ -1188,15 +1237,12 @@ void CopilotClient::startCLIServer() {
         // Child process
         close(stdinPipe[1]);   // Close write end of stdin
         close(stdoutPipe[0]);  // Close read end of stdout
-        close(stderrPipe[0]);  // Close read end of stderr
 
         dup2(stdinPipe[0], STDIN_FILENO);
         dup2(stdoutPipe[1], STDOUT_FILENO);
-        dup2(stderrPipe[1], STDERR_FILENO);
 
         close(stdinPipe[0]);
         close(stdoutPipe[1]);
-        close(stderrPipe[1]);
 
         if (!options_.cwd.empty()) {
             if (chdir(options_.cwd.c_str()) != 0) {
@@ -1225,8 +1271,6 @@ void CopilotClient::startCLIServer() {
     // Parent process
     close(stdinPipe[0]);   // Close read end of stdin
     close(stdoutPipe[1]);  // Close write end of stdout
-    close(stderrPipe[0]);  // Close read end of stderr (don't read it)
-    close(stderrPipe[1]);  // Close write end too
 
     processPid_ = pid;
     stdinWriteFd_ = stdinPipe[1];
@@ -1249,7 +1293,7 @@ void CopilotClient::connectToServer() {
     writeFd = stdinWriteFd_;
 #endif
 
-    rpcClient_ = std::make_unique<JsonRpcClient>(readFd, writeFd);
+    rpcClient_ = std::make_shared<JsonRpcClient>(readFd, writeFd);
     setupHandlers();
     rpcClient_->start();
 }
@@ -1273,13 +1317,9 @@ void CopilotClient::setupHandlers() {
             return {nullptr, std::nullopt};
         });
 
-    // tool.call - request (needs response)
-    rpcClient_->setRequestHandler("tool.call",
-        [this](const nlohmann::json& params) { return handleToolCall(params); });
-
-    // permission.request - request
-    rpcClient_->setRequestHandler("permission.request",
-        [this](const nlohmann::json& params) { return handlePermissionRequest(params); });
+    // Custom tools, permissions, elicitation and commands are not requests in SDK
+    // protocol 4: they arrive as session.event broadcasts (external_tool.requested,
+    // permission.requested, ...) that CopilotSession answers with session RPCs.
 
     // userInput.request - request
     rpcClient_->setRequestHandler("userInput.request",
@@ -1306,6 +1346,10 @@ void CopilotClient::setupHandlers() {
     // memoryStore.store - memories handed to the session's storeMemory callback
     rpcClient_->setRequestHandler("memoryStore.store",
         [this](const nlohmann::json& params) { return handleMemoryStore(params); });
+
+    // hostPolicy.preCheck - non-prompting host policy decisions (experimental)
+    rpcClient_->setRequestHandler("hostPolicy.preCheck",
+        [this](const nlohmann::json& params) { return handleHostPolicyPreCheck(params); });
 
     // network.* - registered only for the callbacks this client answers
     if (options_.network && options_.network->resolveProxy) {
@@ -1367,75 +1411,6 @@ void CopilotClient::handleSessionLifecycle(const nlohmann::json& params) {
                 entry.fn(event);
             } catch (...) {}
         }
-    }
-}
-
-std::pair<nlohmann::json, std::optional<JsonRpcError>>
-CopilotClient::handleToolCall(const nlohmann::json& params) {
-    std::string sid = params.value("sessionId", "");
-    std::string toolCallId = params.value("toolCallId", "");
-    std::string toolName = params.value("toolName", "");
-
-    if (sid.empty() || toolCallId.empty() || toolName.empty()) {
-        return {nullptr, JsonRpcError{-32602, "Invalid tool call payload"}};
-    }
-
-    std::shared_ptr<CopilotSession> session;
-    {
-        std::lock_guard<std::mutex> lock(sessionsMutex_);
-        auto it = sessions_.find(sid);
-        if (it != sessions_.end()) session = it->second;
-    }
-
-    if (!session) {
-        return {nullptr, JsonRpcError{-32602, "Unknown session " + sid}};
-    }
-
-    auto handler = session->getToolHandler(toolName);
-    if (!handler) {
-        nlohmann::json result;
-        result["result"] = buildUnsupportedToolResult(toolName);
-        return {result, std::nullopt};
-    }
-
-    ToolInvocation invocation{sid, toolCallId, toolName,
-                              params.contains("arguments") ? params["arguments"] : nlohmann::json::object()};
-
-    auto toolResult = executeToolCall(handler, invocation);
-    nlohmann::json response;
-    response["result"] = toolResult;
-    return {response, std::nullopt};
-}
-
-std::pair<nlohmann::json, std::optional<JsonRpcError>>
-CopilotClient::handlePermissionRequest(const nlohmann::json& params) {
-    std::string sid = params.value("sessionId", "");
-    if (sid.empty() || !params.contains("permissionRequest")) {
-        return {nullptr, JsonRpcError{-32602, "Invalid permission request payload"}};
-    }
-
-    std::shared_ptr<CopilotSession> session;
-    {
-        std::lock_guard<std::mutex> lock(sessionsMutex_);
-        auto it = sessions_.find(sid);
-        if (it != sessions_.end()) session = it->second;
-    }
-
-    if (!session) {
-        return {nullptr, JsonRpcError{-32602, "Session not found: " + sid}};
-    }
-
-    try {
-        auto permReq = params["permissionRequest"].get<PermissionRequest>();
-        auto result = session->handlePermissionRequest(permReq);
-        nlohmann::json response;
-        response["result"] = result;
-        return {response, std::nullopt};
-    } catch (...) {
-        nlohmann::json response;
-        response["result"] = PermissionRequestResult{
-            "denied-no-approval-rule-and-could-not-request-from-user"};
-        return {response, std::nullopt};
     }
 }
 
@@ -1668,6 +1643,23 @@ CopilotClient::handleMemoryStore(const nlohmann::json& params) {
 }
 
 std::pair<nlohmann::json, std::optional<JsonRpcError>>
+CopilotClient::handleHostPolicyPreCheck(const nlohmann::json& params) {
+    std::string sid;
+    if (params.is_object() && params.contains("sessionId") && params["sessionId"].is_string()) {
+        sid = params["sessionId"].get<std::string>();
+    }
+    auto session = sid.empty() ? nullptr : findSession(sid);
+    HostPolicyPreCheckHandler handler = session ? session->getHostPolicyPreCheckHandler() : nullptr;
+    if (!handler) {
+        return {nullptr, JsonRpcError{-32600, "Host policy pre-check owner is unavailable"}};
+    }
+
+    // A throwing handler is answered with a JSON-RPC error by the transport.
+    HostPolicyPreCheckResult result = handler(params.get<HostPolicyPreCheckRequest>());
+    return {nlohmann::json(result), std::nullopt};
+}
+
+std::pair<nlohmann::json, std::optional<JsonRpcError>>
 CopilotClient::handleNetworkResolveProxy(const nlohmann::json& params) {
     nlohmann::json result = nlohmann::json::object();
     if (!options_.network || !options_.network->resolveProxy) return {result, std::nullopt};
@@ -1751,39 +1743,6 @@ void CopilotClient::clearGitHubTokenProviders() {
 }
 
 // ============================================================================
-// Tool Execution
-// ============================================================================
-
-ToolResultObject CopilotClient::executeToolCall(ToolHandler handler,
-                                                 const ToolInvocation& invocation) {
-    try {
-        return handler(invocation.arguments, invocation);
-    } catch (const std::exception& e) {
-        return buildFailedToolResult(e.what());
-    } catch (...) {
-        return buildFailedToolResult("Unknown tool error");
-    }
-}
-
-ToolResultObject CopilotClient::buildFailedToolResult(const std::string& error) {
-    ToolResultObject result;
-    result.textResultForLlm = "Invoking this tool produced an error. Detailed information is not available.";
-    result.resultType = "failure";
-    result.error = error;
-    result.toolTelemetry = nlohmann::json::object();
-    return result;
-}
-
-ToolResultObject CopilotClient::buildUnsupportedToolResult(const std::string& toolName) {
-    ToolResultObject result;
-    result.textResultForLlm = "Tool '" + toolName + "' is not supported by this client instance.";
-    result.resultType = "failure";
-    result.error = "tool '" + toolName + "' not supported";
-    result.toolTelemetry = nlohmann::json::object();
-    return result;
-}
-
-// ============================================================================
 // Request Parameter Building
 // ============================================================================
 
@@ -1794,6 +1753,8 @@ nlohmann::json CopilotClient::buildToolsJson(const std::vector<Tool>& tools) {
         if (tool.description) t["description"] = *tool.description;
         if (tool.parameters) t["parameters"] = *tool.parameters;
         if (tool.idempotent) t["idempotent"] = *tool.idempotent;
+        // The runtime routes external_tool.requested to clients that declare a handler.
+        t["hasHandler"] = static_cast<bool>(tool.handler);
         arr.push_back(t);
     }
     return arr;
@@ -1830,7 +1791,6 @@ nlohmann::json CopilotClient::buildCreateSessionParams(const SessionConfig& conf
     if (config.memory) params["memory"] = *config.memory;
     if (config.otlpProtocol) params["otlpProtocol"] = *config.otlpProtocol;
     if (config.expAssignments) params["expAssignments"] = *config.expAssignments;
-    if (config.onMcpAuthRequest) params["mcpAuthHandler"] = true;
 
     // --- 2026-08 upstream-sync session options (parity with @github/copilot-sdk) ---
     if (config.rewindEnabled) params["rewindEnabled"] = *config.rewindEnabled;

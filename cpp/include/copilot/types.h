@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -93,12 +95,57 @@ inline void from_json(const nlohmann::json& j, ToolResultObject& r) {
     if (j.contains("toolTelemetry")) r.toolTelemetry = j["toolTelemetry"];
 }
 
+namespace detail {
+
+/// Shared state behind ToolInvocation::reportProgress(). The SDK creates one per
+/// external tool request and disables it when the handler returns or throws.
+struct ToolProgressReporter {
+    std::mutex mutex;
+    std::function<void(const std::string&)> send; // empty once disabled
+
+    void disable() {
+        std::lock_guard<std::mutex> lock(mutex);
+        send = nullptr;
+    }
+};
+
+} // namespace detail
+
 /// Context for a tool invocation, passed to the handler.
 struct ToolInvocation {
     std::string sessionId;
     std::string toolCallId;
     std::string toolName;
     nlohmann::json arguments;
+    /// The runtime's pending request id for this call (`external_tool.requested` requestId).
+    std::string requestId;
+    /// W3C trace context of the call, when the runtime sends one.
+    std::optional<std::string> traceparent;
+    std::optional<std::string> tracestate;
+    /// @internal Progress state shared by copies of this invocation (set by the SDK).
+    std::shared_ptr<detail::ToolProgressReporter> progressReporter;
+
+    /// Reports progress for this tool call (`session.tools.reportProgress`, experimental).
+    /// The runtime publishes each message verbatim as a `tool.execution_progress` event
+    /// (data.toolCallId, data.progressMessage). Best-effort: the call returns without
+    /// waiting for the runtime, failures (including runtimes without the method) are
+    /// ignored and never fail the tool call, and the call does nothing once the handler
+    /// has returned or thrown, after the session or client disconnects, or on an
+    /// invocation the SDK did not create.
+    void reportProgress(const std::string& message) const {
+        if (!progressReporter) return;
+        std::function<void(const std::string&)> send;
+        {
+            std::lock_guard<std::mutex> lock(progressReporter->mutex);
+            send = progressReporter->send;
+        }
+        if (!send) return;
+        try {
+            send(message);
+        } catch (...) {
+            // Progress is best-effort and must never fail the tool call.
+        }
+    }
 };
 
 /// Handler function type for tool execution.
@@ -234,6 +281,11 @@ struct MCPStdioServerConfig {
     std::vector<std::string> args;
     std::optional<std::map<std::string, std::string>> env;
     std::optional<std::string> cwd;
+    /// Whether this server's tools may be deferred behind tool search (`deferTools`):
+    /// ToolDefer::Auto lets the runtime defer them, ToolDefer::Never keeps them in the
+    /// model's initial tool list even when tool search is enabled; unset uses the
+    /// runtime default.
+    std::optional<std::string> deferTools;
 };
 
 inline void to_json(nlohmann::json& j, const MCPStdioServerConfig& c) {
@@ -242,6 +294,7 @@ inline void to_json(nlohmann::json& j, const MCPStdioServerConfig& c) {
     if (c.timeout) j["timeout"] = *c.timeout;
     if (c.env) j["env"] = *c.env;
     if (c.cwd) j["cwd"] = *c.cwd;
+    if (c.deferTools) j["deferTools"] = *c.deferTools;
 }
 
 inline void from_json(const nlohmann::json& j, MCPStdioServerConfig& c) {
@@ -252,6 +305,7 @@ inline void from_json(const nlohmann::json& j, MCPStdioServerConfig& c) {
     if (j.contains("timeout")) c.timeout = j["timeout"].get<int>();
     if (j.contains("env")) c.env = j["env"].get<std::map<std::string, std::string>>();
     if (j.contains("cwd")) c.cwd = j["cwd"].get<std::string>();
+    if (j.contains("deferTools") && j["deferTools"].is_string()) c.deferTools = j["deferTools"].get<std::string>();
 }
 
 /// Configuration for a remote MCP server (HTTP or SSE).
@@ -261,12 +315,16 @@ struct MCPHTTPServerConfig {
     std::optional<int> timeout;          // Tool call timeout in ms
     std::string url;
     std::optional<std::map<std::string, std::string>> headers;
+    /// Whether this server's tools may be deferred behind tool search (`deferTools`):
+    /// ToolDefer::Auto or ToolDefer::Never; unset uses the runtime default.
+    std::optional<std::string> deferTools;
 };
 
 inline void to_json(nlohmann::json& j, const MCPHTTPServerConfig& c) {
     j = {{"tools", c.tools}, {"type", c.type}, {"url", c.url}};
     if (c.timeout) j["timeout"] = *c.timeout;
     if (c.headers) j["headers"] = *c.headers;
+    if (c.deferTools) j["deferTools"] = *c.deferTools;
 }
 
 inline void from_json(const nlohmann::json& j, MCPHTTPServerConfig& c) {
@@ -275,6 +333,7 @@ inline void from_json(const nlohmann::json& j, MCPHTTPServerConfig& c) {
     j.at("url").get_to(c.url);
     if (j.contains("timeout")) c.timeout = j["timeout"].get<int>();
     if (j.contains("headers")) c.headers = j["headers"].get<std::map<std::string, std::string>>();
+    if (j.contains("deferTools") && j["deferTools"].is_string()) c.deferTools = j["deferTools"].get<std::string>();
 }
 
 /// MCP server config stored as JSON to support both stdio and HTTP variants.
@@ -333,9 +392,13 @@ inline void to_json(nlohmann::json& j, const InfiniteSessionConfig& c) {
 // ============================================================================
 
 struct PermissionRequest {
-    std::string kind; // "shell", "write", "mcp", "read", "url"
+    std::string kind; // "custom-tool", "shell", "write", "mcp", "read", "url", ...
     std::optional<std::string> toolCallId;
     nlohmann::json extra; // Additional fields vary by kind
+    /// Pending request id from the `permission.requested` event (answered by the SDK).
+    std::optional<std::string> requestId;
+    /// The user-facing gate (`promptRequest`), when the runtime sends one.
+    std::optional<nlohmann::json> promptRequest;
 };
 
 inline void from_json(const nlohmann::json& j, PermissionRequest& r) {
@@ -344,15 +407,54 @@ inline void from_json(const nlohmann::json& j, PermissionRequest& r) {
     r.extra = j;
 }
 
+/// Permission decision kinds (PermissionRequestResult::kind).
+///
+/// Protocol 4 answers `permission.requested` with ApproveOnce, ApproveForSession,
+/// ApproveForLocation, Reject or UserNotAvailable; NoResult leaves the request
+/// unanswered (for example when another client owns the decision). The legacy values
+/// stay accepted as aliases: Approved is sent as ApproveOnce and every Denied* value as
+/// Reject.
+namespace PermissionResultKind {
+    inline constexpr const char* ApproveOnce = "approve-once";
+    inline constexpr const char* ApproveForSession = "approve-for-session";
+    inline constexpr const char* ApproveForLocation = "approve-for-location";
+    inline constexpr const char* Reject = "reject";
+    inline constexpr const char* UserNotAvailable = "user-not-available";
+    inline constexpr const char* NoResult = "no-result";
+    /// Legacy alias of ApproveOnce.
+    inline constexpr const char* Approved = "approved";
+    /// Legacy aliases of Reject.
+    inline constexpr const char* DeniedByRules = "denied-by-rules";
+    inline constexpr const char* DeniedInteractivelyByUser = "denied-interactively-by-user";
+    inline constexpr const char* DeniedNoApprovalRule = "denied-no-approval-rule-and-could-not-request-from-user";
+}
+
 struct PermissionRequestResult {
-    std::string kind; // "approved", "denied-by-rules", "denied-no-approval-rule-and-could-not-request-from-user", etc.
+    std::string kind; // see PermissionResultKind ("approve-once", "reject", legacy "approved", ...)
     std::optional<nlohmann::json> rules;
+    /// Optional feedback sent with a Reject decision.
+    std::optional<std::string> feedback;
 };
 
 inline void to_json(nlohmann::json& j, const PermissionRequestResult& r) {
     j = {{"kind", r.kind}};
     if (r.rules) j["rules"] = *r.rules;
+    if (r.feedback) j["feedback"] = *r.feedback;
 }
+
+namespace detail {
+
+/// Maps a permission result kind onto the protocol 4 decision kinds: "approved" becomes
+/// "approve-once", every legacy denial becomes "reject", and an empty kind becomes
+/// "user-not-available". Protocol 4 kinds and "no-result" pass through unchanged.
+inline std::string toProtocolPermissionKind(const std::string& kind) {
+    if (kind.empty()) return PermissionResultKind::UserNotAvailable;
+    if (kind == PermissionResultKind::Approved) return PermissionResultKind::ApproveOnce;
+    if (kind.rfind("denied", 0) == 0) return PermissionResultKind::Reject;
+    return kind;
+}
+
+} // namespace detail
 
 /// Handler for permission requests.
 using PermissionHandler = std::function<PermissionRequestResult(
@@ -869,6 +971,12 @@ struct SessionEvent {
     std::optional<bool> ephemeral;
     std::string type;
     nlohmann::json data;
+    /// When the event originally happened (ISO 8601), if different from `timestamp`.
+    /// For copies recorded later, such as a sub-agent's event forwarded to its parent,
+    /// `timestamp` is when the copy was recorded and `occurredAt` when the event happened.
+    std::optional<std::string> occurredAt;
+    /// The sub-agent that produced the event; unset (or empty) for the main agent.
+    std::optional<std::string> agentId;
 
     /// Parsed data of a "tool.shell_output" event; std::nullopt for other event types.
     std::optional<ToolShellOutputData> shellOutput() const {
@@ -887,12 +995,18 @@ inline void from_json(const nlohmann::json& j, SessionEvent& e) {
     j.at("type").get_to(e.type);
     if (j.contains("data"))
         e.data = j["data"];
+    if (j.contains("occurredAt") && j["occurredAt"].is_string())
+        e.occurredAt = j["occurredAt"].get<std::string>();
+    if (j.contains("agentId") && j["agentId"].is_string())
+        e.agentId = j["agentId"].get<std::string>();
 }
 
 inline void to_json(nlohmann::json& j, const SessionEvent& e) {
     j = {{"id", e.id}, {"timestamp", e.timestamp}, {"type", e.type}, {"data", e.data}};
     if (e.parentId) j["parentId"] = *e.parentId; else j["parentId"] = nullptr;
     if (e.ephemeral) j["ephemeral"] = *e.ephemeral;
+    if (e.occurredAt) j["occurredAt"] = *e.occurredAt;
+    if (e.agentId) j["agentId"] = *e.agentId;
 }
 
 /// Handler for session events.
@@ -935,6 +1049,10 @@ struct ElicitationContext {
     std::optional<std::string> mode;
     std::optional<std::string> elicitationSource;
     std::optional<std::string> url;
+    /// Pending request id from the `elicitation.requested` event (answered by the SDK).
+    std::string requestId;
+    /// The request's opaque `_meta` object, when the runtime sends one.
+    std::optional<nlohmann::json> meta;
 };
 
 /// Result returned from an elicitation handler.
@@ -943,10 +1061,187 @@ struct ElicitationResult {
     std::string action;
     /// Form values submitted by the user (present when action is "accept").
     std::optional<nlohmann::json> content;
+    /// Opaque `_meta` object returned to the runtime, when set.
+    std::optional<nlohmann::json> meta;
 };
 
 /// Handler for elicitation requests from the server.
 using ElicitationHandler = std::function<ElicitationResult(const ElicitationContext&)>;
+
+// ============================================================================
+// v3.2.0 feature types (parity with @github/copilot-sdk 2.0.3-preview.5)
+// ============================================================================
+
+/// Extension discovery sources for a session (`extensionSources`). Only the members
+/// that are set are sent; for example plugins = false excludes plugin extension processes.
+struct ExtensionSources {
+    std::optional<bool> user;
+    std::optional<bool> project;
+    std::optional<bool> plugins;
+};
+
+inline void to_json(nlohmann::json& j, const ExtensionSources& s) {
+    j = nlohmann::json::object();
+    if (s.user) j["user"] = *s.user;
+    if (s.project) j["project"] = *s.project;
+    if (s.plugins) j["plugins"] = *s.plugins;
+}
+
+/// Decisions of a host policy pre-check (HostPolicyPreCheckResult::decision).
+namespace HostPolicyPreCheckDecision {
+    /// Host policy approves the request; it proceeds without prompting.
+    inline constexpr const char* Approve = "approve";
+    /// Hands the request to the normal Assisted Permissions flow.
+    inline constexpr const char* Defer = "defer";
+}
+
+/// A non-prompting host policy decision requested by the runtime (`hostPolicy.preCheck`).
+struct HostPolicyPreCheckRequest {
+    std::string sessionId;
+    std::string requestId;
+    /// Same shape as `permission.requested` data.permissionRequest.
+    nlohmann::json permissionRequest;
+    /// Same shape as `permission.requested` data.promptRequest.
+    nlohmann::json promptRequest;
+    std::optional<std::string> agentMode;
+    /// Live host policy revision whose decision the runtime accepts.
+    int64_t policyRevision = 0;
+};
+
+inline void from_json(const nlohmann::json& j, HostPolicyPreCheckRequest& r) {
+    if (j.contains("sessionId") && j["sessionId"].is_string()) r.sessionId = j["sessionId"].get<std::string>();
+    if (j.contains("requestId") && j["requestId"].is_string()) r.requestId = j["requestId"].get<std::string>();
+    if (j.contains("permissionRequest")) r.permissionRequest = j["permissionRequest"];
+    if (j.contains("promptRequest")) r.promptRequest = j["promptRequest"];
+    if (j.contains("agentMode") && j["agentMode"].is_string()) r.agentMode = j["agentMode"].get<std::string>();
+    if (j.contains("policyRevision") && j["policyRevision"].is_number_integer())
+        r.policyRevision = j["policyRevision"].get<int64_t>();
+}
+
+/// The host policy decision and the policy revision used to make it.
+struct HostPolicyPreCheckResult {
+    /// HostPolicyPreCheckDecision::Approve or HostPolicyPreCheckDecision::Defer.
+    std::string decision = HostPolicyPreCheckDecision::Defer;
+    int64_t policyRevision = 0;
+};
+
+inline void to_json(nlohmann::json& j, const HostPolicyPreCheckResult& r) {
+    j = {{"decision", r.decision}, {"policyRevision", r.policyRevision}};
+}
+
+/// Decides a host policy pre-check. It must decide without prompting or side effects;
+/// an exception answers the runtime with a JSON-RPC error.
+using HostPolicyPreCheckHandler = std::function<HostPolicyPreCheckResult(const HostPolicyPreCheckRequest&)>;
+
+/// Client-side host policy pre-check option (experimental). Never sent in the
+/// session.create / session.resume payload: after the session is created or resumed the
+/// SDK checks `session.permissions.getCapabilities` and, only when the runtime reports
+/// hostPolicyPreCheck = true, declares it with `session.permissions.configure`.
+/// Re-supply it on resume; unsupported and remote runtimes ignore it.
+struct HostPolicyPreCheckOptions {
+    /// Host policy revision (0 to 2^53-1).
+    int64_t policyRevision = 0;
+    /// Called for each `hostPolicy.preCheck` request of the session.
+    HostPolicyPreCheckHandler onRequest;
+};
+
+/// Permission capabilities of a session (`session.permissions.getCapabilities`).
+struct PermissionsCapabilities {
+    bool assistedApproval = false;
+    bool bypassPermissions = false;
+    /// Whether the session supports the `hostPolicy.preCheck` callback.
+    std::optional<bool> hostPolicyPreCheck;
+};
+
+inline void from_json(const nlohmann::json& j, PermissionsCapabilities& c) {
+    if (j.contains("assistedApproval") && j["assistedApproval"].is_boolean())
+        c.assistedApproval = j["assistedApproval"].get<bool>();
+    if (j.contains("bypassPermissions") && j["bypassPermissions"].is_boolean())
+        c.bypassPermissions = j["bypassPermissions"].get<bool>();
+    if (j.contains("hostPolicyPreCheck") && j["hostPolicyPreCheck"].is_boolean())
+        c.hostPolicyPreCheck = j["hostPolicyPreCheck"].get<bool>();
+}
+
+/// Options of the runtime command catalog (`commands.list`, RuntimeCommandCatalogRequest).
+struct RuntimeCommandCatalogRequest {
+    /// Include commands unavailable before session creation (runtime default: false).
+    std::optional<bool> includeUnavailable;
+    /// Show Forge chronicle choices (metadata only).
+    std::optional<bool> forgeAgentEnabled;
+};
+
+inline void to_json(nlohmann::json& j, const RuntimeCommandCatalogRequest& r) {
+    j = nlohmann::json::object();
+    if (r.includeUnavailable) j["includeUnavailable"] = *r.includeUnavailable;
+    if (r.forgeAgentEnabled) j["forgeAgentEnabled"] = *r.forgeAgentEnabled;
+}
+
+/// Slash-command metadata from the runtime command catalog.
+struct SlashCommandInfo {
+    /// Canonical command name without a leading slash.
+    std::string name;
+    std::string description;
+    /// "runtime" built-in, skill-backed, or client-owned command.
+    std::string kind;
+    /// Whether the command may run while an agent turn is active.
+    bool allowDuringAgentExecution = false;
+    std::optional<std::string> displayName;
+    std::optional<std::string> source;
+    std::optional<std::vector<std::string>> aliases;
+    /// Input hint: {hint, choices?, required?, completion?, preserveMultilineInput?}.
+    std::optional<nlohmann::json> input;
+    std::optional<bool> stopsQueueProcessing;
+    std::optional<bool> availableAtSessionStart;
+    std::optional<std::string> cliArgsJson;
+    std::optional<std::string> skillName;
+    std::optional<std::string> pluginName;
+    std::optional<bool> experimental;
+    std::optional<bool> schedulable;
+};
+
+inline void from_json(const nlohmann::json& j, SlashCommandInfo& c) {
+    auto str = [&j](const char* key, std::optional<std::string>& out) {
+        if (j.contains(key) && j[key].is_string()) out = j[key].get<std::string>();
+    };
+    auto flag = [&j](const char* key, std::optional<bool>& out) {
+        if (j.contains(key) && j[key].is_boolean()) out = j[key].get<bool>();
+    };
+    if (j.contains("name") && j["name"].is_string()) c.name = j["name"].get<std::string>();
+    if (j.contains("description") && j["description"].is_string()) c.description = j["description"].get<std::string>();
+    if (j.contains("kind") && j["kind"].is_string()) c.kind = j["kind"].get<std::string>();
+    if (j.contains("allowDuringAgentExecution") && j["allowDuringAgentExecution"].is_boolean())
+        c.allowDuringAgentExecution = j["allowDuringAgentExecution"].get<bool>();
+    str("displayName", c.displayName);
+    str("source", c.source);
+    if (j.contains("aliases") && j["aliases"].is_array()) {
+        std::vector<std::string> aliases;
+        for (const auto& alias : j["aliases"]) {
+            if (alias.is_string()) aliases.push_back(alias.get<std::string>());
+        }
+        c.aliases = std::move(aliases);
+    }
+    if (j.contains("input") && j["input"].is_object()) c.input = j["input"];
+    flag("stopsQueueProcessing", c.stopsQueueProcessing);
+    flag("availableAtSessionStart", c.availableAtSessionStart);
+    str("cliArgsJson", c.cliArgsJson);
+    str("skillName", c.skillName);
+    str("pluginName", c.pluginName);
+    flag("experimental", c.experimental);
+    flag("schedulable", c.schedulable);
+}
+
+/// The runtime command catalog (`commands.list` result).
+struct CommandList {
+    std::vector<SlashCommandInfo> commands;
+};
+
+inline void from_json(const nlohmann::json& j, CommandList& l) {
+    if (j.contains("commands") && j["commands"].is_array()) {
+        for (const auto& command : j["commands"]) {
+            if (command.is_object()) l.commands.push_back(command.get<SlashCommandInfo>());
+        }
+    }
+}
 
 // ============================================================================
 // Upstream-sync feature types (parity with @github/copilot-sdk)
@@ -1597,8 +1892,10 @@ struct SessionConfig {
     std::optional<bool> enableWebSocketResponses;
     /// Experiment (feature-flag) assignment overrides.
     std::optional<nlohmann::json> expAssignments;
-    /// Handler invoked when an MCP server requests an OAuth host token.
-    /// When set, the SDK sends the mcpAuthHandler wire flag on session.create.
+    /// Handler invoked when an MCP server requests an OAuth host token (`mcp.oauth_required`).
+    /// Return the access token, or an empty string to cancel. When set, the SDK registers
+    /// interest in `mcp.oauth_required` events after session.create and answers each one
+    /// with `session.mcp.oauth.handlePendingRequest`.
     McpAuthHandler onMcpAuthRequest;
 
     // --- 2026-08 upstream-sync session options (parity with @github/copilot-sdk) ---
@@ -1672,6 +1969,16 @@ struct SessionConfig {
     ShellAuthenticationHandler onShellAuthenticationRequest;
     /// Persists memories the agent stores (`memoryStore.store`).
     MemoryStoreHandler storeMemory;
+
+    // --- v3.2.0 session options (parity with @github/copilot-sdk 2.0.3-preview.5) ---
+    /// Extension discovery sources (`extensionSources`); only the members that are set are sent.
+    std::optional<ExtensionSources> extensionSources;
+    /// Standalone extension.mjs/.cjs/.js modules trusted by the host (`extensionPaths`).
+    /// Sent whenever set, including an empty list; relative paths resolve against the
+    /// session working directory.
+    std::optional<std::vector<std::string>> extensionPaths;
+    /// Host policy pre-check (experimental, client-side; never sent in the payload).
+    std::optional<HostPolicyPreCheckOptions> hostPolicyPreCheck;
 };
 
 struct ResumeSessionConfig {
@@ -1770,6 +2077,16 @@ struct ResumeSessionConfig {
     ShellAuthenticationHandler onShellAuthenticationRequest;
     /// Persists memories the agent stores (`memoryStore.store`).
     MemoryStoreHandler storeMemory;
+
+    // --- v3.2.0 session options (parity with @github/copilot-sdk 2.0.3-preview.5) ---
+    /// Extension discovery sources (`extensionSources`); only the members that are set
+    /// are sent. Warm resumes cannot change source overrides.
+    std::optional<ExtensionSources> extensionSources;
+    /// Standalone extension modules trusted by the host (`extensionPaths`). Sent whenever
+    /// set; an empty list removes previously supplied entries.
+    std::optional<std::vector<std::string>> extensionPaths;
+    /// Host policy pre-check (experimental, client-side); re-supply it on every resume.
+    std::optional<HostPolicyPreCheckOptions> hostPolicyPreCheck;
 };
 
 // ============================================================================

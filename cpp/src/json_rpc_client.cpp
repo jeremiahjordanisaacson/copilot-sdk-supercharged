@@ -40,26 +40,40 @@ JsonRpcClient::~JsonRpcClient() {
 
 void JsonRpcClient::start() {
     if (running_.load()) return;
+    closed_.store(false);
     running_.store(true);
     readerThread_ = std::thread(&JsonRpcClient::readLoop, this);
 }
 
-void JsonRpcClient::stop() {
-    if (!running_.load()) return;
+void JsonRpcClient::beginStop() {
     running_.store(false);
+    // Wait for a write in progress; later writes see running_ == false.
+    { std::lock_guard<std::mutex> lock(writeMutex_); }
+    failPendingRequests("client stopped");
+}
 
-    // Join the reader thread. It will exit because running_ is false
-    // and the pipe will be closed by the process teardown.
+void JsonRpcClient::stop() {
+    beginStop();
+
+    // The reader thread exits at EOF, which the owner causes by ending the
+    // transport (terminating the CLI) before calling stop().
     if (readerThread_.joinable()) {
-        readerThread_.join();
+        if (readerThread_.get_id() == std::this_thread::get_id()) {
+            readerThread_.detach(); // stop() called from a handler on the reader thread
+        } else {
+            readerThread_.join();
+        }
     }
 
-    // Fail any pending requests
+    failPendingRequests("client stopped");
+}
+
+void JsonRpcClient::failPendingRequests(const std::string& reason) {
     std::lock_guard<std::mutex> lock(pendingMutex_);
     for (auto& [id, pending] : pendingRequests_) {
         try {
             pending->promise.set_exception(
-                std::make_exception_ptr(std::runtime_error("client stopped")));
+                std::make_exception_ptr(std::runtime_error(reason)));
         } catch (...) {
             // Promise may already be satisfied
         }
@@ -92,6 +106,11 @@ nlohmann::json JsonRpcClient::request(const std::string& method, const nlohmann:
 
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
+        // Checked under the lock so a concurrent stop/close either fails this request
+        // or makes it throw here; it never waits for a response that cannot arrive.
+        if (!running_.load() || closed_.load()) {
+            throw std::runtime_error("JSON-RPC connection is closed");
+        }
         pendingRequests_[requestId] = pending;
     }
 
@@ -121,6 +140,22 @@ nlohmann::json JsonRpcClient::request(const std::string& method, const nlohmann:
     }
 
     return result;
+}
+
+void JsonRpcClient::requestFireAndForget(const std::string& method, const nlohmann::json& params) {
+    if (!running_.load() || closed_.load()) return;
+    nlohmann::json msg = {
+        {"jsonrpc", "2.0"},
+        {"id", generateUUID()},
+        {"method", method},
+        {"params", params}
+    };
+    try {
+        // No pending entry: the response is dropped by handleResponse().
+        sendMessage(msg);
+    } catch (...) {
+        // Best-effort send
+    }
 }
 
 void JsonRpcClient::notify(const std::string& method, const nlohmann::json& params) {
@@ -163,11 +198,12 @@ void JsonRpcClient::readLoop() {
     while (running_.load()) {
         // Read headers until blank line
         int contentLength = 0;
+        bool eof = false;
         while (true) {
             std::string line;
             if (!readLine(readFd_, line)) {
-                // EOF or error
-                return;
+                eof = true;
+                break;
             }
             // Blank line = end of headers
             if (line == "\r\n" || line == "\n") {
@@ -179,13 +215,14 @@ void JsonRpcClient::readLoop() {
                 contentLength = length;
             }
         }
+        if (eof) break;
 
         if (contentLength <= 0) continue;
 
         // Read the message body
         std::vector<char> body(contentLength);
         if (!readFull(readFd_, body.data(), contentLength)) {
-            return; // EOF or error
+            break; // EOF or error
         }
 
         // Parse JSON
@@ -196,6 +233,11 @@ void JsonRpcClient::readLoop() {
             // Malformed JSON, skip
         }
     }
+
+    // The CLI went away (or the client is stopping): nothing can answer the
+    // pending requests any more, and new requests must fail instead of waiting.
+    closed_.store(true);
+    failPendingRequests("JSON-RPC connection closed");
 }
 
 // ============================================================================
@@ -308,6 +350,10 @@ void JsonRpcClient::sendMessage(const nlohmann::json& msg) {
     std::string header = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
 
     std::lock_guard<std::mutex> lock(writeMutex_);
+    // After beginStop() the owner may close the pipe; never write to it then.
+    if (!running_.load()) {
+        throw std::runtime_error("JSON-RPC client stopped");
+    }
     auto headerWritten = COPILOT_WRITE(writeFd_, header.c_str(), header.size());
     if (headerWritten < 0) {
         throw std::runtime_error("Failed to write message header");
@@ -349,14 +395,20 @@ void JsonRpcClient::sendErrorResponse(const nlohmann::json& id, int code, const 
 // ============================================================================
 
 std::string JsonRpcClient::generateUUID() {
+    static std::mutex mtx;
     static std::random_device rd;
     static std::mt19937 gen(rd());
     static std::uniform_int_distribution<uint32_t> dist(0, 0xFFFFFFFF);
 
-    uint32_t a = dist(gen);
-    uint32_t b = dist(gen);
-    uint32_t c = dist(gen);
-    uint32_t d = dist(gen);
+    uint32_t a, b, c, d;
+    {
+        // Requests are sent from several threads (callers and handler threads).
+        std::lock_guard<std::mutex> lock(mtx);
+        a = dist(gen);
+        b = dist(gen);
+        c = dist(gen);
+        d = dist(gen);
+    }
 
     // Set version 4
     b = (b & 0xFFFF0FFF) | 0x00004000;

@@ -91,7 +91,8 @@ public:
     /// Gets metadata for a specific session.
     nlohmann::json getSessionMetadata(const std::string& sessionId);
 
-    /// Deletes a session permanently.
+    /// Deletes a session permanently. A local session with that ID stops receiving events
+    /// and its running handlers no longer answer.
     void deleteSession(const std::string& sessionId);
 
     /// Lists all available sessions.
@@ -153,6 +154,15 @@ public:
     /// Subscribe to a specific lifecycle event type. Returns unsubscribe function.
     std::function<void()> onLifecycle(const std::string& eventType, SessionLifecycleHandler handler);
 
+    /// Lists the runtime command catalog (`commands.list`, experimental). Set
+    /// `includeUnavailable` to include commands unavailable before session creation.
+    /// Not the session-scoped `session.commands.list`.
+    CommandList listCommands(const RuntimeCommandCatalogRequest& request = {});
+
+    /// Returns the runtime-owned instructions for an agent that consolidates a session
+    /// context board (`contextBoard.getConsolidationPrompt`, experimental).
+    std::string getContextBoardConsolidationPrompt();
+
 private:
     void ensureConnected();
     void startCLIServer();
@@ -160,12 +170,12 @@ private:
     void sendConnectHandshake();
     void verifyProtocolVersion();
     void setupHandlers();
+    // Terminates the spawned CLI (if any) and closes the transport.
+    void shutdownTransport(bool force);
 
     // Server request handlers
     void handleSessionEvent(const nlohmann::json& params);
     void handleSessionLifecycle(const nlohmann::json& params);
-    std::pair<nlohmann::json, std::optional<JsonRpcError>> handleToolCall(const nlohmann::json& params);
-    std::pair<nlohmann::json, std::optional<JsonRpcError>> handlePermissionRequest(const nlohmann::json& params);
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleUserInputRequest(const nlohmann::json& params);
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleHooksInvoke(const nlohmann::json& params);
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleExitPlanModeRequest(const nlohmann::json& params);
@@ -173,6 +183,7 @@ private:
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleShellAuthenticationRequest(const nlohmann::json& params);
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleShellAuthenticationCancel(const nlohmann::json& params);
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleMemoryStore(const nlohmann::json& params);
+    std::pair<nlohmann::json, std::optional<JsonRpcError>> handleHostPolicyPreCheck(const nlohmann::json& params);
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleNetworkResolveProxy(const nlohmann::json& params);
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleNetworkAuthenticateNegotiate(const nlohmann::json& params);
     std::pair<nlohmann::json, std::optional<JsonRpcError>> handleNetworkAuthenticateBasic(const nlohmann::json& params);
@@ -181,16 +192,19 @@ private:
     void registerNetworkProvider();
     std::shared_ptr<CopilotSession> findSession(const std::string& sessionId);
 
+    // Registers a created/resumed session and runs the post-create steps (host policy
+    // pre-check declaration, MCP OAuth interest); unregisters it again on failure.
+    template <typename Config>
+    std::shared_ptr<CopilotSession> finishSessionSetup(const nlohmann::json& result,
+                                                       const std::string& requestedSessionId,
+                                                       const Config& config,
+                                                       const std::string& gitHubTokenRegistrationId);
+
     // GitHub token provider registry (gitHubToken.getToken)
     std::string registerGitHubTokenProvider(const GitHubTokenProvider& provider, const std::string& sessionId);
     void assignGitHubTokenProviderSession(const std::string& registrationId, const std::string& sessionId);
     void unregisterGitHubTokenProvider(const std::string& registrationId);
     void clearGitHubTokenProviders();
-
-    ToolResultObject executeToolCall(ToolHandler handler, const ToolInvocation& invocation);
-    ToolResultObject normalizeToolResult(const nlohmann::json& result);
-    static ToolResultObject buildFailedToolResult(const std::string& error);
-    static ToolResultObject buildUnsupportedToolResult(const std::string& toolName);
 
     nlohmann::json buildCreateSessionParams(const SessionConfig& config);
     nlohmann::json buildResumeSessionParams(const std::string& sessionId, const ResumeSessionConfig& config);
@@ -211,8 +225,8 @@ private:
     int stdoutReadFd_ = -1;
 #endif
 
-    // JSON-RPC client
-    std::unique_ptr<JsonRpcClient> rpcClient_;
+    // JSON-RPC client (shared with sessions so handler threads never outlive it)
+    std::shared_ptr<JsonRpcClient> rpcClient_;
 
     // Sessions
     mutable std::mutex sessionsMutex_;

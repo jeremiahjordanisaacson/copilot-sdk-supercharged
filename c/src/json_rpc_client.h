@@ -31,7 +31,7 @@ extern "C" {
 typedef struct json_rpc_client json_rpc_client_t;
 
 /**
- * Handler for server-initiated requests (tool.call, permission.request, etc.)
+ * Handler for server-initiated requests (userInput.request, hooks.invoke, etc.)
  * The handler must return a cJSON result object (transferred to caller) or NULL.
  * On error, set *out_error_code and *out_error_message.
  */
@@ -119,8 +119,15 @@ struct json_rpc_client {
     unsigned long next_id;
     pthread_mutex_t id_mutex;
 
-    /* Stop signal */
+    /* Stop signal: set by json_rpc_client_begin_stop()/stop(); no write happens afterwards */
     volatile bool stopping;
+
+    /* Set (under pending_mutex) when the reader reaches EOF: the CLI went away */
+    bool closed;
+
+    /* References: json_rpc_client_free() releases one; sessions and handler threads hold others */
+    int refcount;
+    pthread_mutex_t ref_mutex;
 };
 
 /**
@@ -141,11 +148,24 @@ int json_rpc_client_start(json_rpc_client_t *client);
 
 /**
  * Stops the client and waits for the reader thread to finish.
+ * The reader exits at EOF, so end the transport (terminate the CLI) first.
  */
 void json_rpc_client_stop(json_rpc_client_t *client);
 
 /**
- * Frees all resources associated with the client.
+ * Stops sending: no message is written afterwards, pending requests fail and new
+ * requests fail immediately. The reader thread keeps running until
+ * json_rpc_client_stop() joins it, so the owner can end the transport in between.
+ */
+void json_rpc_client_begin_stop(json_rpc_client_t *client);
+
+/**
+ * Adds a reference; each reference is dropped with json_rpc_client_free().
+ */
+void json_rpc_client_retain(json_rpc_client_t *client);
+
+/**
+ * Releases one reference; the last one frees all resources.
  * Must call json_rpc_client_stop() first.
  */
 void json_rpc_client_free(json_rpc_client_t *client);
@@ -184,6 +204,18 @@ cJSON *json_rpc_client_request_ex(
     int *out_error_code,
     char **out_error_message,
     cJSON **out_error_data
+);
+
+/**
+ * Sends a JSON-RPC request without waiting for its response; the response (or error)
+ * is dropped. Used for best-effort calls.
+ *
+ * @return 0 when the request was written, -1 otherwise.
+ */
+int json_rpc_client_request_no_wait(
+    json_rpc_client_t *client,
+    const char *method,
+    cJSON *params
 );
 
 /**
