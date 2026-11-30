@@ -44,6 +44,7 @@ on:
       - '.github/workflows/additional-sdk-tests.yml'
       - 'test/harness/**'
       - 'test/snapshots/**'
+      - 'test/conformance/**'
       - '!**/*.md'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -86,6 +87,7 @@ on:
       - 'solidity/**'
       - 'test/harness/**'
       - 'test/snapshots/**'
+      - 'test/conformance/**'
       - '.github/workflows/additional-sdk-tests.yml'
       - '!**/*.md'
   workflow_dispatch:
@@ -110,7 +112,7 @@ jobs:
   java:
     name: "Test: Java SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: java
@@ -131,11 +133,17 @@ jobs:
       - run: mvn test -q
       - name: Build release artifacts (mirrors maven-publish.yml, including javadoc)
         run: mvn -q -B package source:jar javadoc:jar -DskipTests -Dcheckstyle.skip=true
+      - name: Build the conformance client
+        working-directory: java
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: java
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   rust:
     name: "Test: Rust SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: rust
@@ -151,11 +159,17 @@ jobs:
         working-directory: .
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
+      - name: Build the conformance client
+        working-directory: rust
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: rust
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   ruby:
     name: "Test: Ruby SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: ruby
@@ -175,11 +189,14 @@ jobs:
           bundler-cache: true
           working-directory: ruby
       - run: bundle exec rake test
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: ruby
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   php:
     name: "Test: PHP SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: php
@@ -200,11 +217,14 @@ jobs:
         run: composer config -g github-oauth.github.com "${{ secrets.GITHUB_TOKEN }}"
       - run: composer install --no-interaction
       - run: composer test
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: php
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   kotlin:
     name: "Test: Kotlin SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: kotlin
@@ -224,11 +244,17 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
       - run: gradle test
+      - name: Build the conformance client
+        working-directory: kotlin
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: kotlin
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   dart:
     name: "Test: Dart SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: dart
@@ -245,11 +271,17 @@ jobs:
       - uses: dart-lang/setup-dart@v1
       - run: dart pub get
       - run: dart test
+      - name: Build the conformance client
+        working-directory: dart
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: dart
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   scala:
     name: "Test: Scala SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: scala
@@ -269,11 +301,17 @@ jobs:
           java-version: '21'
       - uses: sbt/setup-sbt@v1
       - run: sbt test
+      - name: Build the conformance client
+        working-directory: scala
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: scala
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   elixir:
     name: "Test: Elixir SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: elixir
@@ -295,11 +333,17 @@ jobs:
       # Unit tests plus test/copilot/cli_e2e_test.exs, which runs the real CLI
       # (COPILOT_CLI_PATH) against the replaying proxy in test/harness.
       - run: mix test
+      - name: Build the conformance client
+        working-directory: elixir
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: elixir
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   crystal:
     name: "Test: Crystal SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: crystal
@@ -316,11 +360,17 @@ jobs:
       - uses: crystal-lang/install-crystal@v1
       - run: shards install --without-development --skip-postinstall
       - run: crystal spec
+      - name: Build the conformance client
+        working-directory: crystal
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: crystal
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   julia:
     name: "Test: Julia SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: julia
@@ -338,11 +388,17 @@ jobs:
         with:
           version: '1'
       - run: julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
+      - name: Build the conformance client
+        working-directory: julia
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: julia
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   nim:
     name: "Test: Nim SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: nim
@@ -358,11 +414,17 @@ jobs:
         working-directory: .
       - uses: jiro4989/setup-nim-action@v2
       - run: nimble test -y
+      - name: Build the conformance client
+        working-directory: nim
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: nim
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   lua:
     name: "Test: Lua SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -380,12 +442,18 @@ jobs:
           luarocks install lua-cjson
           luarocks install busted
           busted
+      - name: Build the conformance client
+        working-directory: lua
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: lua
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   # ---- Tier 2: SDKs with compiled languages ----
   cpp:
     name: "Test: C++ SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -401,11 +469,17 @@ jobs:
           cmake -B build
           cmake --build build
           ctest --test-dir build --output-on-failure
+      - name: Build the conformance client
+        working-directory: cpp
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: cpp
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   c-sdk:
     name: "Test: C SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -421,11 +495,17 @@ jobs:
           cmake -B build
           cmake --build build
           ctest --test-dir build --output-on-failure
+      - name: Build the conformance client
+        working-directory: c
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: c
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   swift:
     name: "Test: Swift SDK"
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: swift
@@ -440,11 +520,17 @@ jobs:
           cd $GITHUB_WORKSPACE/test/harness && npm install --ignore-scripts
         working-directory: .
       - run: swift test
+      - name: Build the conformance client
+        working-directory: swift
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: swift
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   haskell:
     name: "Test: Haskell SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: haskell
@@ -464,11 +550,17 @@ jobs:
           cabal-version: '3.12.1.0'
       - run: cabal update
       - run: cabal test
+      - name: Build the conformance client
+        working-directory: haskell
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: haskell
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   fsharp:
     name: "Test: F# SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: fsharp
@@ -486,11 +578,17 @@ jobs:
         with:
           dotnet-version: '8.0'
       - run: dotnet test tests/CopilotSDK.Supercharged.FSharp.Tests.fsproj
+      - name: Build the conformance client
+        working-directory: fsharp
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: fsharp
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   visualbasic:
     name: "Test: Visual Basic SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: visualbasic
@@ -507,12 +605,18 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0'
-      - run: dotnet test
+      - run: dotnet test tests/CopilotSDK.Supercharged.VB.Tests.vbproj
+      - name: Build the conformance client
+        working-directory: visualbasic
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: visualbasic
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   fortran:
     name: "Test: Fortran SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: fortran
@@ -531,11 +635,17 @@ jobs:
           github-token: ${{ github.token }}
           fpm-version: 'v0.10.1'
       - run: fpm test
+      - name: Build the conformance client
+        working-directory: fortran
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: fortran
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   zig:
     name: "Test: Zig SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: zig
@@ -553,11 +663,17 @@ jobs:
         with:
           version: '0.13.0'
       - run: zig build test
+      - name: Build the conformance client
+        working-directory: zig
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: zig
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   objc:
     name: "Test: Objective-C SDK"
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: objc
@@ -571,17 +687,19 @@ jobs:
           cd $GITHUB_WORKSPACE/nodejs && npm install --ignore-scripts
           cd $GITHUB_WORKSPACE/test/harness && npm install --ignore-scripts
         working-directory: .
-      - run: |
-          xcodebuild test \
-            -scheme CopilotSDK \
-            -destination 'platform=macOS' \
-            -quiet || echo "::warning::ObjC tests require Xcode project setup"
+      - run: swift test
+      - name: Build the conformance client
+        working-directory: objc
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: objc
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   # ---- Tier 3: Scripting languages ----
   perl:
     name: "Test: Perl SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: perl
@@ -605,11 +723,17 @@ jobs:
           cpanm --notest Type::Tiny Moo File::Which Test::Exception HTTP::Tiny
           cpanm --installdeps --notest .
           prove -l e2e/
+      - name: Build the conformance client
+        working-directory: perl
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: perl
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   r-sdk:
     name: "Test: R SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: r
@@ -633,11 +757,17 @@ jobs:
         run: |
           R CMD build .
           R CMD check copilot.sdk.supercharged_*.tar.gz --as-cran --no-manual
+      - name: Build the conformance client
+        working-directory: r
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: r
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   groovy:
     name: "Test: Groovy SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: groovy
@@ -657,11 +787,17 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
       - run: gradle test
+      - name: Build the conformance client
+        working-directory: groovy
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: groovy
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   clojure:
     name: "Test: Clojure SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: clojure
@@ -679,11 +815,17 @@ jobs:
         with:
           cli: latest
       - run: clojure -X:test
+      - name: Build the conformance client
+        working-directory: clojure
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: clojure
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   erlang:
     name: "Test: Erlang SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: erlang
@@ -729,11 +871,17 @@ jobs:
           test -f _build/default/lib/copilot_sdk/ebin/copilot_client.beam
           test -f _build/default/lib/jsx/ebin/jsx.beam
           test -f _build/default/lib/install_check/ebin/install_check.app
+      - name: Build the conformance client
+        working-directory: erlang
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: erlang
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   dlang:
     name: "Test: D SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: dlang
@@ -749,11 +897,17 @@ jobs:
         working-directory: .
       - uses: dlang-community/setup-dlang@v2
       - run: dub test
+      - name: Build the conformance client
+        working-directory: dlang
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: dlang
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   ocaml:
     name: "Test: OCaml SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: ocaml
@@ -772,11 +926,17 @@ jobs:
           ocaml-compiler: '5.2'
       - run: opam install . --deps-only --with-test -y
       - run: opam exec -- dune test
+      - name: Build the conformance client
+        working-directory: ocaml
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: ocaml
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   tcl:
     name: "Test: Tcl SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: tcl
@@ -792,12 +952,15 @@ jobs:
         working-directory: .
       - run: |
           sudo apt-get update && sudo apt-get install -y tcl tcllib
-          tclsh tests/run_tests.tcl || echo "::warning::Tcl test runner may need configuration"
+          tclsh tests/client_test.tcl
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: tcl
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   shell:
     name: "Test: Shell SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: shell
@@ -813,13 +976,16 @@ jobs:
         working-directory: .
       - run: |
           sudo apt-get update && sudo apt-get install -y jq
-          bash -n lib/*.sh
-          echo "✅ Shell scripts pass syntax check"
+          for f in lib/*.sh; do bash -n "$f" || exit 1; done
+          bash tests/unit_test.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: shell
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   solidity:
     name: "Test: Solidity SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: solidity
@@ -834,12 +1000,18 @@ jobs:
       # optional vite devtools peer chain when installing without a lockfile.
       - run: rm -rf node_modules package-lock.json && npm install --legacy-peer-deps
       - run: npm test
+      - name: Build the conformance client
+        working-directory: solidity
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: solidity
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
-  # ---- Tier 4: Specialized environments (syntax check only) ----
+  # ---- Tier 4: Specialized toolchains ----
   vlang:
     name: "Test: V SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -853,12 +1025,18 @@ jobs:
       - run: |
           git clone --depth 1 https://github.com/vlang/v.git /tmp/vlang
           cd /tmp/vlang && make -j$(nproc) 2>/dev/null
-          /tmp/vlang/v $GITHUB_WORKSPACE/vlang/src/*.v || echo "::warning::V compiler check completed with warnings"
+          cd $GITHUB_WORKSPACE/vlang && /tmp/vlang/v test src/
+      - name: Build the conformance client
+        working-directory: vlang
+        run: V=/tmp/vlang/v bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: vlang
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   ada:
     name: "Test: Ada SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -871,12 +1049,19 @@ jobs:
         working-directory: .
       - run: |
           sudo apt-get update && sudo apt-get install -y gnat
-          cd ada && gnatmake -c src/*.adb 2>/dev/null || echo "::warning::Ada compilation check completed"
+          cd ada && mkdir -p obj && gnatmake -c -gnat2012 -D obj src/*.adb
+          cd tests && gnatmake test_client.adb -I../src -aI../src && ./test_client
+      - name: Build the conformance client
+        working-directory: ada
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: ada
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   cobol:
     name: "Test: COBOL SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -889,12 +1074,22 @@ jobs:
         working-directory: .
       - run: |
           sudo apt-get update && sudo apt-get install -y gnucobol
-          cd cobol && cobc -fsyntax-only src/*.cob 2>/dev/null || echo "::warning::COBOL syntax check completed"
+          cd cobol
+          cobc -fsyntax-only -I src src/*.cob
+          cobc -fsyntax-only -I src examples/*.cob
+          cobc -fsyntax-only -I src -I tests tests/*.cob
+          make test
+      - name: Build the conformance client
+        working-directory: cobol
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: cobol
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   delphi:
     name: "Test: Delphi SDK"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -906,12 +1101,41 @@ jobs:
           cd $GITHUB_WORKSPACE/test/harness && npm install --ignore-scripts
         working-directory: .
       - run: |
-          # Delphi/Free Pascal syntax check
-          sudo apt-get update && sudo apt-get install -y fp-compiler
-          cd delphi && fpc -Sd -v0 src/*.pas 2>/dev/null || echo "::warning::Delphi/FPC syntax check completed"
+          # Free Pascal in Delphi mode: build and run the unit tests (the full fpc package has fcl-process)
+          sudo apt-get update && sudo apt-get install -y fpc
+          cd delphi/tests && mkdir -p obj && fpc -Sd -Fu../src -FUobj -FEobj ProtocolTests.dpr && ./obj/ProtocolTests
+      - name: Build the conformance client
+        working-directory: delphi
+        run: bash conformance/build.sh
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: delphi
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
 
   matlab:
     name: "Test: MATLAB SDK"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Install SDK and test harness
+        run: |
+          cd $GITHUB_WORKSPACE/nodejs && npm install --ignore-scripts
+          cd $GITHUB_WORKSPACE/test/harness && npm install --ignore-scripts
+        working-directory: .
+      - run: |
+          # MATLAB SDK unit tests under GNU Octave (run_tests raises on any failure)
+          sudo apt-get update && sudo apt-get install -y octave
+          cd matlab && octave-cli --no-gui --quiet --eval "addpath(pwd); addpath(fullfile(pwd, 'tests')); run_tests"
+      - name: Protocol conformance (real Copilot CLI)
+        working-directory: matlab
+        run: node "$GITHUB_WORKSPACE/test/conformance/run.mjs" --scenario all -- bash conformance/client.sh
+
+  # ---- Conformance runner self-check ----
+  conformance-reference:
+    name: "Conformance: Python reference client"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -923,8 +1147,19 @@ jobs:
         run: |
           cd $GITHUB_WORKSPACE/nodejs && npm install --ignore-scripts
           cd $GITHUB_WORKSPACE/test/harness && npm install --ignore-scripts
-        working-directory: .
-      - run: |
-          # MATLAB syntax validation via Octave
-          sudo apt-get update && sudo apt-get install -y octave
-          cd matlab && octave --eval "addpath(genpath('.')); disp('MATLAB SDK loaded successfully')" || echo "::warning::MATLAB/Octave check completed"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+      - name: Install the core Python SDK
+        working-directory: python
+        run: uv sync --all-extras --dev
+      - name: Protocol conformance (core Python SDK reference client)
+        run: PYTHON="$GITHUB_WORKSPACE/python/.venv/bin/python" bash test/conformance/reference/run-reference.sh --scenario all
+      - name: Negative control (a client that never answers tool events must fail)
+        run: |
+          if PYTHON="$GITHUB_WORKSPACE/python/.venv/bin/python" REFERENCE_NEGATIVE=no-tool-handler \
+              bash test/conformance/reference/run-reference.sh --scenario tools --timeout 90; then
+            echo "::error::The conformance runner passed a client that never answers tool events"
+            exit 1
+          fi
