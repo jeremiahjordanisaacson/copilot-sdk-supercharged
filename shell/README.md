@@ -4,7 +4,7 @@ A Bash library for communicating with the GitHub Copilot CLI server via JSON-RPC
 
 ## Requirements
 
-- **bash 4.0+** (for `coproc`, associative arrays, and other modern features)
+- **bash 4.0+** (for `coproc`, associative arrays, and other modern features; with bash 4.1+ custom tool handlers run as background jobs, while 4.0 runs them in the foreground)
 - **jq** (for JSON parsing and construction)
 - **copilot CLI** in your `PATH` (or provide the path explicitly)
 
@@ -43,6 +43,72 @@ echo "Response: $COPILOT_SESSION_LAST_RESPONSE"
 # Clean up
 copilot_session_destroy
 copilot_client_stop
+```
+
+## Protocol 4 Requests: Tools, Permissions, Elicitation, and Commands
+
+The Copilot CLI (SDK protocol 4) never sends `tool.call` or `permission.request` requests. Custom
+tool calls, permission prompts, elicitation (UI form) requests, slash-command executions, and MCP
+OAuth requests arrive as broadcast session events, and `copilot_session_send_and_wait` answers
+each one with a session RPC while it waits for `session.idle`:
+
+| Session event | Answered with | Set up by |
+| --- | --- | --- |
+| `external_tool.requested` | `session.tools.handlePendingToolCall` | `copilot_register_tool` (definitions are sent with `hasHandler: true`) |
+| `permission.requested` | `session.permissions.handlePendingPermissionRequest` | `COPILOT_PERMISSION_HANDLER` (sends `permissions.request: true`) |
+| `elicitation.requested` | `session.ui.handlePendingElicitation` | `COPILOT_ELICITATION_HANDLER` (sends `requestElicitation: true`) |
+| `command.execute` | `session.commands.handlePendingCommand` | a `handler` in a `COPILOT_COMMANDS` entry, else `COPILOT_COMMAND_HANDLER` |
+| `mcp.oauth_required` | `session.mcp.oauth.handlePendingRequest` | `COPILOT_ON_MCP_AUTH_REQUEST` (the SDK also calls `session.eventLog.registerInterest` after create/resume) |
+
+- **Custom tools**: a handler registered with `copilot_register_tool` is called as `my_tool <arguments_json> <invocation_json>` (invocation: `sessionId`, `toolCallId`, `toolName`, `requestId`, `arguments`; also in `$COPILOT_TOOL_INVOCATION`) and echoes the result text; a non-zero exit reports the call as failed. Handlers run as background jobs (bash 4.1+), so a slow tool never blocks event reading. Calls for tools not registered in this shell are left for the connection that owns them, a call completed elsewhere (`external_tool.completed`) while its handler runs is not answered, and a `{"success": false}` reply (another client answered first) is not an error.
+- **Permissions**: the handler is called as `my_handler <permission_request_json> <invocation_json>` and echoes a protocol 4 decision: `approve-once`, `approve-for-session`, `approve-for-location`, `reject`, `user-not-available`, or a JSON object such as `{"kind":"reject","feedback":"Not now"}` (see `copilot_permission_decision_json`). Legacy values stay accepted as aliases: `approve`, `approved`, `allow`, `true`, and `yes` approve once; `deny` and every legacy denial (`denied-interactively-by-user`, `denied-by-rules`, ...) reject; empty output reports `user-not-available`; `no-result` sends no answer. A failing handler answers `user-not-available`, and requests already resolved by a permission hook are not answered.
+- **Elicitation**: the handler gets the request context JSON (`sessionId`, `requestId`, `message`, `requestedSchema`, `mode`, `elicitationSource`, `url`, `_meta`) and echoes `{"action":"accept","content":{...}}`, `{"action":"decline"}`, or `{"action":"cancel"}`; a `_meta` member is sent back unchanged. A failing handler, or any other output, cancels the request.
+- **Commands**: a command handler gets `{"sessionId","command","commandName","args"}`; a non-zero exit reports its output (or `Command /<name> failed`) as the error. Commands without a handler are answered with `Unknown command: <name>`.
+- **MCP OAuth**: the handler gets the event data plus `sessionId` and echoes a token (`{"accessToken":"...","tokenType":"...","expiresIn":3600}` or a bare token string), `{"kind":"runtimeRefresh"}` (honored only when the request sets `runtimeRefreshSupported`), or anything else to cancel.
+- **Observing events**: set `COPILOT_EVENT_HANDLER` to a function name to see every session event during `copilot_session_send_and_wait`. It runs in the calling shell, so it can update variables.
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+- **Tool progress (experimental)**: call `copilot_tool_report_progress <message>` from a tool handler. The SDK sends `session.tools.reportProgress` (`sessionId`, `requestId`, `message`) for the running call, and the runtime emits a `tool.execution_progress` event with the call's `toolCallId` and the message in `progressMessage`. Reporting is best-effort: failures, including runtimes without the method (CLI 1.0.113 answers `-32601`), are ignored and never fail the tool call, and calls outside a handler, after it returned, or after the client stopped do nothing.
+- **MCP tool deferral**: set `MCP_DEFER_TOOLS` before `copilot_mcp_stdio_config` / `copilot_mcp_http_config`: `$COPILOT_MCP_DEFER_TOOLS_NEVER` keeps the server's tools in the model's initial tool list even when tool search is enabled, and `$COPILOT_MCP_DEFER_TOOLS_AUTO` lets the runtime defer them (wire: `deferTools`). Unset, the runtime default applies. Pass the servers in `COPILOT_MCP_SERVERS`.
+- **Extension sources and paths**: `COPILOT_EXTENSION_SOURCES` (a JSON object with optional `user`, `project`, and `plugins` booleans; only the set keys are sent as `extensionSources`), for example `'{"plugins":false}'` to exclude plugin extension processes. Selecting sources does not enable extensions or grant trust. `COPILOT_EXTENSION_PATHS` (a JSON array of `extension.mjs`, `extension.cjs`, or `extension.js` paths; relative paths resolve against the session working directory) is sent as `extensionPaths` whenever it is set, including `'[]'`.
+- **Host policy pre-check (experimental)**: set `COPILOT_HOST_POLICY_PRE_CHECK_HANDLER` (a function name) and `COPILOT_HOST_POLICY_PRE_CHECK_REVISION` (an integer from 0 through 2^53 - 1) before create/resume to declare a non-prompting callback that the runtime calls (`hostPolicy.preCheck`) before the Assisted Permissions judge. After create/resume the SDK calls `session.permissions.getCapabilities` and enables the pre-check with `session.permissions.configure` only when `hostPolicyPreCheck` is true; it is never part of the create/resume payload (a resume declares it again from these variables). The callback gets `{"sessionId","requestId","permissionRequest","promptRequest","agentMode"?,"policyRevision"}` and echoes `{"decision":"approve"|"defer","policyRevision":N}` (or just `approve` / `defer` for the declared revision): `approve` settles the request without prompting, `defer` continues through the normal flow. Requests without an owning handler fail with `-32600` (`Host policy pre-check owner is unavailable`). `copilot_session_get_permission_capabilities [session_id]` (sets `COPILOT_PERMISSION_CAPABILITIES`) and `copilot_session_configure_permissions <json> [session_id]` are also available directly.
+- **Runtime command catalog (experimental)**: `copilot_client_list_commands [include_unavailable] [forge_agent_enabled]` calls `commands.list` and sets `COPILOT_COMMANDS_CATALOG` to the JSON array of the runtime's slash commands; `true` for `include_unavailable` adds commands that need session state, authentication, or a synced session.
+- **Context board consolidation prompt (experimental)**: `copilot_client_get_context_board_consolidation_prompt` sets `COPILOT_CONTEXT_BOARD_PROMPT` to the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+- **Event `occurredAt`**: `copilot_event_occurred_at <event_json>` prints the event envelope's `occurredAt` (nothing when absent). On copies of events recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was recorded and `occurredAt` is when the event originally happened.
+
+```bash
+build_project() {
+    copilot_tool_report_progress "Compiling"
+    make >&2 || return 1
+    echo "Build succeeded"
+}
+copilot_register_tool "build" "Builds the project" build_project
+
+pre_check() {
+    if [[ "$(echo "$1" | jq -r '.permissionRequest.kind')" == "read" ]]; then echo approve; else echo defer; fi
+}
+show_progress() {
+    if [[ "$(echo "$1" | jq -r '.type')" == "tool.execution_progress" ]]; then
+        echo "$(echo "$1" | jq -r '.data.progressMessage') at $(copilot_event_occurred_at "$1")" >&2
+    fi
+}
+
+COPILOT_PERMISSION_HANDLER="copilot_approve_all"
+COPILOT_EVENT_HANDLER="show_progress"
+MCP_DEFER_TOOLS="$COPILOT_MCP_DEFER_TOOLS_NEVER"
+COPILOT_MCP_SERVERS="{\"docs\":$(copilot_mcp_http_config "https://example.com/mcp")}"
+unset MCP_DEFER_TOOLS
+COPILOT_EXTENSION_SOURCES='{"plugins":false}'
+COPILOT_EXTENSION_PATHS='["./extensions/audit/extension.mjs"]'
+COPILOT_HOST_POLICY_PRE_CHECK_HANDLER="pre_check"
+COPILOT_HOST_POLICY_PRE_CHECK_REVISION=3
+copilot_client_create_session
+copilot_session_send_and_wait "Build the project"
+
+copilot_client_list_commands true
+echo "$COPILOT_COMMANDS_CATALOG" | jq -r '.[].name'
+copilot_client_get_context_board_consolidation_prompt
 ```
 
 ## What's New in v3.1.0
@@ -111,13 +177,13 @@ New in this release:
 
 - **Named BYOK providers**: `COPILOT_PROVIDERS`, `COPILOT_MODELS`, `COPILOT_DEFAULT_PROVIDER` (the literal `null` clears a saved default on resume), and `COPILOT_CAPI`, with the `copilot_named_provider_config` and `copilot_provider_model_config` builders.
 - **Custom tools and idempotent tools**: `copilot_register_tool <name> <description> <handler> [schema] [idempotent] [skip_permission]` (calls are answered during `copilot_session_send_and_wait`).
-- **Permission prompts**: `COPILOT_PERMISSION_HANDLER` answers protocol 4 `permission.requested` events (`copilot_approve_all` and `copilot_deny_all` are ready-made handlers). Without a handler the runtime denies operations that need approval, including custom tools registered without `skip_permission`.
+- **Permission prompts**: `COPILOT_PERMISSION_HANDLER` answers protocol 4 `permission.requested` events (`copilot_approve_all` and `copilot_deny_all` are ready-made handlers). Without a handler the runtime denies operations that need approval, including custom tools registered without `skip_permission`. The handler echoes a protocol 4 decision (`approve-once`, `approve-for-session`, `approve-for-location`, `reject`, or `user-not-available`) or a decision object; the legacy values `approve` and `deny` stay accepted as aliases of `approve-once` and `reject`.
 
 ```bash
 review_permission() {
     # $1 is the permission request JSON ({"kind":"write"|"shell"|"custom-tool"|..., ...})
     case "$(echo "$1" | jq -r '.kind')" in
-        read|custom-tool) echo "approve" ;;
+        read|custom-tool) echo "approve-once" ;;
         *) echo '{"kind":"reject","feedback":"Only reads are allowed"}' ;;
     esac
 }
@@ -240,6 +306,20 @@ fi
 - In-process native runtime hosting is not the default connection: this SDK keeps spawning the CLI over stdio.
 - Handlers run synchronously, so a `shellAuthentication.cancel` only arrives after the handler for that request has returned; it is acknowledged without further action.
 - Custom tool calls, shell output events, and other session events are processed while `copilot_session_send_and_wait` is polling; `copilot_session_send` alone does not process them.
+- Custom tool handlers run in subshells (background jobs): they cannot change the caller's variables and must not call other SDK functions.
+- `sessionFs.*` requests (a session filesystem provider registered with `COPILOT_SESSION_FS_INITIAL_CWD`) are not implemented by this SDK: they fail with JSON-RPC error `-32601`.
+
+## Testing
+
+```bash
+cd shell
+for f in lib/*.sh; do bash -n "$f" || exit 1; done   # syntax check of every module
+bash tests/unit_test.sh                              # needs jq and node
+```
+
+The unit tests drive the SDK against a scripted mock CLI (`tests/mock_cli.js`). The conformance
+client in [conformance/](conformance/README.md) runs the shared protocol conformance scenarios
+against the real Copilot CLI.
 
 ## Architecture
 
@@ -255,6 +335,11 @@ shell/
     session.sh               # Session message sending and events
   examples/
     basic_example.sh         # Full working example
+  tests/
+    unit_test.sh             # Unit tests (protocol 4 dispatch, v3.2 options)
+    mock_cli.js              # Scripted mock CLI used by the unit tests
+  conformance/
+    client.sh                # Real-CLI conformance client (see conformance/README.md)
 ```
 
 ### Module Overview
@@ -274,11 +359,11 @@ shell/
 
 Start the Copilot CLI client. Spawns the CLI server process and verifies the protocol version.
 
-- `cli_path` - Path to the copilot CLI binary (default: `"copilot"`)
+- `cli_path` - Path to the copilot CLI binary (default: `$COPILOT_CLI_PATH`, else `"copilot"` from `PATH`)
 - `log_level` - Log level (default: `"info"`)
 
 ```bash
-copilot_client_start                        # Use default copilot from PATH
+copilot_client_start                        # $COPILOT_CLI_PATH, else copilot from PATH
 copilot_client_start "/usr/local/bin/copilot" "debug"  # Custom path and log level
 ```
 

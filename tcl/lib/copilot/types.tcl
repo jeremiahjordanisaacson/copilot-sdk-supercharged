@@ -15,7 +15,9 @@ namespace eval ::copilot::types {
                      make_command_definition \
                      make_session_limits_config make_memory_configuration \
                      make_provider_token_args make_copilot_request_handler \
-                     tool_defer system_message_section github_attachment
+                     tool_defer system_message_section github_attachment \
+                     mcp_defer_tools make_extension_sources extension_sources_json \
+                     host_policy_decision make_host_policy_pre_check event_occurred_at
 }
 
 # -- Client options -----------------------------------------------------------
@@ -152,10 +154,15 @@ proc ::copilot::types::make_session_config {args} {
         store_memory                        "" \
         on_permission_request               "" \
         on_user_input_request               "" \
+        extension_sources                   "" \
+        host_policy_pre_check               "" \
     ]
+    # Options without a default: only present when given. extension_paths is sent
+    # whenever it is given, including an empty list.
+    set optional_keys {extension_paths}
     set cfg $defaults
     foreach {key value} $args {
-        if {![dict exists $defaults $key]} {
+        if {![dict exists $defaults $key] && $key ni $optional_keys} {
             error "Unknown session config key: $key"
         }
         dict set cfg $key $value
@@ -299,6 +306,11 @@ proc ::copilot::types::make_session_fs_config {args} {
 
 # -- MCP server configuration ------------------------------------------------
 
+# defer_tools (wire: deferTools) is "never" (keep the server's tools in the
+# model's initial tool list even when tool search is enabled), "auto" (let the
+# runtime defer them behind tool search), or "" (the runtime default); see
+# ::copilot::types::mcp_defer_tools. It applies to local/stdio and remote
+# http/sse servers.
 proc ::copilot::types::make_mcp_server_config {args} {
     set defaults [dict create \
         type     "stdio" \
@@ -307,6 +319,7 @@ proc ::copilot::types::make_mcp_server_config {args} {
         url      "" \
         env      {} \
         headers  {} \
+        defer_tools "" \
     ]
     set cfg $defaults
     foreach {key value} $args {
@@ -318,10 +331,22 @@ proc ::copilot::types::make_mcp_server_config {args} {
     return $cfg
 }
 
+# Values of an MCP server's defer_tools.
+proc ::copilot::types::mcp_defer_tools {} {
+    return [dict create AUTO "auto" NEVER "never"]
+}
+
 # -- Command definition -------------------------------------------------------
 
-proc ::copilot::types::make_command_definition {name description} {
-    return [dict create name $name description $description]
+# handler (optional) is a command prefix called with a context dict (session_id,
+# command, command_name, args) when the user runs the command (a command.execute
+# event); raising an error reports it to the runtime.
+proc ::copilot::types::make_command_definition {name description {handler ""}} {
+    set definition [dict create name $name description $description]
+    if {$handler ne ""} {
+        dict set definition handler $handler
+    }
+    return $definition
 }
 
 # -- Upstream-sync feature types (parity with @github/copilot-sdk) ------------
@@ -786,6 +811,82 @@ proc ::copilot::types::_user_input_image_attachment_json {attachment} {
         }
     }
     return [::copilot::jsonrpc::json_object $members]
+}
+
+# -- v3.2.0 types (protocol 4 dispatch; Microsoft Copilot SDK 2.0.3-preview.1 to .5) --
+
+# Extension discovery sources (session option extension_sources, experimental):
+# any of user, project, and plugins as booleans; only the given keys are sent.
+# For example plugins 0 excludes plugin extension processes. Selecting sources
+# does not enable extensions or grant trust.
+proc ::copilot::types::make_extension_sources {args} {
+    set cfg [dict create]
+    foreach {key value} $args {
+        if {$key ni {user project plugins}} {
+            error "Unknown extension source: $key"
+        }
+        dict set cfg $key [string is true -strict $value]
+    }
+    return $cfg
+}
+
+# JSON text of an extension_sources option (a make_extension_sources dict or raw
+# JSON), or "" when unset.
+proc ::copilot::types::extension_sources_json {sources} {
+    if {[::copilot::jsonrpc::is_raw $sources]} {
+        return [::copilot::jsonrpc::to_json $sources]
+    }
+    if {$sources eq ""} {
+        return ""
+    }
+    set members [dict create]
+    foreach key {user project plugins} {
+        if {[dict exists $sources $key] && [dict get $sources $key] ne ""} {
+            dict set members $key [::copilot::jsonrpc::json_bool [dict get $sources $key]]
+        }
+    }
+    return [::copilot::jsonrpc::json_object $members]
+}
+
+# Decisions of a host policy pre-check.
+proc ::copilot::types::host_policy_decision {} {
+    return [dict create APPROVE "approve" DEFER "defer"]
+}
+
+# Host policy pre-check session option (host_policy_pre_check, experimental).
+# on_request is a command prefix called with a request dict (session_id,
+# request_id, permission_request, prompt_request, agent_mode, policy_revision); it
+# must decide without prompting or side effects and return a dict with decision
+# ("approve" settles the request without prompting, "defer" continues through the
+# normal Assisted Permissions flow) and policy_revision. policy_revision is an
+# integer from 0 through 2^53 - 1.
+proc ::copilot::types::make_host_policy_pre_check {args} {
+    set cfg [_options [dict create policy_revision "" on_request ""] $args \
+        "host policy pre-check"]
+    set revision [dict get $cfg policy_revision]
+    if {![string is wideinteger -strict $revision] || $revision < 0 \
+            || $revision > 9007199254740991} {
+        error "policy_revision must be an integer from 0 through 2^53 - 1"
+    }
+    if {[dict get $cfg on_request] eq ""} {
+        error "A host policy pre-check requires on_request"
+    }
+    return $cfg
+}
+
+# The envelope's occurredAt of a session event (ISO 8601), or "" when absent. On
+# copies of events recorded later, such as a sub-agent's event forwarded to its
+# parent, timestamp is when the copy was recorded and occurredAt is when the event
+# originally happened.
+proc ::copilot::types::event_occurred_at {event} {
+    if {[catch {dict exists $event occurredAt} exists] || !$exists} {
+        return ""
+    }
+    set value [dict get $event occurredAt]
+    if {$value eq "null"} {
+        return ""
+    }
+    return $value
 }
 
 package provide copilot::types 2.0.0

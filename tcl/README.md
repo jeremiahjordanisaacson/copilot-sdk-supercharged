@@ -62,6 +62,70 @@ puts "Response: [dict get $response content]"
 ::copilot::client::stop $client
 ```
 
+## Protocol 4 Requests: Tools, Permissions, Elicitation, and Commands
+
+The Copilot CLI (SDK protocol 4) never sends `tool.call` or `permission.request` requests. Custom
+tool calls, permission prompts, elicitation (UI form) requests, slash-command executions, and MCP
+OAuth requests arrive as broadcast session events, and the SDK answers each one with a session
+RPC while it reads from the CLI (for example during `send_and_wait`):
+
+| Session event | Answered with | Set up by |
+| --- | --- | --- |
+| `external_tool.requested` | `session.tools.handlePendingToolCall` | `::copilot::tools::define_tool` (definitions are sent with `hasHandler: true`) |
+| `permission.requested` | `session.permissions.handlePendingPermissionRequest` | the `on_permission_request` session option (sends `permissions.request: true`) |
+| `elicitation.requested` | `session.ui.handlePendingElicitation` | the `elicitation_handler` session option (sends `requestElicitation: true`) |
+| `command.execute` | `session.commands.handlePendingCommand` | the `commands` session option, built with `::copilot::types::make_command_definition name description handler` |
+| `mcp.oauth_required` | `session.mcp.oauth.handlePendingRequest` | the `on_mcp_auth_request` session option |
+
+- A tool call is answered only when this process registered the tool: calls for other tools are left for the connection that owns them. A call completed elsewhere (`external_tool.completed`) while its handler runs is not answered, and a `{"success": false}` reply (another client answered first) is not an error. A failing tool handler answers with an `error`.
+- Permission handlers return a protocol 4 decision: `approve-once`, `approve-for-session`, `approve-for-location`, `reject`, or `user-not-available`, or a dict such as `{kind reject feedback "Not now"}`. Legacy values stay accepted as aliases: `approve`, `approved`, `allow`, and `1` approve once; `deny` and every legacy denial (`denied-interactively-by-user`, `denied-by-rules`, ...) reject. `no-result` sends no answer. A failing handler answers `user-not-available`, and requests already resolved by a permission hook are not answered.
+- The elicitation handler gets a context dict (`session_id`, `request_id`, `message`, `requested_schema`, `mode`, `elicitation_source`, `url`, `meta`) and returns `accept`, `decline`, `cancel`, or a dict with `action`, `content` (the form values), and `meta`. A failing handler cancels the request.
+- A command handler gets a context dict (`session_id`, `command`, `command_name`, `args`); raising an error reports it to the runtime. Commands without a handler here are answered with `Unknown command: <name>`.
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+- **Tool progress (experimental)**: inside a tool handler, `::copilot::tools::report_progress message` sends `session.tools.reportProgress` (`sessionId`, `requestId`, `message`) for the running call, and the runtime emits a `tool.execution_progress` event with the call's `toolCallId` and the message in `progressMessage`. Reporting is best-effort: failures, including runtimes without the method (CLI 1.0.113 answers `-32601`), are ignored and never fail the tool call, and reports after the handler returned do nothing. `::copilot::tools::current_invocation` returns the running call's invocation dict (`session_id`, `tool_call_id`, `tool_name`, `arguments`, `request_id`); `report_progress message ?invocation?` uses it unless you pass one.
+- **MCP tool deferral**: `::copilot::types::make_mcp_server_config ... defer_tools never` keeps a server's tools in the model's initial tool list even when tool search is enabled, and `defer_tools auto` lets the runtime defer them (wire: `deferTools`; the values are in `::copilot::types::mcp_defer_tools`). Unset, the runtime default applies.
+- **Extension sources and paths**: the `extension_sources` session option (`::copilot::types::make_extension_sources ?user bool? ?project bool? ?plugins bool?`; only the given keys are sent as `extensionSources`) selects extension discovery sources, for example `plugins 0` to exclude plugin extension processes. Selecting sources does not enable extensions or grant trust. The `extension_paths` option (a list of `extension.mjs`, `extension.cjs`, or `extension.js` paths; relative paths resolve against the session working directory) is sent as `extensionPaths` whenever it is given, including an empty list.
+- **Host policy pre-check (experimental)**: the `host_policy_pre_check` session option (`::copilot::types::make_host_policy_pre_check policy_revision N on_request cmd`) declares a non-prompting callback that the runtime calls (`hostPolicy.preCheck`) before the Assisted Permissions judge. After create/resume the SDK calls `session.permissions.getCapabilities` and enables the pre-check with `session.permissions.configure` only when `hostPolicyPreCheck` is true; it is never part of the create/resume payload. The callback gets a dict (`session_id`, `request_id`, `permission_request`, `prompt_request`, `agent_mode`, `policy_revision`) and returns a dict with `decision` (`approve` settles the request without prompting, `defer` continues through the normal flow; see `::copilot::types::host_policy_decision`) and `policy_revision`. Requests without an owning handler fail with `-32600` (`Host policy pre-check owner is unavailable`). `::copilot::session::get_permission_capabilities $session` and `::copilot::session::configure_permissions $session params` are also available directly.
+- **Runtime command catalog (experimental)**: `::copilot::client::list_commands $client ?include_unavailable 1? ?forge_agent_enabled 1?` calls `commands.list` and returns a dict whose `commands` lists the runtime's slash commands. `include_unavailable 1` adds commands that need session state, authentication, or a synced session.
+- **Context board consolidation prompt (experimental)**: `::copilot::client::get_context_board_consolidation_prompt $client` returns the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+- **Event `occurredAt`**: `::copilot::types::event_occurred_at $event` returns the event envelope's `occurredAt` (or `""`). On copies of events recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was recorded and `occurredAt` is when the event originally happened.
+
+```tcl
+proc ::build {arguments} {
+    ::copilot::tools::report_progress "Compiling"
+    # ... long-running work ...
+    return "Build succeeded"
+}
+::copilot::tools::define_tool build "Builds the project" ::build
+
+proc ::pre_check {request} {
+    if {[dict get $request permission_request kind] eq "read"} {
+        return [dict create decision approve policy_revision 3]
+    }
+    return [dict create decision defer policy_revision 3]
+}
+
+set session [::copilot::client::create_session $client \
+    on_permission_request ::copilot::session::approve_all \
+    mcp_servers [dict create docs [::copilot::types::make_mcp_server_config \
+        type http url https://example.com/mcp defer_tools never]] \
+    extension_sources [::copilot::types::make_extension_sources plugins 0] \
+    extension_paths [list ./extensions/audit/extension.mjs] \
+    host_policy_pre_check [::copilot::types::make_host_policy_pre_check \
+        policy_revision 3 on_request ::pre_check]]
+
+::copilot::client::on_event $session {apply {{event} {
+    if {[dict get $event type] eq "tool.execution_progress"} {
+        puts "[dict get $event data progressMessage] at [::copilot::types::event_occurred_at $event]"
+    }
+}}}
+
+set catalog [::copilot::client::list_commands $client include_unavailable 1]
+set prompt [::copilot::client::get_context_board_consolidation_prompt $client]
+```
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The MCP secret store and plugin extension
@@ -71,7 +135,7 @@ CLIs answer with a JSON-RPC method-not-found error, raised like any other RPC er
 - **MCP secret store**: `::copilot::client::mcp_secrets_save $client secret_id value ?config_dir?` returns a dict whose `used_keychain` is 1 when the OS keychain stored the credential (0 for the file backend). `::copilot::client::mcp_secrets_delete $client secret_id ?config_dir?` and `::copilot::client::mcp_secrets_delete_server $client server_name ?config_dir?` remove credentials. The value is a credential: the SDK never logs it.
 - **Plugin extension approvals**: `::copilot::client::extension_approvals_grant $client session_id request_id` persists a pending extension permission request before you answer it and returns a dict with `granted` and `approval`. `::copilot::client::extension_approvals_list $client ?session_id?` returns a dict whose `approvals` is a list of approval dicts (`extension_name`, `plugin_name`, `capabilities`, `granted_at`, `installation_key`, `installation_label`; see `::copilot::types::make_permissions_extension_approval`). `::copilot::client::extension_approvals_revoke $client extension_name installation_key ?session_id?` returns a dict with `revoked`.
 - **Ask-user image attachments**: the new `on_user_input_request` session option answers `userInput.request` (the `ask_user` tool). The handler gets a request dict (`question`, `choices`, `allow_freeform`, `request_id`, `image_attachment_constraints`, and `meta`, the request's opaque `_meta`) and a context dict (`session_id`). `image_attachment_constraints` is a dict with `allowed_mime_types`, `max_bytes_per_image`, and `max_count`, or `""` when the runtime does not accept images. Return a `::copilot::types::make_user_input_response` dict (`answer`, `was_freeform`, `attachments`) whose images are built with `::copilot::types::make_user_input_image_attachment` (`data` in base64, `mime_type`, optional `description` and `display_name`; the wire `type` is always `"image"`). `attachments` is sent only when non-empty, and the runtime enforces the limits. A plain string is sent as a freeform answer.
-- Elicitation `requestId` / `_meta` passthrough is not available in this SDK: the `elicitation_handler` option only advertises elicitation support, and elicitation requests are not dispatched to it.
+- Elicitation `requestId` / `_meta` passthrough: since v3.2.0 the `elicitation_handler` session option answers `elicitation.requested` events (see [Protocol 4 Requests](#protocol-4-requests-tools-permissions-elicitation-and-commands)). Its context dict includes `request_id` and `meta` (the request's opaque `_meta`), and a `meta` member of the handler's result is sent back as `_meta`.
 
 ```tcl
 proc answer_question {request context} {
@@ -132,11 +196,12 @@ New in this release:
 - **Permission prompts**: the `on_permission_request` session option answers protocol 4 `permission.requested` events. Without it the runtime denies operations that need approval, including custom tools, unless a tool is defined with `skip_permission` (`define_tool name description handler parameters idempotent 1`).
 
 ```tcl
-# The handler gets a dict (kind, tool_call_id, request_id, details) and returns a decision:
-# approve, approve-for-session, deny, user-not-available, or a dict such as
-# {kind reject feedback "Not now"}.
+# The handler gets a dict (kind, tool_call_id, request_id, details) and returns a protocol 4
+# decision: approve-once, approve-for-session, approve-for-location, reject, user-not-available,
+# or a dict such as {kind reject feedback "Not now"}. Legacy values stay accepted as aliases
+# (approve, approved, allow, 1: approve-once; deny and every denied-* value: reject).
 proc ::review {request} {
-    if {[dict get $request kind] in {read custom-tool}} { return approve }
+    if {[dict get $request kind] in {read custom-tool}} { return approve-once }
     return [dict create kind reject feedback "Only reads are allowed"]
 }
 set s [::copilot::client::create_session $c model "claude-sonnet-4.5" \
@@ -282,8 +347,8 @@ tcl/
 | `copilot::version` | SDK version, name, and minimum protocol version constants |
 | `copilot::types` | Dict-based type constructors (`make_client_options`, `make_session_config`, etc.), result types, JSON schema helpers |
 | `copilot::jsonrpc` | Pure-Tcl JSON encoder/decoder, Content-Length framing, request/notification sending, pending request tracking |
-| `copilot::tools` | Tool registry with `define_tool`, `invoke_tool`, `list_tools`, and wire-format conversion |
-| `copilot::session` | Session creation/destruction, `send_and_wait`, event listener registration, tool call dispatch |
+| `copilot::tools` | Tool registry with `define_tool`, `invoke_tool`, `list_tools`, wire-format conversion, and tool progress (`current_invocation`, `report_progress`) |
+| `copilot::session` | Session creation/destruction, `send_and_wait`, event listener registration, protocol 4 event dispatch (tools, permissions, elicitation, commands, MCP OAuth) |
 | `copilot::client` | CLI process spawning (`open \|...`), TCP connection, initialize handshake, session factory, status queries |
 
 ## API Reference
@@ -291,7 +356,8 @@ tcl/
 ### Client
 
 ```tcl
-# Create a client (returns a handle string)
+# Create a client (returns a handle string). log_level is the CLI's --log-level: none, error,
+# warning (the default "warn" is sent as warning), info, debug, or all.
 set client [::copilot::client::new ?cli_path path? ?cli_url url? ?log_level level? ?timeout ms?]
 
 # Start the client (spawns CLI or connects to URL)
@@ -454,6 +520,10 @@ The tests use the built-in `tcltest` framework and cover:
 - Pending request lifecycle
 - Notification handler dispatch
 - Client handle creation
+- Protocol 4 event dispatch (tools, permissions, elicitation, commands, MCP OAuth), tool progress, and the host policy pre-check, with scripted JSON-RPC messages over in-process pipes
+
+The conformance client in [conformance/](conformance/README.md) runs the shared protocol
+conformance scenarios against the real Copilot CLI.
 
 ## Cookbook
 

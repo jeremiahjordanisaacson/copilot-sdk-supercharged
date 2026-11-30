@@ -63,7 +63,13 @@ const MCP_SERVER_TYPE_STRINGS = Dict{McpServerType, String}(
     MCP_HTTP  => "http",
 )
 
-"""MCP server configuration."""
+"""
+MCP server configuration (local/stdio or remote http).
+
+`defer_tools` (wire: `deferTools`) is `MCP_DEFER_TOOLS_NEVER` (keep the server's tools in the
+model's initial tool list even when tool search is enabled), `MCP_DEFER_TOOLS_AUTO` (let the
+runtime defer them behind tool search), or `nothing` (the runtime default).
+"""
 Base.@kwdef struct McpServerConfig
     type::McpServerType = MCP_STDIO
     command::Union{String, Nothing} = nothing
@@ -72,12 +78,59 @@ Base.@kwdef struct McpServerConfig
     env::Union{Dict{String, String}, Nothing} = nothing
     headers::Union{Dict{String, String}, Nothing} = nothing
     tools::Vector{String} = ["*"]  # tools to expose from the server ("*" = all)
+    defer_tools::Union{String, Nothing} = nothing
 end
 
-"""Command definition for session commands."""
+McpServerConfig(type, command, args, url, env, headers, tools) =
+    McpServerConfig(type, command, args, url, env, headers, tools, nothing)
+
+# Values of `McpServerConfig.defer_tools`.
+const MCP_DEFER_TOOLS_AUTO = "auto"
+const MCP_DEFER_TOOLS_NEVER = "never"
+
+"""
+Command definition for session commands. `handler(ctx::CommandContext)` runs when the user
+executes the command (a `command.execute` event); throwing reports the error to the runtime.
+"""
 Base.@kwdef struct CommandDefinition
     name::String = ""
     description::String = ""
+    handler::Union{Function, Nothing} = nothing
+end
+
+CommandDefinition(name, description) = CommandDefinition(name, description, nothing)
+
+"""Context passed to a `CommandDefinition` handler."""
+Base.@kwdef struct CommandContext
+    session_id::String = ""
+    command::String = ""       # full command text, for example "/deploy production"
+    command_name::String = ""  # command name without the leading slash
+    args::String = ""          # raw argument string after the command name
+end
+
+"""
+Elicitation request passed to `SessionConfig.on_elicitation_request` (an
+`elicitation.requested` event). `meta` is the request's opaque `_meta`.
+"""
+Base.@kwdef struct ElicitationContext
+    session_id::String = ""
+    request_id::String = ""
+    message::String = ""
+    requested_schema::Union{Dict{String, Any}, Nothing} = nothing
+    mode::Union{String, Nothing} = nothing
+    elicitation_source::Union{String, Nothing} = nothing
+    url::Union{String, Nothing} = nothing
+    meta::Union{Dict{String, Any}, Nothing} = nothing
+end
+
+"""
+Result of an elicitation handler: `action` is `"accept"` (with the form values in
+`content`), `"decline"`, or `"cancel"`; `meta` is sent back as `_meta`.
+"""
+Base.@kwdef struct ElicitationResult
+    action::String = "cancel"
+    content::Union{Dict{String, Any}, Nothing} = nothing
+    meta::Union{Dict{String, Any}, Nothing} = nothing
 end
 
 """Image/response format options."""
@@ -418,6 +471,56 @@ Base.@kwdef struct MemoryConfiguration
     directory::Union{String, Nothing} = nothing
 end
 
+"""
+Extension discovery sources (`extensionSources`, experimental). Each source is `nothing`
+(runtime default), `true`, or `false`; `plugins=false` excludes plugin extension processes.
+Selecting sources does not enable extensions or grant trust.
+"""
+Base.@kwdef struct ExtensionSources
+    user::Union{Bool, Nothing} = nothing
+    project::Union{Bool, Nothing} = nothing
+    plugins::Union{Bool, Nothing} = nothing
+end
+
+# Decisions of a host policy pre-check (`HostPolicyPreCheckResult.decision`).
+const HOST_POLICY_PRE_CHECK_APPROVE = "approve"
+const HOST_POLICY_PRE_CHECK_DEFER = "defer"
+
+"""
+Host policy pre-check request (`hostPolicy.preCheck`, experimental). `permission_request` and
+`prompt_request` have the shapes of the `permission.requested` event's `permissionRequest`
+and `promptRequest`.
+"""
+Base.@kwdef struct HostPolicyPreCheckRequest
+    session_id::String = ""
+    request_id::String = ""
+    permission_request::Any = nothing
+    prompt_request::Any = nothing
+    agent_mode::Union{String, Nothing} = nothing
+    policy_revision::Int = 0
+end
+
+"""
+Host policy pre-check decision: `decision` is `HOST_POLICY_PRE_CHECK_APPROVE` (settle the
+request without prompting) or `HOST_POLICY_PRE_CHECK_DEFER` (continue through the normal
+Assisted Permissions flow), and `policy_revision` is the revision used to decide.
+"""
+Base.@kwdef struct HostPolicyPreCheckResult
+    decision::String = HOST_POLICY_PRE_CHECK_DEFER
+    policy_revision::Int = 0
+end
+
+"""
+Host policy pre-check session option (experimental). `on_request(request::HostPolicyPreCheckRequest)`
+must decide without prompting or side effects and return a `HostPolicyPreCheckResult` (or a
+NamedTuple/Dict with `decision` and `policy_revision`). `policy_revision` is an integer from 0
+through 2^53 - 1. The SDK enables the pre-check only when the runtime reports the capability.
+"""
+Base.@kwdef struct HostPolicyPreCheckOptions
+    policy_revision::Int
+    on_request::Function
+end
+
 """Configuration for creating a session."""
 Base.@kwdef mutable struct SessionConfig
     model::String = "gpt-4"
@@ -504,6 +607,10 @@ Base.@kwdef mutable struct SessionConfig
     store_memory::Union{Function, Nothing} = nothing                    # answers memoryStore.store
     # --- v3.1.0 ---
     on_user_input_request::Union{Function, Nothing} = nothing           # answers userInput.request
+    # --- v3.2.0 ---
+    extension_sources::Union{ExtensionSources, Nothing} = nothing       # wire: extensionSources
+    extension_paths::Union{Vector{String}, Nothing} = nothing           # wire: extensionPaths (sent even when empty)
+    host_policy_pre_check::Union{HostPolicyPreCheckOptions, Nothing} = nothing  # experimental
 end
 
 """Payload for sending a message to a session."""
@@ -527,15 +634,32 @@ Base.@kwdef mutable struct ToolResult
     session_log::Union{String, Nothing} = nothing
 end
 
-"""Context provided to a tool handler on invocation."""
+"""
+Context provided to a tool handler on invocation.
+
+`request_id` is the runtime's pending external tool request ID (from the
+`external_tool.requested` event). Call `report_progress(invocation, message)` from the
+handler to report progress (experimental).
+"""
 Base.@kwdef struct ToolInvocation
     session_id::String = ""
     tool_call_id::String = ""
     tool_name::String = ""
     arguments::Any = nothing
+    request_id::String = ""
+    reporter::Any = nothing  # internal progress reporter; use `report_progress`
 end
 
-"""A session event received from the CLI server."""
+ToolInvocation(session_id, tool_call_id, tool_name, arguments) =
+    ToolInvocation(session_id, tool_call_id, tool_name, arguments, "", nothing)
+
+"""
+A session event received from the CLI server.
+
+`occurred_at` is the envelope's optional `occurredAt` (ISO 8601): on copies of events recorded
+later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was
+recorded and `occurred_at` is when the event originally happened.
+"""
 struct SessionEvent
     type::String
     data::Dict{String, Any}
@@ -544,8 +668,11 @@ struct SessionEvent
     parent_id::Union{String, Nothing}
     agent_id::Union{String, Nothing}
     ephemeral::Union{Bool, Nothing}
+    occurred_at::Union{String, Nothing}
 end
 
+SessionEvent(type, data, id, timestamp, parent_id, agent_id, ephemeral) =
+    SessionEvent(type, data, id, timestamp, parent_id, agent_id, ephemeral, nothing)
 SessionEvent(type::String) = SessionEvent(type, Dict{String, Any}(), "", "", nothing, nothing, nothing)
 SessionEvent(type::String, data::Dict{String, Any}) = SessionEvent(type, data, "", "", nothing, nothing, nothing)
 
@@ -589,6 +716,9 @@ end
 Permission request sent by the server. On SDK protocol 4 it comes from a
 `permission.requested` event: `kind` is the permission kind (such as "shell", "write",
 "read", "mcp", "url", or "custom-tool") and `details` holds the full request.
+`session_id` is the requesting session, and `prompt_request`, `agent_mode`, and
+`permission_mode` carry the event's optional `promptRequest`, `agentMode`, and
+`permissionMode`.
 """
 Base.@kwdef struct PermissionRequest
     permission_id::String = ""
@@ -598,7 +728,15 @@ Base.@kwdef struct PermissionRequest
     kind::String = ""
     tool_call_id::String = ""
     details::Dict{String, Any} = Dict{String, Any}()
+    session_id::String = ""
+    prompt_request::Union{Dict{String, Any}, Nothing} = nothing
+    agent_mode::Union{String, Nothing} = nothing
+    permission_mode::Union{String, Nothing} = nothing
 end
+
+PermissionRequest(permission_id, tool_name, description, arguments, kind, tool_call_id, details) =
+    PermissionRequest(permission_id, tool_name, description, arguments, kind, tool_call_id, details,
+        "", nothing, nothing, nothing)
 
 # Convenience constructors from Dict
 function SessionEvent(d::Dict{String, Any})

@@ -87,6 +87,8 @@ function tool_to_wire(t::Tool)
     wire = Dict{String, Any}(
         "name"        => t.name,
         "description" => t.description,
+        # Calls arrive as `external_tool.requested` events answered by this SDK
+        "hasHandler"  => true,
     )
     if t.parameters !== nothing
         wire["parameters"] = t.parameters

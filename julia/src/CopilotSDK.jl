@@ -97,6 +97,14 @@ export PermissionsExtensionApprovalsListResult, PermissionsExtensionApprovalsRev
 export mcp_secrets_save, mcp_secrets_delete, mcp_secrets_delete_server
 export extension_approvals_grant, extension_approvals_list, extension_approvals_revoke
 
+# v3.2.0 features (protocol 4 event dispatch; Microsoft Copilot SDK 2.0.3-preview.1 to preview.5)
+export McpServerConfig, MCP_DEFER_TOOLS_AUTO, MCP_DEFER_TOOLS_NEVER
+export CommandDefinition, CommandContext, ElicitationContext, ElicitationResult
+export ExtensionSources, HostPolicyPreCheckOptions, HostPolicyPreCheckRequest, HostPolicyPreCheckResult
+export HOST_POLICY_PRE_CHECK_APPROVE, HOST_POLICY_PRE_CHECK_DEFER
+export report_progress, get_permission_capabilities, configure_permissions
+export list_commands, get_context_board_consolidation_prompt
+
 # Enum values & constants used by tests and consumers
 export DISCONNECTED, CONNECTING, CONNECTED, CONNECTION_ERROR
 export LOG_NONE, LOG_ERROR, LOG_WARNING, LOG_INFO, LOG_DEBUG, LOG_ALL

@@ -11,8 +11,13 @@ package require copilot::jsonrpc
 
 namespace eval ::copilot::tools {
     variable registry [dict create]
+    # Running tool calls, innermost last: each entry is {invocation <dict> write_ch <channel>}
+    variable invocation_stack [list]
+    # "<session id>/<request id>" -> 1 while the call's handler runs (progress is accepted)
+    variable active_invocations [dict create]
     namespace export define_tool get_tool list_tools invoke_tool \
-                     remove_tool clear_tools tools_to_wire tools_to_wire_json
+                     remove_tool clear_tools tools_to_wire tools_to_wire_json \
+                     current_invocation report_progress
 }
 
 # define_tool name description handler ?parameters? ?idempotent? ?skip_permission?
@@ -127,9 +132,105 @@ proc ::copilot::tools::tools_to_wire_json {} {
         if {[dict exists $tool skip_permission] && [string is true -strict [dict get $tool skip_permission]]} {
             dict set members skipPermission true
         }
+        # Calls arrive as external_tool.requested events answered by this SDK
+        dict set members hasHandler true
         lappend texts [::copilot::jsonrpc::json_object $members]
     }
     return [::copilot::jsonrpc::json_array $texts]
+}
+
+# -- Tool invocation context and progress (experimental) ----------------------
+
+# The invocation of the tool call whose handler is running (innermost when a
+# handler processes nested events), or "" outside a tool handler. The dict has
+# session_id, tool_call_id, tool_name, arguments, and request_id (the runtime's
+# pending external tool request ID).
+proc ::copilot::tools::current_invocation {} {
+    variable invocation_stack
+    if {[llength $invocation_stack] == 0} {
+        return ""
+    }
+    return [dict get [lindex $invocation_stack end] invocation]
+}
+
+# Report progress for a running tool call (session.tools.reportProgress,
+# experimental): the runtime emits a tool.execution_progress session event with
+# the call's toolCallId and the message in progressMessage. Uses the current
+# invocation unless one is given (handlers can keep their invocation dict).
+# Best-effort: delivery failures (including runtimes without the method) are
+# ignored and never fail the tool call, and reports after the handler returned or
+# after the session is gone do nothing.
+proc ::copilot::tools::report_progress {message {invocation ""}} {
+    variable invocation_stack
+    variable active_invocations
+    if {$invocation eq ""} {
+        set invocation [current_invocation]
+    }
+    if {$invocation eq "" || [catch {
+        set key "[dict get $invocation session_id]/[dict get $invocation request_id]"
+    }]} {
+        return
+    }
+    if {![dict exists $active_invocations $key]} {
+        return
+    }
+    set write_ch ""
+    foreach entry $invocation_stack {
+        set inv [dict get $entry invocation]
+        if {"[dict get $inv session_id]/[dict get $inv request_id]" eq $key} {
+            set write_ch [dict get $entry write_ch]
+        }
+    }
+    if {$write_ch eq ""} {
+        return
+    }
+    # The reply is not awaited; a JSON-RPC error reply is ignored.
+    catch {
+        ::copilot::jsonrpc::send_request $write_ch "session.tools.reportProgress" \
+            [::copilot::jsonrpc::json_raw [::copilot::jsonrpc::json_object [dict create \
+                sessionId [::copilot::jsonrpc::json_string [dict get $invocation session_id]] \
+                requestId [::copilot::jsonrpc::json_string [dict get $invocation request_id]] \
+                message   [::copilot::jsonrpc::json_string $message] \
+            ]]]
+    }
+    return
+}
+
+# Internal: mark an invocation running (its progress reports go to write_ch).
+proc ::copilot::tools::_begin_invocation {invocation write_ch} {
+    variable invocation_stack
+    variable active_invocations
+    lappend invocation_stack [dict create invocation $invocation write_ch $write_ch]
+    dict set active_invocations \
+        "[dict get $invocation session_id]/[dict get $invocation request_id]" 1
+}
+
+# Internal: the invocation's handler returned; later reports do nothing.
+proc ::copilot::tools::_end_invocation {invocation} {
+    variable invocation_stack
+    variable active_invocations
+    set key "[dict get $invocation session_id]/[dict get $invocation request_id]"
+    if {[dict exists $active_invocations $key]} {
+        dict unset active_invocations $key
+    }
+    for {set i [expr {[llength $invocation_stack] - 1}]} {$i >= 0} {incr i -1} {
+        set inv [dict get [lindex $invocation_stack $i] invocation]
+        if {"[dict get $inv session_id]/[dict get $inv request_id]" eq $key} {
+            set invocation_stack [lreplace $invocation_stack $i $i]
+            break
+        }
+    }
+}
+
+# Internal: end every running invocation of a session (it was destroyed).
+proc ::copilot::tools::_end_session_invocations {session_id} {
+    variable active_invocations
+    set prefix "$session_id/"
+    foreach key [dict keys $active_invocations] {
+        if {[string equal -length [string length $prefix] $prefix $key]} {
+            dict unset active_invocations $key
+        }
+    }
 }
 
 package provide copilot::tools 2.0.0
