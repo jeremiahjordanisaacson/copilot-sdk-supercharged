@@ -55,7 +55,11 @@ cat("Client started and connected.\n")
 
 # --- Create a session with the tool ------------------------------------------
 
-session <- client$create_session(tools = list(lookup_fact_tool))
+# Custom tools need permission: approve them once.
+session <- client$create_session(
+  tools = list(lookup_fact_tool),
+  on_permission_request = function(request, context) list(kind = "approve-once")
+)
 cat(sprintf("Session created: %s\n\n", session$session_id))
 
 # --- Subscribe to events -----------------------------------------------------

@@ -61,6 +61,130 @@ fn main() {
 }
 ```
 
+## Custom Tools, Permissions, and Other Callbacks (SDK protocol 4)
+
+Under SDK protocol 4 the runtime never sends `tool.call` or `permission.request` requests. Custom tool calls, permission prompts, elicitations, slash commands and MCP OAuth requests arrive as broadcast session events, and the SDK answers each with a session RPC. Handlers run on spawned worker threads (never on the transport's reader thread), so several handlers can run at the same time.
+
+| Event | Handler | Answer |
+|---|---|---|
+| `external_tool.requested` | the tool's `handler` / `invocation_handler` | `session.tools.handlePendingToolCall` |
+| `permission.requested` | `on_permission_request` | `session.permissions.handlePendingPermissionRequest` |
+| `elicitation.requested` | `on_elicitation_request` | `session.ui.handlePendingElicitation` |
+| `command.execute` | `CommandDefinition.handler` | `session.commands.handlePendingCommand` |
+| `mcp.oauth_required` | `on_mcp_auth_request` | `session.mcp.oauth.handlePendingRequest` |
+
+- **Register a permission handler** whenever a session has custom tools. `on_permission_request` sends `permissions.request: true`; without it the runtime denies custom tools that need approval.
+- **Tools** are declared in `tools.definitions` with `hasHandler`. The SDK only answers requests for tools this session registered (another connection may own the others) and ignores duplicates. A handler error answers the call with `error`.
+- **Permission results.** Return a `PermissionResponse`. Set `kind` to a protocol 4 decision: `permission_approve_once`, `permission_approve_for_session`, `permission_approve_for_location` (put `approval` / `locationKey` in `extra`), `permission_reject` (optional `feedback`), `permission_user_not_available`, or `permission_no_result` to leave the request unanswered for another client. When `kind` is empty the legacy `approved` flag decides (`true` approves once, `false` rejects), so `approve_all` and `deny_all` keep working. Legacy kinds are accepted as aliases and mapped on the wire: `approved`, `approve`, and `allow` become `approve-once`; `denied-interactively-by-user`, `denied-by-rules`, `denied-no-approval-rule-and-could-not-request-from-user`, `denied`, and `deny` become `reject`. `PermissionRequest` carries `kind`, `tool_call_id`, `tool_name`, `session_id`, `request_id`, and the raw request (`raw`); the legacy `action`, `resource` and `description` are filled from it. Requests already resolved by a hook never reach the handler.
+- **Still requests.** `userInput.request`, `exitPlanMode.request` (`exit_plan_mode_handler`, sends `requestExitPlanMode`), `hostPolicy.preCheck`, `hooks.invoke`, `gitHubToken.getToken`, `shellAuthentication.*`, `memoryStore.store`, and `network.*` remain server-to-client JSON-RPC requests; each is answered on its own worker thread.
+
+```v
+mut session := client.create_session(copilot.SessionConfig{
+    tools: [encrypt_tool]
+    on_permission_request: fn (req copilot.PermissionRequest) copilot.PermissionResponse {
+        if req.kind == 'custom-tool' && req.tool_name == 'encrypt_string' {
+            return copilot.PermissionResponse{ kind: copilot.permission_approve_once }
+        }
+        return copilot.PermissionResponse{
+            kind: copilot.permission_reject
+            feedback: 'Only encrypt_string is allowed'
+        }
+    }
+    on_elicitation_request: fn (req copilot.ElicitationRequest) !copilot.ElicitationResult {
+        return copilot.ElicitationResult{ action: 'accept', content: '{"name":"Ada"}' }
+    }
+    commands: [
+        copilot.CommandDefinition{
+            name: 'deploy'
+            description: 'Deploy the app'
+            handler: fn (ctx copilot.CommandContext) ! {
+                println('deploying ${ctx.args}') // return an error to report a failure
+            }
+        },
+    ]
+    exit_plan_mode_handler: fn (req copilot.ExitPlanModeRequest) copilot.ExitPlanModeResponse {
+        return copilot.ExitPlanModeResponse{ approved: true, selected_action: req.recommended_action }
+    }
+})!
+```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5. Unless noted, the options default to unset, so existing code is unaffected.
+
+### Tool progress (experimental)
+
+Define a tool with `define_tool_with_invocation` (or set `Tool.invocation_handler`) to receive the `ToolInvocation`. `inv.report_progress(message)` sends `session.tools.reportProgress`, and the runtime emits each message verbatim as the `progressMessage` of a `tool.execution_progress` event (with `toolCallId`). Reporting is best-effort: failures are ignored (runtimes without support, such as CLI 1.0.113, answer method-not-found), and calls made after the handler returned or the session disconnected do nothing. Existing `define_tool` handlers keep working unchanged (string arguments arrive verbatim, other JSON values as raw JSON text). `ToolInvocation` also carries `session_id`, `tool_call_id`, `tool_name`, `request_id`, the raw JSON `arguments`, and `working_directory`. `session.report_tool_progress(request_id, message)` is the raw RPC wrapper; it returns errors.
+
+```v
+encrypt_tool := copilot.define_tool_with_invocation('encrypt_string', 'Encrypts a string', params,
+    fn (inv &copilot.ToolInvocation) !string {
+        inv.report_progress('encrypting')
+        return 'HELLO'
+    })
+```
+
+### MCP tool deferral
+
+`McpServerConfig.defer_tools` works for local (stdio) and remote (http) servers. `copilot.mcp_defer_tools_never` keeps the server's tools in the model's initial tool list even when tool search is enabled; `copilot.mcp_defer_tools_auto` lets the runtime defer them behind tool search. The `deferTools` key is sent only when set; empty uses the runtime default. `mcp_servers` are sent as `mcp.servers`.
+
+```v
+mut servers := map[string]copilot.McpServerConfig{}
+servers['github'] = copilot.McpServerConfig{
+    server_type: .http
+    url: 'https://api.githubcopilot.com/mcp/'
+    defer_tools: copilot.mcp_defer_tools_never
+}
+```
+
+### Extension sources and host extension paths
+
+`extension_sources` (`ExtensionSources` with optional `user`, `project`, and `plugins`) selects extension discovery sources; only the keys you set are sent, so `plugins: false` alone excludes plugin extension processes. `extension_paths` supplies standalone `extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host. It is sent whenever set, including an empty list (on resume, through `ResumeSessionOptions.config`, an empty list removes previously supplied entries); leave it unset (`none`) to omit it. Both are root-level session options. Neither enables extensions nor grants trust, relative paths resolve against the session working directory, warm resumes cannot change source overrides, and both require a supporting runtime.
+
+```v
+config := copilot.SessionConfig{
+    extension_sources: copilot.ExtensionSources{ plugins: false }
+    extension_paths: ['tools/extension.mjs']
+}
+```
+
+### Host policy pre-check (experimental)
+
+`host_policy_pre_check` (`HostPolicyPreCheckOptions` with `policy_revision`, 0 through 2^53 - 1, and `on_request`) is client-side only and never sent in the session payload. After create or resume the SDK calls `session.permissions.getCapabilities`; only when it reports `hostPolicyPreCheck: true` does it send `session.permissions.configure` with `{ enabled: true, policyRevision }`, and errors from these calls fail the create or resume. The runtime then sends `hostPolicy.preCheck` requests. The callback must decide without prompting or side effects: `host_policy_approve` lets the request proceed and `host_policy_defer` hands it to the normal Assisted Permissions flow. Re-supply the option on every resume; unsupported and remote runtimes ignore it. A pre-check for an unknown session, or a session without a callback, gets JSON-RPC error -32600 `Host policy pre-check owner is unavailable`. The two RPCs are public too: `session.get_permission_capabilities()` returns `PermissionsCapabilities`, and `session.configure_permissions(params)` takes `PermissionsConfigureParams` and returns `success`.
+
+```v
+config := copilot.SessionConfig{
+    host_policy_pre_check: copilot.HostPolicyPreCheckOptions{
+        policy_revision: 3
+        on_request: fn (req copilot.HostPolicyPreCheckRequest) !copilot.HostPolicyPreCheckResult {
+            return copilot.HostPolicyPreCheckResult{
+                decision: copilot.host_policy_defer
+                policy_revision: req.policy_revision
+            }
+        }
+    }
+}
+```
+
+### Runtime command catalog (experimental)
+
+`client.list_commands(request)` calls the server-scoped `commands.list` and returns a `CommandList` of `SlashCommandInfo` (`name`, `description`, `kind`, `allow_during_agent_execution`, `aliases`, `input`, and more). Set `RuntimeCommandCatalogRequest.include_unavailable` to include commands that are unavailable before a session exists; `forge_agent_enabled` shows Forge chronicle choices. Unset fields are not sent. This is not the session-scoped `session.commands.list`.
+
+```v
+catalog := client.list_commands(copilot.RuntimeCommandCatalogRequest{ include_unavailable: true })!
+for command in catalog.commands {
+    println('/${command.name} (${command.kind}): ${command.description}')
+}
+```
+
+### Context board consolidation prompt (experimental)
+
+`client.get_context_board_consolidation_prompt()` returns the runtime-owned instructions (`contextBoard.getConsolidationPrompt`) for an agent that consolidates a session context board.
+
+### Event `occurredAt`
+
+`SessionEvent.occurred_at` (ISO 8601, `''` when not sent) is parsed from the event's `occurredAt`. For copies of events recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was recorded and `occurred_at` is when the event originally happened.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call server-scoped RPCs that require **Copilot CLI 1.0.116 or newer**; older CLIs answer with a JSON-RPC method-not-found error, returned as `RpcError` like any other RPC error.
@@ -319,7 +443,7 @@ client.create_session(copilot.SessionConfig{}) or {
 
 - The runtime-supervised AHP host (`startAhpHost`, the `ahp.*` / `host.*` RPC families) is not implemented: it is an experimental upstream surface that depends on the runtime's in-process hosting library.
 - In-process native runtime hosting is not the default connection. The SDK keeps spawning the Copilot CLI over stdio (or connecting over TCP with `cli_url`).
-- Server requests are answered synchronously on the reader thread, so `shellAuthentication.cancel` cannot interrupt a handler that is already running; the cancellation is acknowledged. Handlers must not call back into the SDK synchronously.
+- Server requests are answered on worker threads, one per request, so handlers may call back into the SDK; `shellAuthentication.cancel` still cannot interrupt a handler that is already running (its answer is sent when it returns), so the cancellation is only acknowledged.
 - Protocol 4 session limits accept only `max_ai_credits`; `SessionLimitsConfig.max_requests` and `max_tokens` are not sent. Only `enabled` of `MemoryConfiguration` is sent.
 - The `connect` handshake is only sent when `client_info` is set; otherwise the SDK uses `ping`.
 
@@ -332,7 +456,7 @@ Your V App
 CopilotClient  (client.v)
     |-- spawns or connects to CLI process
     |-- connect/ping handshake, SDK protocol 4 check
-    |-- Dispatcher answers server requests on the reader thread
+    |-- Dispatcher answers server requests on worker threads
     |
     v
 RpcTransport   (jsonrpc.v)
@@ -343,7 +467,7 @@ RpcTransport   (jsonrpc.v)
     v
 CopilotSession (session.v)
     |-- receives session.event notifications from the client
-    |-- tool call dispatch
+    |-- answers external_tool / permission / elicitation / command events
     |-- streaming deltas
 ```
 
@@ -390,6 +514,10 @@ client.mcp_secrets_delete_server(server_name, config_dir)!
 grant := client.extension_approvals_grant(session_id, request_id)!
 listed := client.extension_approvals_list(session_id)!
 revoked := client.extension_approvals_revoke(extension_name, installation_key, session_id)!
+
+// Runtime command catalog and context board prompt (experimental)
+catalog := client.list_commands(copilot.RuntimeCommandCatalogRequest{ include_unavailable: true })!
+prompt := client.get_context_board_consolidation_prompt()!
 ```
 
 ### CopilotSession
@@ -403,7 +531,12 @@ defer { unsub() }
 session.send(copilot.SendOptions{ prompt: 'Hello' })!
 result := session.send_and_wait(opts, 30_000)!
 
-// Cleanup
+// Permissions and tool progress (experimental)
+caps := session.get_permission_capabilities()!
+ok := session.configure_permissions(copilot.PermissionsConfigureParams{ approve_all_read_permission_requests: true })!
+session.report_tool_progress(request_id, 'working')! // raw; prefer ToolInvocation.report_progress
+
+// Cleanup (session.detach; the session can be resumed later)
 session.disconnect()!
 ```
 
@@ -423,7 +556,17 @@ tool := copilot.define_tool('get_weather', 'Get weather', params,
         return '{"temp":"72F","city":"${city}"}'
     }
 )
+
+// With the full invocation (ids, raw JSON arguments, report_progress)
+progress_tool := copilot.define_tool_with_invocation('get_weather', 'Get weather', params,
+    fn (inv &copilot.ToolInvocation) !string {
+        inv.report_progress('looking up the forecast')
+        return '{"temp":"72F"}'
+    }
+)
 ```
+
+Custom tools ask for permission first, so set `on_permission_request` on the session (see above).
 
 ## Recent Features (v2.4–v2.5)
 
@@ -512,6 +655,8 @@ session.send(copilot.SendOptions{
 cd vlang
 v test src/
 ```
+
+The unit tests drive the protocol 4 event path (custom tools, permissions, elicitations, commands, MCP OAuth, tool progress, host policy pre-check, extension options, `commands.list`, `occurredAt`) against a scripted runtime. The real-CLI conformance client lives in [`conformance/`](conformance/README.md).
 
 ## Running the Example
 

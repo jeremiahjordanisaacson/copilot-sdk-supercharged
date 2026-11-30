@@ -28,12 +28,29 @@ typedef NS_ENUM(NSInteger, CPToolResultType) {
 
 #pragma mark - Permission Types
 
-/// Permission decision kind.
+/// Permission decision kind returned by a `CPPermissionHandler`.
+///
+/// SDK protocol 4 answers permission prompts with `approve-once`, `approve-for-session`,
+/// `reject`, or `user-not-available`. The original values stay supported and are mapped on
+/// the wire: `CPPermissionKindApproved` is sent as `approve-once` and every denied kind as
+/// `reject` (the runtime fails the tool for the legacy denial kinds).
 typedef NS_ENUM(NSInteger, CPPermissionKind) {
+    /// Approve this request once (`approve-once`).
     CPPermissionKindApproved = 0,
+    /// Legacy denial, sent as `reject`.
     CPPermissionKindDeniedByRules,
+    /// Legacy denial, sent as `reject`.
     CPPermissionKindDeniedNoRule,
+    /// Legacy denial, sent as `reject`.
     CPPermissionKindDeniedByUser,
+    /// Approve and remember for the rest of the session (`approve-for-session`).
+    CPPermissionKindApproveForSession,
+    /// Reject the request (`reject`).
+    CPPermissionKindReject,
+    /// No user is available to decide (`user-not-available`).
+    CPPermissionKindUserNotAvailable,
+    /// Leave the request unanswered, for example so another client answers it (`no-result`).
+    CPPermissionKindNoResult,
 };
 
 #pragma mark - Tool Invocation
@@ -45,11 +62,30 @@ typedef NS_ENUM(NSInteger, CPPermissionKind) {
 @property (nonatomic, copy, readonly) NSString *toolCallId;
 @property (nonatomic, copy, readonly) NSString *toolName;
 @property (nonatomic, copy, readonly, nullable) NSDictionary<NSString *, id> *arguments;
+/// Runtime request id of this call (the `requestId` of the `external_tool.requested` event),
+/// the key `session.tools.handlePendingToolCall` answers. Nil for invocations created outside
+/// the SDK. Experimental.
+@property (nonatomic, copy, readonly, nullable) NSString *requestId;
 
 - (instancetype)initWithSessionId:(NSString *)sessionId
                        toolCallId:(NSString *)toolCallId
                          toolName:(NSString *)toolName
                         arguments:(nullable NSDictionary<NSString *, id> *)arguments;
+
+/// Reports progress for this call while its handler runs (`session.tools.reportProgress`).
+/// The runtime emits a `tool.execution_progress` session event with this call's `toolCallId`
+/// and `message` verbatim (`progressMessage`). Experimental.
+///
+/// Best effort and fire-and-forget: delivery failures (including runtimes without the method)
+/// are ignored and never fail the tool call. After the handler calls its completion, after
+/// the session is detached or the client stops, and for invocations created outside the
+/// SDK, this does nothing.
+- (void)reportProgress:(NSString *)message;
+
+/// Like `-reportProgress:`, then runs `completion` (on a global queue, never with an error)
+/// once the runtime has answered the report, the report failed, or nothing was sent. Call the
+/// tool handler's completion from it so that the report reaches the runtime before the result.
+- (void)reportProgress:(NSString *)message completion:(nullable void (^)(void))completion;
 
 @end
 
@@ -78,14 +114,20 @@ typedef void (^CPToolHandler)(CPToolInvocation *invocation,
 
 #pragma mark - Permission Handler
 
-/// Block type for permission request handlers.
+/// Block type for permission request handlers. `request` is the `permissionRequest` object of
+/// the `permission.requested` event (`kind`, for example `custom-tool`, `read`, `write`,
+/// `shell`, `url`, or `mcp`, plus kind-specific fields). Use `CPPermissionRequestHandler`
+/// (`CPSessionConfig.onPermissionRequest`) for the request id and `reject` feedback.
 typedef void (^CPPermissionHandler)(NSDictionary<NSString *, id> *request,
                                     NSString *sessionId,
                                     void (^completion)(CPPermissionKind kind));
 
 #pragma mark - Elicitation Handler
 
-/// Block type for elicitation request handlers.
+/// Block type for elicitation request handlers. `request` is the data of the
+/// `elicitation.requested` event (`requestId`, `message`, `requestedSchema`, `mode`,
+/// `elicitationSource`, `url`, `_meta`). Complete with `{action: "accept" | "decline" |
+/// "cancel", content?, _meta?}`; a nil result or a missing `action` answers `cancel`.
 typedef void (^CPElicitationHandler)(NSDictionary<NSString *, id> *request,
                                      NSString *sessionId,
                                      void (^completion)(NSDictionary<NSString *, id> *result));
@@ -902,6 +944,148 @@ typedef void (^CPNetworkAuthenticateBasicHandler)(CPNetworkBasicAuthRequest *req
 - (instancetype)initWithDictionary:(NSDictionary<NSString *, id> *)dict;
 @end
 
+#pragma mark - v3.2.0 Types (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5 parity)
+
+/// Key of an MCP server configuration dictionary (`CPSessionConfig.mcpServers` values, local
+/// and remote servers alike) that controls whether the server's tools may be deferred behind
+/// tool search (`deferTools`): `CPToolDeferNever` keeps them in the model's initial tool list
+/// even when tool search is enabled, `CPToolDeferAuto` lets the runtime defer them, and
+/// leaving it out uses the runtime default.
+FOUNDATION_EXPORT NSString * const CPMcpServerDeferToolsKey;
+
+/// Session event carrying tool progress (`data.toolCallId`, `data.progressMessage`).
+FOUNDATION_EXPORT NSString * const CPEventTypeToolExecutionProgress;
+
+/// Host policy pre-check decisions (`CPHostPolicyPreCheckResult.decision`).
+FOUNDATION_EXPORT NSString * const CPHostPolicyPreCheckDecisionApprove;
+FOUNDATION_EXPORT NSString * const CPHostPolicyPreCheckDecisionDefer;
+
+/// A permission prompt (`permission.requested`) passed to a `CPPermissionRequestHandler`.
+@interface CPPermissionRequest : NSObject
+/// Session that received the prompt.
+@property (nonatomic, copy, readonly) NSString *sessionId;
+/// Runtime id of the pending request.
+@property (nonatomic, copy, readonly) NSString *requestId;
+/// The request kind, for example `custom-tool`, `read`, `write`, `shell`, `url`, or `mcp`.
+@property (nonatomic, copy, readonly) NSString *kind;
+/// Tool call that needs the permission, when sent.
+@property (nonatomic, copy, readonly, nullable) NSString *toolCallId;
+/// The full `permissionRequest` object, including kind-specific fields.
+@property (nonatomic, copy, readonly) NSDictionary<NSString *, id> *permissionRequest;
+/// The user-facing gate (`promptRequest`), when sent.
+@property (nonatomic, copy, readonly, nullable) NSDictionary<NSString *, id> *promptRequest;
+/// Agent mode captured for the request, when sent.
+@property (nonatomic, copy, readonly, nullable) NSString *agentMode;
+/// Permission mode of the session, when sent.
+@property (nonatomic, copy, readonly, nullable) NSString *permissionMode;
+/// Session that owns the request (differs for sub-agent requests), when sent.
+@property (nonatomic, copy, readonly, nullable) NSString *ownerSessionId;
+/// Tool call id inside a program tool run, when sent.
+@property (nonatomic, copy, readonly, nullable) NSString *programToolCallId;
+/// Assisted-approval assessment, when sent.
+@property (nonatomic, copy, readonly, nullable) NSDictionary<NSString *, id> *assistedApprovalAssessment;
+/// Creates a request from the data of a `permission.requested` event.
+- (instancetype)initWithSessionId:(NSString *)sessionId eventData:(NSDictionary<NSString *, id> *)data;
+@end
+
+/// An SDK protocol 4 permission decision for `CPPermissionRequestHandler`.
+@interface CPPermissionDecision : NSObject
+/// `approve-once`, `approve-for-session`, `reject`, `user-not-available`, or `no-result`.
+@property (nonatomic, copy, readonly) NSString *kind;
+/// Explanation sent with a `reject` decision; feedback is shown to the model.
+@property (nonatomic, copy, readonly, nullable) NSString *feedback;
++ (instancetype)approveOnce;
++ (instancetype)approveForSession;
++ (instancetype)reject;
++ (instancetype)rejectWithFeedback:(nullable NSString *)feedback;
++ (instancetype)userNotAvailable;
+/// Leaves the request unanswered (for example so another client answers it).
++ (instancetype)noResult;
+@end
+
+/// Answers permission prompts with a protocol 4 decision. A nil decision answers
+/// `user-not-available`.
+typedef void (^CPPermissionRequestHandler)(CPPermissionRequest *request,
+                                           void (^completion)(CPPermissionDecision * _Nullable decision));
+
+/// Extension discovery sources (`CPSessionConfig.extensionSources`, `extensionSources`). Only
+/// the set keys are sent; for example `plugins = @NO` excludes plugin extension processes.
+/// Selecting sources does not enable extensions or grant trust.
+@interface CPExtensionSources : NSObject
+@property (nonatomic, copy, nullable) NSNumber *user;
+@property (nonatomic, copy, nullable) NSNumber *project;
+@property (nonatomic, copy, nullable) NSNumber *plugins;
+- (NSDictionary<NSString *, id> *)toDictionary;
+@end
+
+/// A `hostPolicy.preCheck` request: one permission request the runtime asks the host to
+/// settle by policy, without prompting, before the Assisted Permissions judge runs.
+@interface CPHostPolicyPreCheckRequest : NSObject
+@property (nonatomic, copy, readonly) NSString *sessionId;
+@property (nonatomic, copy, readonly) NSString *requestId;
+/// Same shape as `permission.requested` `permissionRequest`.
+@property (nonatomic, strong, readonly, nullable) id permissionRequest;
+/// Same shape as `permission.requested` `promptRequest`.
+@property (nonatomic, strong, readonly, nullable) id promptRequest;
+@property (nonatomic, copy, readonly, nullable) NSString *agentMode;
+/// Live host policy revision whose decision the runtime accepts.
+@property (nonatomic, assign, readonly) int64_t policyRevision;
+- (instancetype)initWithDictionary:(NSDictionary<NSString *, id> *)dict;
+@end
+
+/// Answer of a host policy pre-check.
+@interface CPHostPolicyPreCheckResult : NSObject
+/// `CPHostPolicyPreCheckDecisionApprove` or `CPHostPolicyPreCheckDecisionDefer`.
+@property (nonatomic, copy) NSString *decision;
+/// The policy revision used to decide.
+@property (nonatomic, assign) int64_t policyRevision;
++ (instancetype)resultWithDecision:(NSString *)decision policyRevision:(int64_t)policyRevision;
+- (NSDictionary<NSString *, id> *)toDictionary;
+@end
+
+/// Decides a `hostPolicy.preCheck` request without prompting and without side effects.
+/// Complete with a result, or with an error to fail the request.
+typedef void (^CPHostPolicyPreCheckHandler)(CPHostPolicyPreCheckRequest *request,
+                                            void (^completion)(CPHostPolicyPreCheckResult * _Nullable result,
+                                                               NSError * _Nullable error));
+
+/// Host policy pre-check (`CPSessionConfig.hostPolicyPreCheck`). After create or resume the
+/// client calls `session.permissions.getCapabilities` and, only when the runtime reports
+/// `hostPolicyPreCheck: true`, declares the callback with `session.permissions.configure`.
+/// `approve` lets the request proceed, `defer` hands it to the normal Assisted Permissions
+/// flow. Re-supply it on resume; unsupported and remote runtimes ignore it. Experimental.
+@interface CPHostPolicyPreCheckOptions : NSObject
+/// Host policy revision, from 0 through 2^53 - 1.
+@property (nonatomic, assign) int64_t policyRevision;
+@property (nonatomic, copy, nullable) CPHostPolicyPreCheckHandler onRequest;
+@end
+
+/// Result of `-[CPCopilotSession getPermissionCapabilitiesWithCompletion:]`.
+@interface CPPermissionsCapabilities : NSObject
+@property (nonatomic, assign, readonly) BOOL assistedApproval;
+@property (nonatomic, assign, readonly) BOOL bypassPermissions;
+/// `@YES` when the session supports `hostPolicy.preCheck`; nil when not reported.
+@property (nonatomic, strong, readonly, nullable) NSNumber *hostPolicyPreCheck;
+- (instancetype)initWithDictionary:(NSDictionary<NSString *, id> *)dict;
+@end
+
+/// Context of a slash command run (`command.execute`).
+@interface CPCommandContext : NSObject
+@property (nonatomic, copy, readonly) NSString *sessionId;
+/// The full command text, for example `/deploy production`.
+@property (nonatomic, copy, readonly) NSString *command;
+/// Command name without the leading slash.
+@property (nonatomic, copy, readonly) NSString *commandName;
+/// Argument text after the command name.
+@property (nonatomic, copy, readonly) NSString *args;
+- (instancetype)initWithSessionId:(NSString *)sessionId eventData:(NSDictionary<NSString *, id> *)data;
+@end
+
+/// Runs a slash command registered with `CPDefineCommand`. Complete with nil on success or
+/// an error whose description is reported to the runtime.
+typedef void (^CPCommandHandler)(CPCommandContext *context,
+                                 void (^completion)(NSError * _Nullable error));
+
 #pragma mark - Session Event
 
 /// An event received from the session.
@@ -913,12 +1097,18 @@ typedef void (^CPNetworkAuthenticateBasicHandler)(CPNetworkBasicAuthRequest *req
 @property (nonatomic, copy, readonly, nullable) NSString *parentId;
 @property (nonatomic, copy, readonly, nullable) NSString *agentId;
 @property (nonatomic, readonly) BOOL ephemeral;
+/// When the event originally happened (ISO 8601), if the runtime sent `occurredAt`. Copies of
+/// events recorded later (for example a sub-agent's event forwarded to its parent) carry the
+/// copy's recording time in `timestamp` and the original time here.
+@property (nonatomic, copy, readonly, nullable) NSString *occurredAt;
 @property (nonatomic, copy, readonly, nullable) NSDictionary<NSString *, id> *rawData;
 @property (nonatomic, copy, readonly, nullable) NSString *content;
 @property (nonatomic, copy, readonly, nullable) NSString *deltaContent;
 @property (nonatomic, copy, readonly, nullable) NSString *message;
 @property (nonatomic, copy, readonly, nullable) NSString *toolName;
 @property (nonatomic, copy, readonly, nullable) NSString *toolCallId;
+/// `data.progressMessage` of a `tool.execution_progress` event (`CPEventTypeToolExecutionProgress`).
+@property (nonatomic, copy, readonly, nullable) NSString *progressMessage;
 /// Parsed data of a `tool.shell_output` event (`CPEventTypeToolShellOutput`), otherwise nil.
 @property (nonatomic, strong, readonly, nullable) CPToolShellOutputData *shellOutput;
 
@@ -1026,9 +1216,13 @@ typedef NS_ENUM(NSInteger, CPAttachmentType) {
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, id> *modelCapabilities;
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, id> *requestHeaders;
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, id> *mcpServers;
+/// Slash commands, each `{name, description?}` and usually created with `CPDefineCommand`
+/// (which adds the handler). Sent as `interaction.commands`; `command.execute` events run
+/// the matching handler.
 @property (nonatomic, copy, nullable) NSArray<NSDictionary<NSString *, id> *> *commands;
 @property (nonatomic, copy, nullable) NSString *responseFormat;
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, id> *imageOptions;
+/// Answers `elicitation.requested` events; setting it sends `interaction.requestElicitation`.
 @property (nonatomic, copy, nullable) CPElicitationHandler elicitationHandler;
 @property (nonatomic, copy, nullable) CPExitPlanModeHandler exitPlanModeHandler;
 @property (nonatomic, assign) BOOL enableSessionTelemetry;
@@ -1148,6 +1342,23 @@ typedef NS_ENUM(NSInteger, CPAttachmentType) {
 /// ask_user tool (`requestUserInput`). The request carries `imageAttachmentConstraints` when
 /// the answer may include image `attachments`.
 @property (nonatomic, copy, nullable) CPUserInputHandler userInputHandler;
+
+// --- v3.2.0 session options (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5 parity) ---
+/// Answers permission prompts (`permission.requested`) with a protocol 4 decision, with the
+/// request id and optional `reject` feedback. Takes precedence over `permissionHandler`.
+/// Setting either sends `permissions.request: true`.
+@property (nonatomic, copy, nullable) CPPermissionRequestHandler onPermissionRequest;
+/// Extension discovery sources (`extensionSources`); only the set keys are sent. Warm resumes
+/// cannot change source overrides. Requires a supporting runtime.
+@property (nonatomic, strong, nullable) CPExtensionSources *extensionSources;
+/// Standalone `extension.mjs`, `extension.cjs` or `extension.js` modules supplied and trusted
+/// by the host (`extensionPaths`). Sent whenever set, including an empty array (on resume an
+/// empty array removes previously supplied entries); nil sends nothing. Relative paths
+/// resolve against the session working directory. Requires a supporting runtime.
+@property (nonatomic, copy, nullable) NSArray<NSString *> *extensionPaths;
+/// Non-prompting host policy callback (`hostPolicy.preCheck`); never sent in the
+/// `session.create` / `session.resume` payload. Experimental.
+@property (nonatomic, strong, nullable) CPHostPolicyPreCheckOptions *hostPolicyPreCheck;
 
 - (NSDictionary<NSString *, id> *)toDictionary;
 

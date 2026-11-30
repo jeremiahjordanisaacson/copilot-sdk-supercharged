@@ -15,7 +15,9 @@ use tokio::sync::Mutex;
 
 use crate::jsonrpc::{JsonRpcClient, NotificationHandler, RequestHandler};
 use crate::sdk_protocol_version::get_sdk_protocol_version;
-use crate::session::{CopilotSession, GitHubTokenRegistration, GitHubTokenRegistry};
+use crate::session::{
+    host_policy_owner_unavailable, CopilotSession, GitHubTokenRegistration, GitHubTokenRegistry,
+};
 use crate::types::*;
 use crate::CopilotError;
 
@@ -46,6 +48,11 @@ fn insert_capi_options(
     }
 }
 
+/// Time allowed for the startup handshake (`connect`, `ping`) and for `session.create` /
+/// `session.resume`: a CLI's first start can take well over the default request timeout while
+/// it unpacks its runtime. A CLI that exits fails these requests at once.
+const STARTUP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Sets a flat capability flag (for example `requestShellAuthentication`) on the params.
 fn insert_flag(params: &mut Value, key: &str) {
     if let Some(obj) = params.as_object_mut() {
@@ -58,12 +65,20 @@ struct SessionCallbacks {
     shell_authentication: Option<ShellAuthenticationHandlerFn>,
     user_input_image: Option<UserInputImageHandlerFn>,
     memory_store: Option<MemoryStoreHandlerFn>,
+    permission: Option<PermissionRequestHandlerFn>,
+    tools: Vec<(String, ToolHandlerFn)>,
+    commands: Option<Vec<CommandDefinition>>,
+    elicitation: Option<ElicitationHandlerFn>,
+    mcp_auth: Option<McpAuthHandlerFn>,
+    host_policy_pre_check: Option<HostPolicyPreCheckOptions>,
 }
 
 impl SessionCallbacks {
     /// Adds the capability flags that tell the runtime which callbacks are registered
     /// (`interaction.requestShellAuthentication`, `interaction.requestUserInput`,
-    /// `state.hasMemoryStore`).
+    /// `state.hasMemoryStore`, `permissions.request`, `interaction.requestElicitation`),
+    /// the command declarations (`interaction.commands`), and `hasHandler: true` on the
+    /// tools declared with a handler.
     fn declare(&self, params: &mut Value) {
         if self.shell_authentication.is_some() {
             insert_flag(params, "requestShellAuthentication");
@@ -74,7 +89,118 @@ impl SessionCallbacks {
         if self.memory_store.is_some() {
             insert_flag(params, "hasMemoryStore");
         }
+        if self.permission.is_some() {
+            insert_flag(params, "requestPermission");
+        }
+        if self.elicitation.is_some() {
+            insert_flag(params, "requestElicitation");
+        }
+        if let (Some(commands), Some(obj)) = (&self.commands, params.as_object_mut()) {
+            let declared = commands
+                .iter()
+                .map(|command| {
+                    serde_json::json!({
+                        "name": command.name,
+                        "description": command.description.clone().unwrap_or_default(),
+                    })
+                })
+                .collect();
+            obj.insert("commands".to_string(), Value::Array(declared));
+        }
+        if let Some(Value::Array(tools)) = params.get_mut("tools") {
+            for tool in tools.iter_mut() {
+                let has_handler = tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| self.tools.iter().any(|(n, _)| n == name));
+                if let (true, Some(tool)) = (has_handler, tool.as_object_mut()) {
+                    tool.insert("hasHandler".to_string(), Value::Bool(true));
+                }
+            }
+        }
     }
+
+    /// Installs the callbacks on the session.
+    async fn install(&self, session: &CopilotSession) {
+        if let Some(handler) = &self.shell_authentication {
+            session.set_shell_authentication_handler(handler.clone()).await;
+        }
+        if let Some(handler) = &self.user_input_image {
+            session.set_user_input_image_handler(handler.clone()).await;
+        }
+        if let Some(store) = &self.memory_store {
+            session.set_memory_store(store.clone()).await;
+        }
+        if let Some(handler) = &self.permission {
+            session.register_permission_handler(handler.0.clone()).await;
+        }
+        for (name, handler) in &self.tools {
+            session.register_tool(name, handler.0.clone()).await;
+        }
+        if let Some(commands) = &self.commands {
+            session.set_command_handlers(commands);
+        }
+        if let Some(handler) = &self.elicitation {
+            session.set_elicitation_handler(handler.clone());
+        }
+        if let Some(handler) = &self.mcp_auth {
+            session.set_mcp_auth_handler(handler.clone());
+        }
+        if let Some(options) = &self.host_policy_pre_check {
+            session.set_host_policy_pre_check(options.on_request.clone());
+        }
+    }
+}
+
+/// Tool handlers declared inline on the session config's tool definitions.
+fn inline_tool_handlers(tools: Option<&Vec<ToolDefinition>>) -> Vec<(String, ToolHandlerFn)> {
+    tools
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| Some((tool.name.clone(), tool.handler.clone()?)))
+        .collect()
+}
+
+/// Merges `mcp_server_options` (for example `deferTools`) into the matching `mcpServers`
+/// entries of the flat payload. Options for servers that are not configured are ignored.
+fn apply_mcp_server_options(params: &mut Value, options: Option<&HashMap<String, McpServerOptions>>) {
+    let Some(options) = options else {
+        return;
+    };
+    let Some(servers) = params.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (name, server_options) in options {
+        let (Some(Value::Object(server)), Ok(Value::Object(extra))) =
+            (servers.get_mut(name), serde_json::to_value(server_options))
+        else {
+            continue;
+        };
+        server.extend(extra);
+    }
+}
+
+/// Resolves the CLI to spawn: the explicit `cli_path` wins, then `COPILOT_CLI_PATH` from the
+/// configured environment (`env`), then from the process environment.
+fn resolve_cli_path(
+    cli_path: Option<&str>,
+    env: Option<&HashMap<String, String>>,
+    process_cli_path: Option<String>,
+) -> Result<String, CopilotError> {
+    let configured = env.and_then(|env| env.get("COPILOT_CLI_PATH").cloned());
+    cli_path
+        .map(str::to_string)
+        .into_iter()
+        .chain(configured)
+        .chain(process_cli_path)
+        .find(|path| !path.trim().is_empty())
+        .ok_or_else(|| {
+            CopilotError::Configuration(
+                "cli_path is required: set CopilotClientOptions::cli_path or the \
+                 COPILOT_CLI_PATH environment variable"
+                    .to_string(),
+            )
+        })
 }
 
 // ============================================================================
@@ -669,6 +795,9 @@ impl CopilotClient {
 
         {
             let mut sessions = self.sessions.lock().await;
+            for session in sessions.values() {
+                session.mark_disconnected();
+            }
             sessions.clear();
         }
 
@@ -717,6 +846,9 @@ impl CopilotClient {
         // Clear sessions immediately
         {
             let mut sessions = self.sessions.lock().await;
+            for session in sessions.values() {
+                session.mark_disconnected();
+            }
             sessions.clear();
         }
 
@@ -790,8 +922,15 @@ impl CopilotClient {
             shell_authentication: config.on_shell_authentication_request.clone(),
             user_input_image: config.on_user_input_request_with_images.clone(),
             memory_store: config.store_memory.clone(),
+            permission: config.on_permission_request.clone(),
+            tools: inline_tool_handlers(config.tools.as_ref()),
+            commands: config.commands.clone(),
+            elicitation: config.on_elicitation_request.clone(),
+            mcp_auth: config.on_mcp_auth_request.clone(),
+            host_policy_pre_check: config.host_policy_pre_check.clone(),
         };
         callbacks.declare(&mut params);
+        apply_mcp_server_options(&mut params, config.mcp_server_options.as_ref());
 
         let registration_id = self
             .register_github_token_provider(
@@ -802,8 +941,15 @@ impl CopilotClient {
             .await;
 
         let params = self.finalize_session_params(params, false);
-        self.open_session(rpc, "session.create", params, registration_id, callbacks)
-            .await
+        self.open_session(
+            rpc,
+            "session.create",
+            params,
+            registration_id,
+            callbacks,
+            config.session_id.clone(),
+        )
+        .await
     }
 
     /// Resumes an existing conversation session by its ID.
@@ -834,8 +980,15 @@ impl CopilotClient {
             shell_authentication: config.on_shell_authentication_request.clone(),
             user_input_image: config.on_user_input_request_with_images.clone(),
             memory_store: config.store_memory.clone(),
+            permission: config.on_permission_request.clone(),
+            tools: inline_tool_handlers(config.tools.as_ref()),
+            commands: config.commands.clone(),
+            elicitation: config.on_elicitation_request.clone(),
+            mcp_auth: config.on_mcp_auth_request.clone(),
+            host_policy_pre_check: config.host_policy_pre_check.clone(),
         };
         callbacks.declare(&mut params);
+        apply_mcp_server_options(&mut params, config.mcp_server_options.as_ref());
 
         let registration_id = self
             .register_github_token_provider(
@@ -846,8 +999,15 @@ impl CopilotClient {
             .await;
 
         let params = self.finalize_session_params(params, true);
-        self.open_session(rpc, "session.resume", params, registration_id, callbacks)
-            .await
+        self.open_session(
+            rpc,
+            "session.resume",
+            params,
+            registration_id,
+            callbacks,
+            Some(config.session_id.clone()),
+        )
+        .await
     }
 
     /// Returns the client mode (`CodingAgent` or `Empty`).
@@ -880,6 +1040,8 @@ impl CopilotClient {
 
     /// Sends `session.create` / `session.resume` and tracks the resulting session.
     ///
+    /// When the session ID is known up front, the session and its callbacks are registered
+    /// before the request, so events and callbacks that arrive while it opens are routed.
     /// A GitHub token provider registration is dropped if the request fails, and
     /// otherwise bound to the returned session (which removes it on destroy).
     /// A failed request keeps the JSON-RPC error data, so a refusing managed-settings
@@ -891,24 +1053,45 @@ impl CopilotClient {
         params: Value,
         github_token_registration: Option<String>,
         callbacks: SessionCallbacks,
+        requested_session_id: Option<String>,
     ) -> Result<Arc<CopilotSession>, CopilotError> {
-        let opened = rpc.request(method, params, None).await.and_then(|response| {
-            let session_id = response
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    CopilotError::Protocol("Missing sessionId in response".to_string())
-                })?
-                .to_string();
-            let workspace_path = response
-                .get("workspacePath")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            Ok((session_id, workspace_path))
-        });
+        let pre_registered = match requested_session_id {
+            Some(session_id) => {
+                let session = Arc::new(CopilotSession::new(session_id.clone(), rpc.clone(), None));
+                callbacks.install(&session).await;
+                let mut sessions = self.sessions.lock().await;
+                // A session that is already open keeps its events until the resume settles.
+                sessions
+                    .entry(session_id)
+                    .or_insert_with(|| Arc::clone(&session));
+                Some(session)
+            }
+            None => None,
+        };
+
+        let opened = rpc
+            .request(method, params, Some(STARTUP_REQUEST_TIMEOUT))
+            .await
+            .and_then(|response| {
+                let session_id = response
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        CopilotError::Protocol("Missing sessionId in response".to_string())
+                    })?
+                    .to_string();
+                let workspace_path = response
+                    .get("workspacePath")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                Ok((session_id, workspace_path))
+            });
         let (session_id, workspace_path) = match opened {
             Ok(opened) => opened,
             Err(e) => {
+                if let Some(session) = &pre_registered {
+                    self.forget_session(session).await;
+                }
                 if let Some(registration_id) = github_token_registration {
                     let mut providers = self.github_token_providers.lock().await;
                     providers.remove(&registration_id);
@@ -917,20 +1100,18 @@ impl CopilotClient {
             }
         };
 
-        let session = Arc::new(CopilotSession::new(
-            session_id.clone(),
-            rpc.clone(),
-            workspace_path,
-        ));
-        if let Some(handler) = callbacks.shell_authentication {
-            session.set_shell_authentication_handler(handler).await;
-        }
-        if let Some(handler) = callbacks.user_input_image {
-            session.set_user_input_image_handler(handler).await;
-        }
-        if let Some(store) = callbacks.memory_store {
-            session.set_memory_store(store).await;
-        }
+        let session = match pre_registered {
+            Some(session) if session.session_id() == session_id => session,
+            other => {
+                if let Some(stale) = other {
+                    self.forget_session(&stale).await;
+                }
+                let session = Arc::new(CopilotSession::new(session_id.clone(), rpc.clone(), None));
+                callbacks.install(&session).await;
+                session
+            }
+        };
+        session.set_workspace_path(workspace_path);
 
         if let Some(registration_id) = github_token_registration {
             {
@@ -952,7 +1133,69 @@ impl CopilotClient {
             sessions.insert(session_id, Arc::clone(&session));
         }
 
+        if let Err(e) = self.configure_opened_session(&rpc, &session, &callbacks).await {
+            self.forget_session(&session).await;
+            return Err(e);
+        }
+
         Ok(session)
+    }
+
+    /// Runs the follow-up RPCs a freshly opened session needs: the host policy pre-check
+    /// declaration (`session.permissions.getCapabilities`, then
+    /// `session.permissions.configure` only when the runtime reports
+    /// `hostPolicyPreCheck: true`) and the interest in `mcp.oauth_required` events.
+    async fn configure_opened_session(
+        &self,
+        rpc: &Arc<JsonRpcClient>,
+        session: &Arc<CopilotSession>,
+        callbacks: &SessionCallbacks,
+    ) -> Result<(), CopilotError> {
+        if let Some(options) = &callbacks.host_policy_pre_check {
+            let capabilities = session.get_permission_capabilities().await?;
+            if capabilities.host_policy_pre_check == Some(true) {
+                session
+                    .configure_permissions(PermissionsConfigureParams {
+                        host_policy_pre_check: Some(PermissionsConfigureHostPolicyPreCheck {
+                            enabled: true,
+                            policy_revision: options.policy_revision,
+                        }),
+                        ..Default::default()
+                    })
+                    .await?;
+            }
+        }
+        if callbacks.mcp_auth.is_some() {
+            let params = serde_json::json!({
+                "sessionId": session.session_id(),
+                "eventType": event_types::MCP_OAUTH_REQUIRED,
+            });
+            match rpc
+                .request("session.eventLog.registerInterest", params, None)
+                .await
+            {
+                // Older runtimes deliver the event without registration.
+                Ok(_) | Err(CopilotError::JsonRpc { code: -32601, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops routing to a session that failed to open (unless a later create or resume
+    /// replaced it) and releases its callbacks and GitHub token provider registration.
+    async fn forget_session(&self, session: &Arc<CopilotSession>) {
+        {
+            let mut sessions = self.sessions.lock().await;
+            if sessions
+                .get(session.session_id())
+                .is_some_and(|current| Arc::ptr_eq(current, session))
+            {
+                sessions.remove(session.session_id());
+            }
+        }
+        session.release_github_token_registration().await;
+        session.mark_disconnected();
     }
 
     /// Registers a session's GitHub token provider and adds its registration ID to
@@ -1095,6 +1338,44 @@ impl CopilotClient {
         rpc.request("managedSettings.clearCache", serde_json::json!({}), None)
             .await?;
         Ok(())
+    }
+
+    /// Lists the runtime's slash command catalog (`commands.list`). Experimental.
+    ///
+    /// Set `include_unavailable` (`includeUnavailable`) to also list commands that are not
+    /// available right now. This is the server-scoped catalog, not a session's commands.
+    pub async fn list_commands(
+        &self,
+        request: RuntimeCommandCatalogRequest,
+    ) -> Result<CommandList, CopilotError> {
+        let rpc = self.get_rpc_client().await?;
+        let params = serde_json::to_value(request)
+            .map_err(|e| CopilotError::Serialization(e.to_string()))?;
+        let response = rpc.request("commands.list", params, None).await?;
+        serde_json::from_value(response).map_err(|e| CopilotError::Serialization(e.to_string()))
+    }
+
+    /// Gets the runtime-owned instructions for an agent that consolidates a session context
+    /// board (`contextBoard.getConsolidationPrompt`). Experimental.
+    pub async fn get_context_board_consolidation_prompt(&self) -> Result<String, CopilotError> {
+        let rpc = self.get_rpc_client().await?;
+        let response = rpc
+            .request(
+                "contextBoard.getConsolidationPrompt",
+                serde_json::json!({}),
+                None,
+            )
+            .await?;
+        response
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                CopilotError::Protocol(
+                    "contextBoard.getConsolidationPrompt result did not include a prompt"
+                        .to_string(),
+                )
+            })
     }
 
     // ========================================================================
@@ -1353,12 +1634,19 @@ impl CopilotClient {
         rpc.clone().ok_or(CopilotError::NotConnected)
     }
 
+    /// The CLI to spawn: `cli_path` when set, otherwise the `COPILOT_CLI_PATH` environment
+    /// variable (from `env`, then from the process environment).
+    fn resolve_cli_path(&self) -> Result<String, CopilotError> {
+        resolve_cli_path(
+            self.options.cli_path.as_deref(),
+            self.options.env.as_ref(),
+            std::env::var("COPILOT_CLI_PATH").ok(),
+        )
+    }
+
     async fn start_cli_stdio(&self) -> Result<(), CopilotError> {
-        let cli_path = self
-            .options
-            .cli_path
-            .as_deref()
-            .ok_or_else(|| CopilotError::Configuration("cli_path is required".to_string()))?;
+        let cli_path = self.resolve_cli_path()?;
+        let cli_path = cli_path.as_str();
 
         let mut args = self.options.cli_args.clone();
         args.extend_from_slice(&[
@@ -1444,11 +1732,8 @@ impl CopilotClient {
     }
 
     async fn start_cli_tcp(&self) -> Result<(), CopilotError> {
-        let cli_path = self
-            .options
-            .cli_path
-            .as_deref()
-            .ok_or_else(|| CopilotError::Configuration("cli_path is required".to_string()))?;
+        let cli_path = self.resolve_cli_path()?;
+        let cli_path = cli_path.as_str();
 
         let mut args = self.options.cli_args.clone();
         args.extend_from_slice(&[
@@ -1597,7 +1882,16 @@ impl CopilotClient {
 
     async fn verify_protocol_version(&self) -> Result<(), CopilotError> {
         let expected_version = get_sdk_protocol_version();
-        let ping_response = self.ping(None).await?;
+        let rpc = self.get_rpc_client().await?;
+        let response = rpc
+            .request(
+                "ping",
+                serde_json::json!({ "message": null }),
+                Some(STARTUP_REQUEST_TIMEOUT),
+            )
+            .await?;
+        let ping_response: PingResponse = serde_json::from_value(response)
+            .map_err(|e| CopilotError::Serialization(e.to_string()))?;
 
         match ping_response.protocol_version {
             None => Err(CopilotError::ProtocolMismatch {
@@ -1629,7 +1923,10 @@ impl CopilotClient {
         };
         let rpc = self.get_rpc_client().await?;
         let params = serde_json::json!({ "clientInfo": client_info });
-        match rpc.request("connect", params, None).await {
+        match rpc
+            .request("connect", params, Some(STARTUP_REQUEST_TIMEOUT))
+            .await
+        {
             Ok(_) => Ok(()),
             Err(CopilotError::JsonRpc { code, message, .. })
                 if code == -32601 || message.contains("Unhandled method connect") =>
@@ -1658,12 +1955,25 @@ impl CopilotClient {
     // ========================================================================
 
     async fn attach_connection_handlers(&self, rpc_client: &Arc<JsonRpcClient>) {
+        // Session events are delivered in arrival order by one dispatcher task per
+        // connection, off the transport reader: event handlers that answer the runtime's
+        // broadcast requests need the reader free to receive their RPC responses.
+        let (event_tx, mut event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, SessionEvent)>();
+        let sessions_for_events = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            while let Some((session_id, event)) = event_rx.recv().await {
+                let session = sessions_for_events.lock().await.get(&session_id).cloned();
+                if let Some(session) = session {
+                    session.dispatch_event(event).await;
+                }
+            }
+        });
+
         // Set up notification handler for session.event and session.lifecycle
-        let sessions = Arc::clone(&self.sessions);
         let lifecycle_handlers = Arc::clone(&self.lifecycle_handlers);
         let notification_handler: NotificationHandler =
             Arc::new(move |method: String, params: Value| {
-                let sessions = Arc::clone(&sessions);
                 let lifecycle_handlers = Arc::clone(&lifecycle_handlers);
 
                 match method.as_str() {
@@ -1678,12 +1988,7 @@ impl CopilotClient {
                             if let Ok(event) =
                                 serde_json::from_value::<SessionEvent>(event_value)
                             {
-                                tokio::spawn(async move {
-                                    let sessions = sessions.lock().await;
-                                    if let Some(session) = sessions.get(&session_id) {
-                                        session.dispatch_event(event).await;
-                                    }
-                                });
+                                let _ = event_tx.send((session_id, event));
                             }
                         }
                     }
@@ -1707,117 +2012,23 @@ impl CopilotClient {
             .set_notification_handler(notification_handler)
             .await;
 
-        // Set up tool.call request handler
-        let sessions_for_tools = Arc::clone(&self.sessions);
-        let tool_handler: RequestHandler = Arc::new(move |params: Value| {
-            let sessions = Arc::clone(&sessions_for_tools);
+        // Set up hostPolicy.preCheck handler (experimental host policy pre-check)
+        let sessions_for_pre_check = Arc::clone(&self.sessions);
+        let host_policy_handler: RequestHandler = Arc::new(move |params: Value| {
+            let sessions = Arc::clone(&sessions_for_pre_check);
             Box::pin(async move {
-                let session_id = params
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| CopilotError::Protocol("Missing sessionId".to_string()))?;
-                let tool_call_id = params
-                    .get("toolCallId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| CopilotError::Protocol("Missing toolCallId".to_string()))?;
-                let tool_name = params
-                    .get("toolName")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| CopilotError::Protocol("Missing toolName".to_string()))?;
-                let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-
-                let session = {
-                    let sessions = sessions.lock().await;
-                    sessions.get(session_id).cloned()
+                let session = match params.get("sessionId").and_then(|v| v.as_str()) {
+                    Some(session_id) => sessions.lock().await.get(session_id).cloned(),
+                    None => None,
                 };
-
-                let session = session.ok_or_else(|| {
-                    CopilotError::SessionError(format!("Unknown session {}", session_id))
-                })?;
-
-                let handler = session.get_tool_handler(tool_name).await;
-
-                let result = if let Some(handler) = handler {
-                    let invocation = ToolInvocation {
-                        session_id: session_id.to_string(),
-                        tool_call_id: tool_call_id.to_string(),
-                        tool_name: tool_name.to_string(),
-                        arguments: arguments.clone(),
-                    };
-
-                    match handler(arguments, invocation).await {
-                        Ok(value) => normalize_tool_result(value),
-                        Err(e) => ToolResultObject {
-                            text_result_for_llm:
-                                "Invoking this tool produced an error. Detailed information is not available."
-                                    .to_string(),
-                            binary_results_for_llm: None,
-                            result_type: ToolResultType::Failure,
-                            error: Some(e.to_string()),
-                            session_log: None,
-                            tool_telemetry: Some(HashMap::new()),
-                        },
-                    }
-                } else {
-                    ToolResultObject {
-                        text_result_for_llm: format!(
-                            "Tool '{}' is not supported by this client instance.",
-                            tool_name
-                        ),
-                        binary_results_for_llm: None,
-                        result_type: ToolResultType::Failure,
-                        error: Some(format!("tool '{}' not supported", tool_name)),
-                        session_log: None,
-                        tool_telemetry: Some(HashMap::new()),
-                    }
-                };
-
-                let response =
-                    serde_json::to_value(ToolCallResponsePayload { result })
-                        .map_err(|e| CopilotError::Serialization(e.to_string()))?;
-                Ok(response)
-            })
-        });
-        rpc_client.set_request_handler("tool.call", tool_handler).await;
-
-        // Set up permission.request handler
-        let sessions_for_perm = Arc::clone(&self.sessions);
-        let permission_handler: RequestHandler = Arc::new(move |params: Value| {
-            let sessions = Arc::clone(&sessions_for_perm);
-            Box::pin(async move {
-                let session_id = params
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| CopilotError::Protocol("Missing sessionId".to_string()))?;
-                let perm_request = params
-                    .get("permissionRequest")
-                    .cloned()
-                    .unwrap_or(Value::Null);
-
-                let session = {
-                    let sessions = sessions.lock().await;
-                    sessions.get(session_id).cloned()
-                };
-
-                let session = session.ok_or_else(|| {
-                    CopilotError::SessionError(format!("Session not found: {}", session_id))
-                })?;
-
-                let result = match session.handle_permission_request(perm_request).await {
-                    Ok(result) => result,
-                    Err(_) => PermissionRequestResult {
-                        kind: PermissionResultKind::DeniedNoApprovalRuleAndCouldNotRequestFromUser,
-                        rules: None,
-                        decision_context: None,
-                    },
-                };
-
-                let response = serde_json::json!({ "result": result });
-                Ok(response)
+                match session {
+                    Some(session) => session.handle_host_policy_pre_check(params).await,
+                    None => Err(host_policy_owner_unavailable()),
+                }
             })
         });
         rpc_client
-            .set_request_handler("permission.request", permission_handler)
+            .set_request_handler("hostPolicy.preCheck", host_policy_handler)
             .await;
 
         // Set up userInput.request handler
@@ -2068,47 +2279,6 @@ async fn find_session(
         .get(session_id)
         .cloned()
         .ok_or_else(|| CopilotError::SessionError(format!("Session not found: {}", session_id)))
-}
-
-// ============================================================================
-// Tool Result Normalization
-// ============================================================================
-
-/// Normalizes an arbitrary tool handler return value into a ToolResultObject.
-fn normalize_tool_result(value: Value) -> ToolResultObject {
-    if value.is_null() {
-        return ToolResultObject {
-            text_result_for_llm: "Tool returned no result".to_string(),
-            binary_results_for_llm: None,
-            result_type: ToolResultType::Failure,
-            error: Some("tool returned no result".to_string()),
-            session_log: None,
-            tool_telemetry: Some(HashMap::new()),
-        };
-    }
-
-    // Check if it's already a ToolResultObject (duck-type check)
-    if value.get("textResultForLlm").is_some() && value.get("resultType").is_some() {
-        if let Ok(result) = serde_json::from_value::<ToolResultObject>(value.clone()) {
-            return result;
-        }
-    }
-
-    // Wrap as success
-    let text_result = if let Some(s) = value.as_str() {
-        s.to_string()
-    } else {
-        serde_json::to_string(&value).unwrap_or_else(|_| "".to_string())
-    };
-
-    ToolResultObject {
-        text_result_for_llm: text_result,
-        binary_results_for_llm: None,
-        result_type: ToolResultType::Success,
-        error: None,
-        session_log: None,
-        tool_telemetry: Some(HashMap::new()),
-    }
 }
 
 #[cfg(test)]
@@ -2456,5 +2626,948 @@ mod tests {
                 "attachments": [{ "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" }]
             })
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // Protocol 4 event path and v3.2.0 features
+    // ------------------------------------------------------------------------
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// The server side of an in-memory connection. Client messages are read by a background
+    /// task, so waiting for silence never loses part of a message.
+    struct FakeServer {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<Value>,
+        write: tokio::io::DuplexStream,
+    }
+
+    impl FakeServer {
+        fn new(mut read: tokio::io::DuplexStream, write: tokio::io::DuplexStream) -> Self {
+            let (tx, incoming) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                loop {
+                    let message = read_framed(&mut read).await;
+                    if tx.send(message).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self { incoming, write }
+        }
+
+        async fn next(&mut self) -> Value {
+            tokio::time::timeout(Duration::from_secs(5), self.incoming.recv())
+                .await
+                .expect("timed out waiting for a client message")
+                .expect("connection closed")
+        }
+
+        /// Asserts that the client sends nothing for a while.
+        async fn expect_silence(&mut self) {
+            if let Ok(Some(message)) =
+                tokio::time::timeout(Duration::from_millis(300), self.incoming.recv()).await
+            {
+                panic!("unexpected client message: {}", message);
+            }
+        }
+
+        async fn respond(&mut self, request: &Value, result: Value) {
+            write_framed(
+                &mut self.write,
+                json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
+            )
+            .await;
+        }
+
+        async fn respond_error(&mut self, request: &Value, code: i64, message: &str) {
+            write_framed(
+                &mut self.write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": { "code": code, "message": message }
+                }),
+            )
+            .await;
+        }
+
+        async fn request(&mut self, id: u64, method: &str, params: Value) {
+            write_framed(
+                &mut self.write,
+                json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+            )
+            .await;
+        }
+
+        async fn event(&mut self, event_type: &str, data: Value) {
+            write_framed(
+                &mut self.write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session.event",
+                    "params": {
+                        "sessionId": "s1",
+                        "event": {
+                            "id": format!("evt-{}", uuid::Uuid::new_v4()),
+                            "timestamp": "2026-11-25T00:00:00Z",
+                            "parentId": null,
+                            "type": event_type,
+                            "data": data
+                        }
+                    }
+                }),
+            )
+            .await;
+        }
+    }
+
+    async fn fake_connection() -> (CopilotClient, FakeServer) {
+        let (client, server_read, server_write) = connected_client().await;
+        (client, FakeServer::new(server_read, server_write))
+    }
+
+    /// Creates session `s1`, answering `session.create`; returns the session and the request.
+    async fn create_s1(
+        client: &CopilotClient,
+        server: &mut FakeServer,
+        config: SessionConfig,
+    ) -> (Arc<CopilotSession>, Value) {
+        let respond = async {
+            let create = server.next().await;
+            assert_eq!(create["method"], "session.create");
+            server.respond(&create, json!({ "sessionId": "s1" })).await;
+            create
+        };
+        let (create, session) = tokio::join!(respond, client.create_session(config));
+        (session.unwrap(), create)
+    }
+
+    fn encrypt_tool(handler: ToolHandlerFn) -> ToolDefinition {
+        ToolDefinition {
+            name: "encrypt_string".to_string(),
+            description: Some("Encrypts a string".to_string()),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": { "input": { "type": "string" } },
+                "required": ["input"]
+            })),
+            handler: Some(handler),
+            ..Default::default()
+        }
+    }
+
+    fn uppercase_tool() -> ToolDefinition {
+        encrypt_tool(ToolHandlerFn::new(|args: Value, _invocation: ToolInvocation| async move {
+            Ok(json!(args["input"].as_str().unwrap_or_default().to_uppercase()))
+        }))
+    }
+
+    fn tool_requested(request_id: &str) -> Value {
+        json!({
+            "requestId": request_id,
+            "sessionId": "s1",
+            "toolCallId": format!("call-{}", request_id),
+            "toolName": "encrypt_string",
+            "arguments": { "input": "Hello" }
+        })
+    }
+
+    #[tokio::test]
+    async fn external_tool_requested_runs_the_handler_and_answers_the_pending_call() {
+        let (client, mut server) = fake_connection().await;
+        let (_session, create) = create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                tools: Some(vec![uppercase_tool()]),
+                on_permission_request: Some(PermissionRequestHandlerFn::approve_all()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let definitions = &create["params"]["tools"]["definitions"];
+        assert_eq!(definitions[0]["name"], "encrypt_string");
+        assert_eq!(definitions[0]["hasHandler"], true);
+        assert_eq!(create["params"]["permissions"]["request"], true);
+
+        server.event("external_tool.requested", tool_requested("r1")).await;
+        let answer = server.next().await;
+        assert_eq!(answer["method"], "session.tools.handlePendingToolCall");
+        assert_eq!(answer["params"]["sessionId"], "s1");
+        assert_eq!(answer["params"]["requestId"], "r1");
+        assert_eq!(answer["params"]["result"]["textResultForLlm"], "HELLO");
+        assert_eq!(answer["params"]["result"]["resultType"], "success");
+        assert!(answer["params"].get("error").is_none());
+        server.respond(&answer, json!({ "success": true })).await;
+    }
+
+    #[tokio::test]
+    async fn tools_registered_after_creation_omit_has_handler_and_still_run() {
+        let (client, mut server) = fake_connection().await;
+        let declared = ToolDefinition {
+            name: "encrypt_string".to_string(),
+            ..Default::default()
+        };
+        let (session, create) = create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                tools: Some(vec![declared]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(create["params"]["tools"]["definitions"][0]
+            .get("hasHandler")
+            .is_none());
+        assert!(create["params"].get("permissions").is_none());
+
+        session
+            .register_tool(
+                "encrypt_string",
+                Arc::new(|_args, _invocation| Box::pin(async { Ok(json!("HELLO")) })),
+            )
+            .await;
+        server.event("external_tool.requested", tool_requested("r1")).await;
+        let answer = server.next().await;
+        assert_eq!(answer["params"]["result"]["textResultForLlm"], "HELLO");
+    }
+
+    #[tokio::test]
+    async fn failing_tool_handler_answers_with_an_error() {
+        let (client, mut server) = fake_connection().await;
+        let failing = encrypt_tool(ToolHandlerFn::new(|_args, _invocation| async move {
+            Err(CopilotError::SessionError("encryption key missing".to_string()))
+        }));
+        create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                tools: Some(vec![failing]),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        server.event("external_tool.requested", tool_requested("r1")).await;
+        let answer = server.next().await;
+        assert_eq!(answer["method"], "session.tools.handlePendingToolCall");
+        assert_eq!(answer["params"]["requestId"], "r1");
+        assert!(answer["params"].get("result").is_none());
+        let error = answer["params"]["error"].as_str().unwrap();
+        assert!(error.contains("encryption key missing"), "{}", error);
+        server.respond(&answer, json!({ "success": true })).await;
+    }
+
+    #[tokio::test]
+    async fn tool_requests_this_client_does_not_own_are_not_answered() {
+        let (client, mut server) = fake_connection().await;
+        create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                tools: Some(vec![uppercase_tool()]),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let mut other_tool = tool_requested("r1");
+        other_tool["toolName"] = json!("other_tool");
+        server.event("external_tool.requested", other_tool).await;
+        let mut declaration_only = tool_requested("r2");
+        declaration_only["hasHandler"] = json!(false);
+        server.event("external_tool.requested", declaration_only).await;
+        server.expect_silence().await;
+
+        // Duplicate events for one request run the handler once.
+        server.event("external_tool.requested", tool_requested("r3")).await;
+        server.event("external_tool.requested", tool_requested("r3")).await;
+        let answer = server.next().await;
+        assert_eq!(answer["params"]["requestId"], "r3");
+        server.respond(&answer, json!({ "success": true })).await;
+        server.expect_silence().await;
+    }
+
+    #[tokio::test]
+    async fn completion_before_the_answer_response_and_success_false_are_not_errors() {
+        let (client, mut server) = fake_connection().await;
+        create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                tools: Some(vec![uppercase_tool()]),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        server.event("external_tool.requested", tool_requested("r1")).await;
+        let answer = server.next().await;
+        assert_eq!(answer["method"], "session.tools.handlePendingToolCall");
+        // The runtime reports the call complete before answering the SDK's RPC, and then
+        // reports that the answer was not needed.
+        server
+            .event("external_tool.completed", json!({ "requestId": "r1" }))
+            .await;
+        server.respond(&answer, json!({ "success": false })).await;
+        // No retry and no error answer follow.
+        server.expect_silence().await;
+
+        server.event("external_tool.requested", tool_requested("r2")).await;
+        let next = server.next().await;
+        assert_eq!(next["params"]["requestId"], "r2");
+        assert_eq!(next["params"]["result"]["textResultForLlm"], "HELLO");
+    }
+
+    #[tokio::test]
+    async fn completion_cancels_a_running_tool_handler() {
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (client, mut server) = fake_connection().await;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_in_handler = Arc::clone(&dropped);
+        let slow = encrypt_tool(ToolHandlerFn::new(move |_args, _invocation| {
+            let guard = SetOnDrop(Arc::clone(&dropped_in_handler));
+            async move {
+                let _guard = guard;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(json!("late"))
+            }
+        }));
+        create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                tools: Some(vec![slow]),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        server.event("external_tool.requested", tool_requested("r1")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server
+            .event("external_tool.completed", json!({ "requestId": "r1" }))
+            .await;
+        server.expect_silence().await;
+        assert!(dropped.load(Ordering::SeqCst), "the handler future was not dropped");
+    }
+
+    #[tokio::test]
+    async fn permission_requested_answers_with_mapped_protocol_4_kinds() {
+        let (client, mut server) = fake_connection().await;
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler =
+            PermissionRequestHandlerFn::new(move |request: PermissionRequest, session_id| {
+                let seen_tx = seen_tx.clone();
+                async move {
+                    let _ = seen_tx.send((request.kind.clone(), session_id));
+                    let kind = match request.kind {
+                        PermissionKind::CustomTool => PermissionResultKind::Approved,
+                        PermissionKind::Write => PermissionResultKind::DeniedInteractivelyByUser,
+                        PermissionKind::Url => PermissionResultKind::DeniedByRules,
+                        PermissionKind::Read => PermissionResultKind::ApproveForSession,
+                        PermissionKind::Mcp => PermissionResultKind::NoResult,
+                        _ => return Err(CopilotError::SessionError("no policy".to_string())),
+                    };
+                    Ok(PermissionRequestResult {
+                        kind,
+                        rules: None,
+                        decision_context: None,
+                    })
+                }
+            });
+        create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                on_permission_request: Some(handler),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let cases = [
+            ("p1", json!({ "kind": "custom-tool", "toolName": "encrypt_string" }), "approve-once"),
+            ("p2", json!({ "kind": "write", "fileName": "a.txt" }), "reject"),
+            ("p3", json!({ "kind": "url", "url": "https://example.com" }), "reject"),
+            ("p4", json!({ "kind": "read", "path": "/repo" }), "approve-for-session"),
+            ("p5", json!({ "kind": "shell", "fullCommandText": "ls" }), "user-not-available"),
+        ];
+        for (request_id, request, expected) in cases {
+            server
+                .event(
+                    "permission.requested",
+                    json!({ "requestId": request_id, "permissionRequest": request }),
+                )
+                .await;
+            let answer = server.next().await;
+            assert_eq!(
+                answer["method"],
+                "session.permissions.handlePendingPermissionRequest"
+            );
+            assert_eq!(answer["params"]["sessionId"], "s1");
+            assert_eq!(answer["params"]["requestId"], request_id);
+            assert_eq!(answer["params"]["result"], json!({ "kind": expected }));
+            server.respond(&answer, json!({ "success": false })).await;
+        }
+        assert_eq!(
+            seen_rx.recv().await.unwrap(),
+            (PermissionKind::CustomTool, "s1".to_string())
+        );
+
+        // `no-result` leaves the request unanswered, and hook-resolved requests are ignored.
+        server
+            .event(
+                "permission.requested",
+                json!({ "requestId": "p6", "permissionRequest": { "kind": "mcp" } }),
+            )
+            .await;
+        server
+            .event(
+                "permission.requested",
+                json!({
+                    "requestId": "p7",
+                    "permissionRequest": { "kind": "custom-tool" },
+                    "resolvedByHook": true
+                }),
+            )
+            .await;
+        server.expect_silence().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_oauth_required_registers_interest_and_answers_the_pending_request() {
+        let (client, mut server) = fake_connection().await;
+        let config = SessionConfig {
+            on_mcp_auth_request: Some(McpAuthHandlerFn(Arc::new(|args: ProviderTokenArgs| {
+                assert_eq!(args.session_id, "s1");
+                Ok("tok-1".to_string())
+            }))),
+            ..Default::default()
+        };
+        let respond = async {
+            let create = server.next().await;
+            assert_eq!(create["method"], "session.create");
+            server.respond(&create, json!({ "sessionId": "s1" })).await;
+            let interest = server.next().await;
+            assert_eq!(interest["method"], "session.eventLog.registerInterest");
+            assert_eq!(
+                interest["params"],
+                json!({ "sessionId": "s1", "eventType": "mcp.oauth_required" })
+            );
+            // Runtimes without the method answer method-not-found; creation still succeeds.
+            server
+                .respond_error(&interest, -32601, "Unhandled method session.eventLog.registerInterest")
+                .await;
+        };
+        let (_, session) = tokio::join!(respond, client.create_session(config));
+        let session = session.unwrap();
+
+        server
+            .event(
+                "mcp.oauth_required",
+                json!({
+                    "requestId": "o1",
+                    "serverName": "srv",
+                    "serverUrl": "https://example.com/mcp",
+                    "reason": "initial"
+                }),
+            )
+            .await;
+        let answer = server.next().await;
+        assert_eq!(answer["method"], "session.mcp.oauth.handlePendingRequest");
+        assert_eq!(
+            answer["params"],
+            json!({
+                "sessionId": "s1",
+                "requestId": "o1",
+                "result": { "kind": "token", "accessToken": "tok-1" }
+            })
+        );
+        server.respond(&answer, json!({ "success": true })).await;
+
+        session.set_mcp_auth_handler(McpAuthHandlerFn(Arc::new(|_args: ProviderTokenArgs| {
+            Err("no token".into())
+        })));
+        server
+            .event(
+                "mcp.oauth_required",
+                json!({ "requestId": "o2", "serverName": "srv", "serverUrl": "https://example.com/mcp" }),
+            )
+            .await;
+        let answer = server.next().await;
+        assert_eq!(answer["params"]["requestId"], "o2");
+        assert_eq!(answer["params"]["result"], json!({ "kind": "cancelled" }));
+        server.respond(&answer, json!({ "success": true })).await;
+    }
+
+    #[tokio::test]
+    async fn elicitation_and_command_events_are_answered() {
+        let (client, mut server) = fake_connection().await;
+        let (_session, create) = create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                on_elicitation_request: Some(ElicitationHandlerFn(Arc::new(|context| {
+                    assert_eq!(context.message, "Pick a region");
+                    Ok(ElicitationResult {
+                        action: "accept".to_string(),
+                        content: Some(HashMap::from([("region".to_string(), json!("eu"))])),
+                    })
+                }))),
+                commands: Some(vec![
+                    CommandDefinition {
+                        name: "deploy".to_string(),
+                        description: Some("Deploy the app".to_string()),
+                        handler: CommandHandlerFn(Arc::new(|context| {
+                            assert_eq!(context.args, "prod");
+                            Ok(())
+                        })),
+                    },
+                    CommandDefinition {
+                        name: "fail".to_string(),
+                        description: None,
+                        handler: CommandHandlerFn(Arc::new(|_context| Err("boom".into()))),
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            create["params"]["interaction"]["requestElicitation"],
+            json!(true)
+        );
+        assert_eq!(
+            create["params"]["interaction"]["commands"],
+            json!([
+                { "name": "deploy", "description": "Deploy the app" },
+                { "name": "fail", "description": "" }
+            ])
+        );
+
+        server
+            .event(
+                "elicitation.requested",
+                json!({ "requestId": "e1", "message": "Pick a region", "mode": "form" }),
+            )
+            .await;
+        let answer = server.next().await;
+        assert_eq!(answer["method"], "session.ui.handlePendingElicitation");
+        assert_eq!(
+            answer["params"],
+            json!({
+                "sessionId": "s1",
+                "requestId": "e1",
+                "result": { "action": "accept", "content": { "region": "eu" } }
+            })
+        );
+        server.respond(&answer, json!({ "success": true })).await;
+
+        let cases = [
+            ("c1", "deploy", None),
+            ("c2", "fail", Some("boom")),
+            ("c3", "missing", Some("Unknown command: missing")),
+        ];
+        for (request_id, name, error) in cases {
+            server
+                .event(
+                    "command.execute",
+                    json!({
+                        "requestId": request_id,
+                        "command": format!("/{} prod", name),
+                        "commandName": name,
+                        "args": "prod"
+                    }),
+                )
+                .await;
+            let answer = server.next().await;
+            assert_eq!(answer["method"], "session.commands.handlePendingCommand");
+            let mut expected = json!({ "sessionId": "s1", "requestId": request_id });
+            if let Some(error) = error {
+                expected["error"] = json!(error);
+            }
+            assert_eq!(answer["params"], expected);
+            server.respond(&answer, json!({ "success": true })).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn payloads_carry_extension_options_and_mcp_tool_deferral() {
+        let (client, mut server) = fake_connection().await;
+        let (_session, create) = create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                extension_sources: Some(ExtensionSources {
+                    plugins: Some(false),
+                    ..Default::default()
+                }),
+                extension_paths: Some(vec![]),
+                mcp_servers: Some(HashMap::from([(
+                    "github".to_string(),
+                    McpServerConfig::Remote(McpRemoteServerConfig {
+                        tools: vec!["*".to_string()],
+                        server_type: "http".to_string(),
+                        timeout: None,
+                        url: "https://example.com/mcp".to_string(),
+                        headers: None,
+                    }),
+                )])),
+                mcp_server_options: Some(HashMap::from([(
+                    "github".to_string(),
+                    McpServerOptions {
+                        defer_tools: Some(McpDeferTools::Never),
+                    },
+                )])),
+                ..Default::default()
+            },
+        )
+        .await;
+        let params = &create["params"];
+        assert_eq!(params["extensionSources"], json!({ "plugins": false }));
+        assert_eq!(params["extensionPaths"], json!([]));
+        assert_eq!(params["mcp"]["servers"]["github"]["deferTools"], "never");
+        assert!(params.get("extensions").is_none());
+
+        let resume = async {
+            let request = server.next().await;
+            assert_eq!(request["method"], "session.resume");
+            server.respond(&request, json!({ "sessionId": "s1" })).await;
+            request
+        };
+        let (resume, resumed) = tokio::join!(
+            resume,
+            client.resume_session(ResumeSessionConfig {
+                session_id: "s1".to_string(),
+                extension_paths: Some(vec!["./tools/extension.mjs".to_string()]),
+                ..Default::default()
+            })
+        );
+        resumed.unwrap();
+        assert_eq!(
+            resume["params"]["extensionPaths"],
+            json!(["./tools/extension.mjs"])
+        );
+        assert!(resume["params"].get("extensionSources").is_none());
+    }
+
+    fn host_policy_options() -> HostPolicyPreCheckOptions {
+        HostPolicyPreCheckOptions {
+            policy_revision: 7,
+            on_request: HostPolicyPreCheckHandlerFn::new(
+                |request: HostPolicyPreCheckRequest| async move {
+                    assert_eq!(request.permission_request["kind"], "read");
+                    Ok(HostPolicyPreCheckResult {
+                        decision: HostPolicyPreCheckDecision::Approve,
+                        policy_revision: request.policy_revision,
+                    })
+                },
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn host_policy_pre_check_is_declared_and_answers_the_runtime() {
+        let (client, mut server) = fake_connection().await;
+        let respond = async {
+            let create = server.next().await;
+            assert_eq!(create["method"], "session.create");
+            assert!(create["params"].get("hostPolicyPreCheck").is_none());
+            assert!(create["params"].get("permissions").is_none());
+            server.respond(&create, json!({ "sessionId": "s1" })).await;
+            let capabilities = server.next().await;
+            assert_eq!(capabilities["method"], "session.permissions.getCapabilities");
+            assert_eq!(capabilities["params"], json!({ "sessionId": "s1" }));
+            server
+                .respond(
+                    &capabilities,
+                    json!({
+                        "assistedApproval": true,
+                        "bypassPermissions": false,
+                        "hostPolicyPreCheck": true
+                    }),
+                )
+                .await;
+            let configure = server.next().await;
+            assert_eq!(configure["method"], "session.permissions.configure");
+            assert_eq!(
+                configure["params"],
+                json!({
+                    "sessionId": "s1",
+                    "hostPolicyPreCheck": { "enabled": true, "policyRevision": 7 }
+                })
+            );
+            server.respond(&configure, json!({ "success": true })).await;
+        };
+        let config = SessionConfig {
+            host_policy_pre_check: Some(host_policy_options()),
+            ..Default::default()
+        };
+        let ((), session) = tokio::join!(respond, client.create_session(config));
+        session.unwrap();
+
+        server
+            .request(
+                41,
+                "hostPolicy.preCheck",
+                json!({
+                    "sessionId": "s1",
+                    "requestId": "hp1",
+                    "permissionRequest": { "kind": "read", "path": "/repo/a.txt" },
+                    "promptRequest": { "kind": "read" },
+                    "policyRevision": 7
+                }),
+            )
+            .await;
+        let response = server.next().await;
+        assert_eq!(response["id"], 41);
+        assert_eq!(
+            response["result"],
+            json!({ "decision": "approve", "policyRevision": 7 })
+        );
+
+        server
+            .request(
+                42,
+                "hostPolicy.preCheck",
+                json!({
+                    "sessionId": "unknown",
+                    "requestId": "hp2",
+                    "permissionRequest": {},
+                    "promptRequest": {},
+                    "policyRevision": 7
+                }),
+            )
+            .await;
+        let response = server.next().await;
+        assert_eq!(response["id"], 42);
+        assert_eq!(response["error"]["code"], -32600);
+        assert_eq!(
+            response["error"]["message"],
+            "Host policy pre-check owner is unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_policy_pre_check_is_not_configured_without_the_capability() {
+        let (client, mut server) = fake_connection().await;
+        let respond = async {
+            let create = server.next().await;
+            server.respond(&create, json!({ "sessionId": "s1" })).await;
+            let capabilities = server.next().await;
+            assert_eq!(capabilities["method"], "session.permissions.getCapabilities");
+            server
+                .respond(
+                    &capabilities,
+                    json!({ "assistedApproval": true, "bypassPermissions": true }),
+                )
+                .await;
+        };
+        let config = SessionConfig {
+            host_policy_pre_check: Some(host_policy_options()),
+            ..Default::default()
+        };
+        let ((), session) = tokio::join!(respond, client.create_session(config));
+        assert_eq!(session.unwrap().session_id(), "s1");
+        server.expect_silence().await;
+
+        // A session without a pre-check callback cannot answer either.
+        let respond = async {
+            let create = server.next().await;
+            server.respond(&create, json!({ "sessionId": "s2" })).await;
+        };
+        let ((), plain) = tokio::join!(respond, client.create_session(SessionConfig::default()));
+        assert_eq!(plain.unwrap().session_id(), "s2");
+        server
+            .request(
+                43,
+                "hostPolicy.preCheck",
+                json!({
+                    "sessionId": "s2",
+                    "requestId": "hp3",
+                    "permissionRequest": {},
+                    "promptRequest": {},
+                    "policyRevision": 1
+                }),
+            )
+            .await;
+        let response = server.next().await;
+        assert_eq!(response["error"]["code"], -32600);
+        assert_eq!(
+            response["error"]["message"],
+            "Host policy pre-check owner is unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_progress_is_best_effort_and_ends_with_the_handler() {
+        let (client, mut server) = fake_connection().await;
+        let (retained_tx, mut retained_rx) = tokio::sync::mpsc::unbounded_channel();
+        let reporting = encrypt_tool(ToolHandlerFn::new(move |_args, invocation: ToolInvocation| {
+            let retained_tx = retained_tx.clone();
+            async move {
+                assert_eq!(invocation.request_id().as_deref(), Some("r1"));
+                invocation.report_progress("encrypting").await;
+                let _ = retained_tx.send(invocation);
+                Ok(json!("HELLO"))
+            }
+        }));
+        create_s1(
+            &client,
+            &mut server,
+            SessionConfig {
+                tools: Some(vec![reporting]),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        server.event("external_tool.requested", tool_requested("r1")).await;
+        let progress = server.next().await;
+        assert_eq!(progress["method"], "session.tools.reportProgress");
+        assert_eq!(
+            progress["params"],
+            json!({ "sessionId": "s1", "requestId": "r1", "message": "encrypting" })
+        );
+        // Older runtimes do not implement the method: the tool call still succeeds.
+        server
+            .respond_error(&progress, -32601, "Unhandled method session.tools.reportProgress")
+            .await;
+        let answer = server.next().await;
+        assert_eq!(answer["method"], "session.tools.handlePendingToolCall");
+        assert_eq!(answer["params"]["result"]["textResultForLlm"], "HELLO");
+        server.respond(&answer, json!({ "success": true })).await;
+
+        // A retained invocation reports nothing once its handler has returned.
+        let retained = retained_rx.recv().await.unwrap();
+        retained.report_progress("too late").await;
+        assert_eq!(retained.request_id(), None);
+        server.expect_silence().await;
+    }
+
+    #[tokio::test]
+    async fn command_catalog_and_context_board_prompt_use_server_scoped_rpcs() {
+        let (client, mut server) = fake_connection().await;
+        let respond = async {
+            let list = server.next().await;
+            assert_eq!(list["method"], "commands.list");
+            assert_eq!(list["params"], json!({ "includeUnavailable": true }));
+            server
+                .respond(
+                    &list,
+                    json!({
+                        "commands": [{
+                            "name": "compact",
+                            "description": "Compact the conversation",
+                            "kind": "runtime",
+                            "allowDuringAgentExecution": false,
+                            "aliases": ["c"],
+                            "input": { "hint": "focus" }
+                        }]
+                    }),
+                )
+                .await;
+            let prompt = server.next().await;
+            assert_eq!(prompt["method"], "contextBoard.getConsolidationPrompt");
+            assert_eq!(prompt["params"], json!({}));
+            server
+                .respond(&prompt, json!({ "prompt": "Consolidate the board." }))
+                .await;
+        };
+        let calls = async {
+            let catalog = client
+                .list_commands(RuntimeCommandCatalogRequest {
+                    include_unavailable: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let prompt = client.get_context_board_consolidation_prompt().await.unwrap();
+            (catalog, prompt)
+        };
+        let ((), (catalog, prompt)) = tokio::join!(respond, calls);
+        assert_eq!(catalog.commands.len(), 1);
+        assert_eq!(catalog.commands[0].name, "compact");
+        assert_eq!(catalog.commands[0].kind, "runtime");
+        assert_eq!(catalog.commands[0].aliases, Some(vec!["c".to_string()]));
+        assert_eq!(catalog.commands[0].input.as_ref().unwrap().hint, "focus");
+        assert_eq!(prompt, "Consolidate the board.");
+    }
+
+    #[tokio::test]
+    async fn send_omits_unset_message_options() {
+        let (client, mut server) = fake_connection().await;
+        let (session, _create) = create_s1(&client, &mut server, SessionConfig::default()).await;
+        let respond = async {
+            let send = server.next().await;
+            server.respond(&send, json!({ "messageId": "m1" })).await;
+            send
+        };
+        let (send, message_id) = tokio::join!(respond, session.send(MessageOptions::from("Hi")));
+        assert_eq!(message_id.unwrap(), "m1");
+        assert_eq!(send["method"], "session.send");
+        assert_eq!(send["params"], json!({ "sessionId": "s1", "prompt": "Hi" }));
+    }
+
+    #[test]
+    fn session_events_expose_occurred_at_and_progress_data() {
+        let event: SessionEvent = serde_json::from_value(json!({
+            "id": "e1",
+            "timestamp": "2026-11-25T10:00:01Z",
+            "occurredAt": "2026-11-25T10:00:00Z",
+            "parentId": null,
+            "type": "tool.execution_progress",
+            "data": { "toolCallId": "call-1", "progressMessage": "encrypting" }
+        }))
+        .unwrap();
+        assert_eq!(event.occurred_at.as_deref(), Some("2026-11-25T10:00:00Z"));
+        assert_eq!(
+            event.tool_execution_progress(),
+            Some(ToolExecutionProgressData {
+                tool_call_id: "call-1".to_string(),
+                progress_message: "encrypting".to_string(),
+            })
+        );
+
+        let plain: SessionEvent = serde_json::from_value(json!({
+            "id": "e2",
+            "timestamp": "2026-11-25T10:00:01Z",
+            "type": "session.idle",
+            "data": {}
+        }))
+        .unwrap();
+        assert_eq!(plain.occurred_at, None);
+        assert!(serde_json::to_value(&plain).unwrap().get("occurredAt").is_none());
+    }
+
+    #[test]
+    fn cli_path_prefers_the_explicit_option_then_copilot_cli_path() {
+        let env = HashMap::from([("COPILOT_CLI_PATH".to_string(), "/env/copilot".to_string())]);
+        assert_eq!(
+            resolve_cli_path(Some("/explicit/copilot"), Some(&env), Some("/proc/copilot".into()))
+                .unwrap(),
+            "/explicit/copilot"
+        );
+        assert_eq!(
+            resolve_cli_path(None, Some(&env), Some("/proc/copilot".into())).unwrap(),
+            "/env/copilot"
+        );
+        assert_eq!(
+            resolve_cli_path(None, None, Some("/proc/copilot".into())).unwrap(),
+            "/proc/copilot"
+        );
+        assert!(matches!(
+            resolve_cli_path(None, None, None),
+            Err(CopilotError::Configuration(_))
+        ));
     }
 }

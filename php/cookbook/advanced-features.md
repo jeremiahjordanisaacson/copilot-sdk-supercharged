@@ -95,19 +95,33 @@ $session = $client->createSession([
 Register slash commands and handle interactive prompts/dialogs:
 
 ```php
-$session = $client->createSession([
-    'commands' => [
-        ['name' => 'deploy', 'description' => 'Deploy the current project'],
-        ['name' => 'test', 'description' => 'Run the test suite'],
+use GitHub\Copilot\CommandContext;
+use GitHub\Copilot\CommandDefinition;
+use GitHub\Copilot\ElicitationContext;
+use GitHub\Copilot\ElicitationResult;
+use GitHub\Copilot\SessionConfig;
+
+$session = $client->createSession(new SessionConfig(
+    commands: [
+        new CommandDefinition(
+            name: 'deploy',
+            description: 'Deploy the current project',
+            handler: fn (CommandContext $context) => print("Deploying {$context->args}\n"),
+        ),
+        new CommandDefinition(
+            name: 'test',
+            description: 'Run the test suite',
+            handler: fn (CommandContext $context) => passthru('composer test'),
+        ),
     ],
-    'onElicitationRequest' => function (array $request): array {
-        // Present the dialog to the user and collect responses
-        return [
-            'environment' => 'staging',
-            'confirmed' => true,
-        ];
+    onElicitationRequest: function (ElicitationContext $context): ElicitationResult {
+        // Present $context->message / $context->requestedSchema to the user and collect responses
+        return new ElicitationResult(
+            action: 'accept',
+            content: ['environment' => 'staging', 'confirmed' => true],
+        );
     },
-]);
+));
 ```
 
 ## System Prompt Customization

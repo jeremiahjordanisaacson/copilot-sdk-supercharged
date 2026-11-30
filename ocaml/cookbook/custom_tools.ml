@@ -65,22 +65,23 @@ let () =
            Lwt.return (Types.make_tool_result result))
      in
 
-     (* Create session with both tools *)
+     (* Create session with both tools; the permission handler is part of the
+        config so the runtime asks it before running them *)
      let config =
        { (Types.default_session_config ()) with
          tools = [ weather_def; calc_def ]
+       ; on_permission_request = Some Tools.approve_all
        }
      in
      let* session = Client.create_session ~config client in
 
      (* Register handlers *)
      Tools.register_tools session [ (weather_def, weather_handler); (calc_def, calc_handler) ];
-     Session.register_permission_handler session Tools.approve_all;
 
      (* Use the tools *)
      let msg = Types.make_message "What is the weather in Paris? Also calculate 2+2." in
      let* _response = Session.send_and_wait session msg in
 
-     let* () = Session.destroy session in
+     let* () = Client.disconnect_session client session in
      let* () = Client.stop client in
      Lwt.return_unit)

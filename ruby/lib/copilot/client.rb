@@ -197,6 +197,7 @@ module Copilot
         rescue StandardError => e
           errors << StopError.new(message: "Failed to destroy session #{session.session_id}: #{e.message}")
         end
+        session._mark_disconnected
       end
 
       # Stop RPC client
@@ -257,7 +258,12 @@ module Copilot
     #
     # @return [void]
     def force_stop
-      @sessions_lock.synchronize { @sessions.clear }
+      sessions = @sessions_lock.synchronize do
+        s = @sessions.values
+        @sessions.clear
+        s
+      end
+      sessions.each(&:_mark_disconnected)
 
       if @rpc_client
         begin
@@ -342,6 +348,7 @@ module Copilot
       attach_github_token_provider(session, registration_id)
 
       @sessions_lock.synchronize { @sessions[session_id] = session }
+      finish_session_setup(session, config, registration_id)
       session
     end
 
@@ -383,6 +390,7 @@ module Copilot
       attach_github_token_provider(session, registration_id)
 
       @sessions_lock.synchronize { @sessions[resumed_id] = session }
+      finish_session_setup(session, config, registration_id)
       session
     end
 
@@ -478,7 +486,8 @@ module Copilot
         raise "Failed to delete session #{session_id}: #{error}"
       end
 
-      @sessions_lock.synchronize { @sessions.delete(session_id) }
+      session = @sessions_lock.synchronize { @sessions.delete(session_id) }
+      session&._mark_disconnected
     end
 
     # Get the foreground session ID (TUI+server mode).
@@ -626,6 +635,38 @@ module Copilot
       params[:sessionId] = session_id if session_id
       result = @rpc_client.request("permissions.extensionApprovals.revoke", params)
       PermissionsExtensionApprovalsRevokeResult.from_hash(result.is_a?(Hash) ? result : {})
+    end
+
+    # List the runtime's built-in slash commands without a session (+commands.list+,
+    # experimental). By default, commands that need session state, authentication or a
+    # synced session are omitted; +include_unavailable: true+ returns the complete catalog
+    # with its argument grammar. Presentation flags never grant execution permissions.
+    # (The session-scoped +session.commands.list+ is a different RPC.)
+    #
+    # @param include_unavailable [Boolean, nil] include commands that are unavailable without a session
+    # @param forge_agent_enabled [Boolean, nil] presentation flag for the forge agent
+    # @return [Array<SlashCommandInfo>]
+    def list_commands(include_unavailable: nil, forge_agent_enabled: nil)
+      raise_not_connected! unless @rpc_client
+
+      params = {}
+      params[:includeUnavailable] = include_unavailable unless include_unavailable.nil?
+      params[:forgeAgentEnabled] = forge_agent_enabled unless forge_agent_enabled.nil?
+      result = @rpc_client.request("commands.list", params)
+      commands = result.is_a?(Hash) ? result["commands"] : nil
+      (commands || []).map { |c| SlashCommandInfo.from_hash(c) }
+    end
+
+    # Get the runtime-owned instructions for an agent that consolidates a session context
+    # board (+contextBoard.getConsolidationPrompt+, experimental). Hosts that launch a
+    # consolidation agent use this prompt rather than copying runtime instructions.
+    #
+    # @return [String] the prompt
+    def get_context_board_consolidation_prompt
+      raise_not_connected! unless @rpc_client
+
+      result = @rpc_client.request("contextBoard.getConsolidationPrompt", {})
+      result.is_a?(Hash) ? result["prompt"].to_s : ""
     end
 
     # Subscribe to session lifecycle events.
@@ -800,15 +841,10 @@ module Copilot
         end
       end
 
-      # Server -> Client requests
-      @rpc_client.on_request("tool.call") do |params|
-        handle_tool_call_request(params)
-      end
-
-      @rpc_client.on_request("permission.request") do |params|
-        handle_permission_request(params)
-      end
-
+      # Server -> Client requests. Custom tools, permission prompts, elicitations and slash
+      # commands are not requests in SDK protocol 4: they arrive as broadcast session events
+      # (external_tool.requested, permission.requested, ...) that each session answers with
+      # session RPCs (see CopilotSession#_handle_broadcast_event).
       @rpc_client.on_request("userInput.request") do |params|
         handle_user_input_request(params)
       end
@@ -819,6 +855,17 @@ module Copilot
 
       @rpc_client.on_request("exitPlanMode.request") do |params|
         handle_exit_plan_mode_request(params)
+      end
+
+      # This SDK declares neither requestAutoModeSwitch nor transform sections, so the runtime
+      # does not send these; they are answered like the reference SDK answers a session
+      # without the matching callback.
+      @rpc_client.on_request("autoModeSwitch.request") do |params|
+        handle_auto_mode_switch_request(params)
+      end
+
+      @rpc_client.on_request("systemMessage.transform") do |params|
+        handle_system_message_transform(params)
       end
 
       @rpc_client.on_request("gitHubToken.getToken") do |params|
@@ -837,6 +884,11 @@ module Copilot
 
       @rpc_client.on_request("memoryStore.store", async: true) do |params|
         handle_memory_store_request(params)
+      end
+
+      # Experimental host policy pre-check callback (host_policy_pre_check: session option).
+      @rpc_client.on_request("hostPolicy.preCheck", async: true) do |params|
+        handle_host_policy_pre_check(params)
       end
 
       register_network_handlers
@@ -871,14 +923,19 @@ module Copilot
       wire = @options.client_info&.to_wire
       return unless wire
 
-      @rpc_client.request("connect", { clientInfo: wire })
+      @rpc_client.request("connect", { clientInfo: wire }, timeout: STARTUP_TIMEOUT_SECONDS)
     rescue JsonRpcError => e
       raise unless e.code == -32601 || e.message.include?("Unhandled method connect")
     end
 
+    # The first requests to a freshly spawned CLI also wait for its start-up, which includes
+    # extracting its runtime package on first use and can exceed the default request timeout.
+    STARTUP_TIMEOUT_SECONDS = 120
+    private_constant :STARTUP_TIMEOUT_SECONDS
+
     def verify_protocol_version
       expected = Copilot.sdk_protocol_version
-      result = ping
+      result = PingResponse.from_hash(@rpc_client.request("ping", { message: nil }, timeout: STARTUP_TIMEOUT_SECONDS))
       server_version = result.protocol_version
 
       if server_version.nil?
@@ -961,65 +1018,6 @@ module Copilot
 
     # ---- Server request handlers ----
 
-    def handle_tool_call_request(params)
-      session_id = params["sessionId"]
-      tool_call_id = params["toolCallId"]
-      tool_name = params["toolName"]
-      arguments = params["arguments"]
-
-      raise "Invalid tool call payload" unless session_id && tool_call_id && tool_name
-
-      session = @sessions_lock.synchronize { @sessions[session_id] }
-      raise "Unknown session #{session_id}" unless session
-
-      handler = session._get_tool_handler(tool_name)
-      unless handler
-        return { result: build_unsupported_tool_result(tool_name) }
-      end
-
-      execute_tool_call(session_id, tool_call_id, tool_name, arguments, handler)
-    end
-
-    def execute_tool_call(session_id, tool_call_id, tool_name, arguments, handler)
-      invocation = ToolInvocation.new(
-        session_id: session_id,
-        tool_call_id: tool_call_id,
-        tool_name: tool_name,
-        arguments: arguments
-      )
-
-      begin
-        result = handler.call(arguments, invocation)
-        { result: Copilot.normalize_tool_result(result) }
-      rescue StandardError => e
-        {
-          result: {
-            textResultForLlm: "Invoking this tool produced an error. Detailed information is not available.",
-            resultType: ToolResultType::FAILURE,
-            error: e.message,
-            toolTelemetry: {},
-          }
-        }
-      end
-    end
-
-    def handle_permission_request(params)
-      session_id = params["sessionId"]
-      permission_request = params["permissionRequest"]
-
-      raise "Invalid permission request payload" unless session_id && permission_request
-
-      session = @sessions_lock.synchronize { @sessions[session_id] }
-      raise "Session not found: #{session_id}" unless session
-
-      begin
-        result = session._handle_permission_request(permission_request)
-        { result: result }
-      rescue StandardError
-        { result: { kind: PermissionKind::DENIED_NO_APPROVAL } }
-      end
-    end
-
     def handle_user_input_request(params)
       session_id = params["sessionId"]
       question = params["question"]
@@ -1063,6 +1061,25 @@ module Copilot
       rescue StandardError
         { approved: true }
       end
+    end
+
+    # Answers +autoModeSwitch.request+ with +{ response: "no" }+ (no auto mode switch callback).
+    def handle_auto_mode_switch_request(params)
+      session_id = params.is_a?(Hash) ? params["sessionId"] : nil
+      raise "Invalid auto mode switch request payload" unless session_id.is_a?(String)
+      raise "Session not found: #{session_id}" unless @sessions_lock.synchronize { @sessions[session_id] }
+
+      { response: "no" }
+    end
+
+    # Answers +systemMessage.transform+ with every section unchanged (no transform callbacks).
+    def handle_system_message_transform(params)
+      session_id = params.is_a?(Hash) ? params["sessionId"] : nil
+      sections = params.is_a?(Hash) ? params["sections"] : nil
+      raise "Invalid systemMessage.transform payload" unless session_id.is_a?(String) && sections.is_a?(Hash)
+      raise "Session not found: #{session_id}" unless @sessions_lock.synchronize { @sessions[session_id] }
+
+      { sections: sections.transform_values { |section| { content: section.is_a?(Hash) ? section["content"] : nil } } }
     end
 
     # ---- GitHub token provider (gitHubToken.getToken) ----
@@ -1135,13 +1152,63 @@ module Copilot
 
     # ---- v3.0.0 session callbacks and client mode ----
 
-    # Registers the session's shell authentication and memory store callbacks.
+    # Registers the session's shell authentication, memory store and event-path callbacks.
     def register_session_v3_handlers(session, config)
       if config[:on_shell_authentication_request]
         session._register_shell_authentication_handler(config[:on_shell_authentication_request])
       end
       session._register_memory_store(config[:store_memory]) if config[:store_memory]
+      session._register_elicitation_handler(config[:on_elicitation_request]) if config[:on_elicitation_request]
+      session._register_commands(config[:commands]) if config[:commands]
+      session._register_mcp_auth_handler(config[:on_mcp_auth_request]) if config[:on_mcp_auth_request]
+      pre_check = host_policy_pre_check_option(config)
+      session._register_host_policy_pre_check(pre_check[:on_request]) if pre_check
     end
+
+    # Runs the session RPCs that follow a successful session.create / session.resume. On
+    # failure the session is released (like a failed creation) and the error propagates.
+    def finish_session_setup(session, config, registration_id)
+      if config[:on_mcp_auth_request]
+        # The runtime delegates interactive MCP OAuth to a consumer only when one registered interest.
+        @rpc_client.request("session.eventLog.registerInterest",
+                            { sessionId: session.session_id, eventType: "mcp.oauth_required" })
+      end
+      configure_host_policy_pre_check(session, host_policy_pre_check_option(config))
+    rescue StandardError
+      session._mark_disconnected
+      @sessions_lock.synchronize do
+        @sessions.delete(session.session_id) if @sessions[session.session_id].equal?(session)
+      end
+      unregister_github_token_provider(registration_id)
+      raise
+    end
+
+    # Declares the host policy pre-check when the runtime supports it: getCapabilities,
+    # then configure only when +hostPolicyPreCheck+ is reported as true.
+    def configure_host_policy_pre_check(session, options)
+      return unless options
+
+      capabilities = @rpc_client.request("session.permissions.getCapabilities", { sessionId: session.session_id })
+      return unless capabilities.is_a?(Hash) && capabilities["hostPolicyPreCheck"] == true
+
+      @rpc_client.request("session.permissions.configure", {
+        sessionId: session.session_id,
+        hostPolicyPreCheck: { enabled: true, policyRevision: options[:policy_revision] },
+      })
+    end
+
+    # @return [Hash, nil] +{ policy_revision:, on_request: }+ from the +host_policy_pre_check+
+    #   option ({HostPolicyPreCheckOptions} or Hash), or nil when unset
+    def host_policy_pre_check_option(config)
+      option = config[:host_policy_pre_check]
+      return nil if option.nil?
+
+      h = option.to_h.transform_keys(&:to_sym)
+      { policy_revision: h[:policy_revision] || h[:policyRevision], on_request: h[:on_request] || h[:onRequest] }
+    end
+
+    MAX_POLICY_REVISION = (2**53) - 1
+    private_constant :MAX_POLICY_REVISION
 
     # In "empty" mode every session must explicitly opt into its tools.
     def validate_session_config_for_mode!(config)
@@ -1150,6 +1217,25 @@ module Copilot
       end
       if config[:store_memory] && !config[:store_memory].respond_to?(:call)
         raise ArgumentError, "store_memory must respond to #call"
+      end
+      if config[:on_elicitation_request] && !config[:on_elicitation_request].respond_to?(:call)
+        raise ArgumentError, "on_elicitation_request must respond to #call"
+      end
+      if config[:on_mcp_auth_request] && !config[:on_mcp_auth_request].respond_to?(:call)
+        raise ArgumentError, "on_mcp_auth_request must respond to #call"
+      end
+      unless config[:extension_paths].nil? || config[:extension_paths].is_a?(Array)
+        raise ArgumentError, "extension_paths must be an Array of Strings"
+      end
+      pre_check = host_policy_pre_check_option(config)
+      if pre_check
+        revision = pre_check[:policy_revision]
+        unless revision.is_a?(Integer) && revision >= 0 && revision <= MAX_POLICY_REVISION
+          raise ArgumentError, "host_policy_pre_check policy_revision must be an Integer from 0 through 2^53 - 1"
+        end
+        unless pre_check[:on_request].respond_to?(:call)
+          raise ArgumentError, "host_policy_pre_check on_request must respond to #call"
+        end
       end
       return unless @options.mode == ClientMode::EMPTY && config[:available_tools].nil?
 
@@ -1199,6 +1285,19 @@ module Copilot
 
       session._handle_memory_store(StoredMemory.from_hash(params))
       nil
+    end
+
+    # Handles +hostPolicy.preCheck+ by invoking the session's +host_policy_pre_check+
+    # callback. An unknown session, or one without the callback, answers JSON-RPC error
+    # -32600 "Host policy pre-check owner is unavailable".
+    def handle_host_policy_pre_check(params)
+      session_id = params.is_a?(Hash) ? params["sessionId"] : nil
+      session = @sessions_lock.synchronize { @sessions[session_id] }
+      unless session&._host_policy_pre_check?
+        raise JsonRpcError.new(-32600, CopilotSession::HOST_POLICY_OWNER_UNAVAILABLE)
+      end
+
+      session._handle_host_policy_pre_check(params)
     end
 
     # Answers +network.resolveProxy+ with +{ proxy: }+, or +{}+ to keep the runtime's
@@ -1413,7 +1512,7 @@ module Copilot
       token = config[:auth_token] || config[:github_token] || config[:git_hub_token]
       payload[:gitHubToken] = token if token
 
-      payload[:mcpServers] = config[:mcp_servers] if config[:mcp_servers]
+      payload[:mcpServers] = convert_mcp_servers(config[:mcp_servers]) if config[:mcp_servers]
 
       if config[:custom_agents]
         payload[:customAgents] = config[:custom_agents].map { |a|
@@ -1511,6 +1610,20 @@ module Copilot
       payload[:hasMemoryStore] = true if config[:store_memory]
       payload[:permissionMode] = config[:permission_mode] if config[:permission_mode]
 
+      # --- Protocol 4 event-path callbacks: slash commands and elicitation ---
+      if config[:commands]
+        payload[:commands] = config[:commands].map do |command|
+          { name: Copilot.command_field(command, :name).to_s,
+            description: Copilot.command_field(command, :description).to_s }
+        end
+      end
+      payload[:requestElicitation] = true if config[:on_elicitation_request]
+
+      # --- v3.2.0 options (root-level keys) ---
+      payload[:extensionSources] = convert_extension_sources(config[:extension_sources]) unless config[:extension_sources].nil?
+      # Sent whenever supplied, including an empty list (on resume it removes earlier paths).
+      payload[:extensionPaths] = config[:extension_paths].to_a unless config[:extension_paths].nil?
+
       unless resume
         # Create-only options.
         payload[:name] = config[:name] if config[:name]
@@ -1537,13 +1650,30 @@ module Copilot
       msg.respond_to?(:to_h) ? msg.to_h : msg
     end
 
-    def build_unsupported_tool_result(tool_name)
-      {
-        textResultForLlm: "Tool '#{tool_name}' is not supported by this client instance.",
-        resultType: ToolResultType::FAILURE,
-        error: "tool '#{tool_name}' not supported",
-        toolTelemetry: {},
-      }
+    # MCP server configs given as {MCPLocalServerConfig} / {MCPRemoteServerConfig} are sent
+    # in wire form; Hash values (already wire-shaped) pass through unchanged.
+    def convert_mcp_servers(servers)
+      return servers unless servers.is_a?(Hash)
+
+      servers.transform_values do |server|
+        if server.respond_to?(:to_wire)
+          server.to_wire
+        elsif server.is_a?(Struct)
+          server.to_h
+        else
+          server
+        end
+      end
+    end
+
+    # Only the extension source flags that are set are sent.
+    def convert_extension_sources(sources)
+      return sources.to_wire if sources.respond_to?(:to_wire)
+
+      h = sources.to_h
+      h.each_with_object({}) do |(key, value), wire|
+        wire[key.to_sym] = value unless value.nil?
+      end
     end
 
     # Check if a command exists on PATH.

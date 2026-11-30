@@ -4,6 +4,7 @@
 
 require "json"
 require "thread"
+require "timeout"
 
 module Copilot
   # Represents a single conversation session with the Copilot CLI.
@@ -24,6 +25,14 @@ module Copilot
   #
   #   session.destroy
   class CopilotSession
+    # @api private
+    # JSON-RPC error message for a +hostPolicy.preCheck+ request that no callback owns.
+    HOST_POLICY_OWNER_UNAVAILABLE = "Host policy pre-check owner is unavailable"
+
+    # In-flight external_tool.requested call; +claimed+ once its answer is being sent.
+    PendingExternalTool = Struct.new(:claimed)
+    private_constant :PendingExternalTool
+
     # @return [String] the unique session identifier
     attr_reader :session_id
 
@@ -66,6 +75,18 @@ module Copilot
 
       @memory_store_handler = nil
       @memory_store_lock    = Mutex.new
+
+      # requestId => token of the external_tool.requested calls this session is running
+      @pending_external_tools = {}
+      @external_tools_lock    = Mutex.new
+
+      @elicitation_handler = nil
+      @command_handlers    = {}
+      @mcp_auth_handler    = nil
+      @host_policy_pre_check_handler = nil
+      @callbacks_lock      = Mutex.new
+
+      @disconnected = false
 
       @destroy_callbacks = []
     end
@@ -315,6 +336,29 @@ module Copilot
       PermissionModeSetResult.from_hash(result.is_a?(Hash) ? result : {})
     end
 
+    # Read the session's permission capabilities (+session.permissions.getCapabilities+,
+    # experimental).
+    #
+    # @return [PermissionsCapabilities] +assisted_approval+, +bypass_permissions+ and, when the
+    #   runtime reports it, +host_policy_pre_check+ (nil otherwise)
+    def get_permission_capabilities
+      result = @rpc_client.request("session.permissions.getCapabilities", { sessionId: @session_id })
+      PermissionsCapabilities.from_hash(result.is_a?(Hash) ? result : {})
+    end
+
+    # Patch the session's permission policy (+session.permissions.configure+, experimental).
+    # Omitted fields are left unchanged.
+    #
+    # @param params [PermissionsConfigureParams, Hash] typed params, or a Hash with wire
+    #   (camelCase) keys such as +approveAllToolPermissionRequests+ or
+    #   +hostPolicyPreCheck: { enabled: true, policyRevision: 1 }+; nil values are not sent
+    # @return [Hash] the raw result (+{ "success" => true }+)
+    def configure_permissions(params = {})
+      wire = params.respond_to?(:to_wire) ? params.to_wire : params.to_h
+      wire = wire.reject { |_, value| value.nil? }
+      @rpc_client.request("session.permissions.configure", wire.merge(sessionId: @session_id))
+    end
+
     # Destroy this session and release associated resources.
     #
     # Sends +session.detach+ (falling back to +session.destroy+ on older CLIs), so
@@ -327,6 +371,7 @@ module Copilot
 
         @rpc_client.request("session.destroy", { sessionId: @session_id })
       end
+      _mark_disconnected
       @event_handlers_lock.synchronize do
         @event_handlers.clear
         @typed_event_handlers.clear
@@ -364,6 +409,8 @@ module Copilot
 
     # @api private
     def _dispatch_event(event)
+      _handle_broadcast_event(event)
+
       handlers = @event_handlers_lock.synchronize do
         typed = @typed_event_handlers[event.type]&.dup || []
         wildcard = @event_handlers.dup
@@ -375,6 +422,42 @@ module Copilot
       rescue StandardError => e
         $stderr.puts("[CopilotSDK] Session event handler error: #{e.class}: #{e.message}")
       end
+    end
+
+    # @api private
+    # Answers the broadcast request events of SDK protocol 4. Custom tools, permission
+    # prompts, elicitations, slash commands and MCP OAuth requests reach the client only as
+    # session events that are answered with session RPCs. Events arrive on the transport's
+    # reader thread, so every handler runs on its own thread: the answer RPC is read by the
+    # reader thread and must not wait on it.
+    def _handle_broadcast_event(event)
+      return if @disconnected
+
+      data = event.data.is_a?(Hash) ? event.data : {}
+      case event.type
+      when "external_tool.requested" then on_external_tool_requested(data)
+      when "external_tool.completed" then on_external_tool_completed(data)
+      when "permission.requested" then on_permission_requested(data)
+      when "elicitation.requested" then on_elicitation_requested(data)
+      when "command.execute" then on_command_execute(data)
+      when "mcp.oauth_required" then on_mcp_oauth_required(data)
+      end
+    rescue StandardError => e
+      $stderr.puts("[CopilotSDK] Failed to handle #{event.type} event: #{e.class}: #{e.message}")
+    end
+
+    # @api private
+    # Stops answering requests for this session: pending tool calls are dropped, progress
+    # reports and late answers are not sent.
+    def _mark_disconnected
+      @disconnected = true
+      @external_tools_lock.synchronize { @pending_external_tools.clear }
+      @callbacks_lock.synchronize { @host_policy_pre_check_handler = nil }
+    end
+
+    # @api private
+    def _disconnected?
+      @disconnected
     end
 
     # @api private
@@ -402,19 +485,58 @@ module Copilot
     end
 
     # @api private
-    def _handle_permission_request(request)
-      handler = @permission_handler_lock.synchronize { @permission_handler }
-      unless handler
-        return { kind: PermissionKind::DENIED_NO_APPROVAL }
-      end
+    def _register_elicitation_handler(handler)
+      @callbacks_lock.synchronize { @elicitation_handler = handler }
+    end
 
-      begin
-        perm_request = PermissionRequest.from_hash(request)
-        result = handler.call(perm_request, { session_id: @session_id })
-        result.is_a?(PermissionRequestResult) ? result.to_h : result
-      rescue StandardError
-        { kind: PermissionKind::DENIED_NO_APPROVAL }
+    # @api private
+    # @param commands [Array<CommandDefinition, Hash>] commands with optional +handler+ callables
+    def _register_commands(commands)
+      handlers = {}
+      (commands || []).each do |command|
+        name = Copilot.command_field(command, :name)
+        handler = Copilot.command_field(command, :handler)
+        handlers[name.to_s] = handler if name && handler
       end
+      @callbacks_lock.synchronize { @command_handlers = handlers }
+    end
+
+    # @api private
+    def _register_mcp_auth_handler(handler)
+      @callbacks_lock.synchronize { @mcp_auth_handler = handler }
+    end
+
+    # @api private
+    def _register_host_policy_pre_check(handler)
+      @callbacks_lock.synchronize { @host_policy_pre_check_handler = handler }
+    end
+
+    # @api private
+    # @return [Boolean] whether a host policy pre-check callback is registered
+    def _host_policy_pre_check?
+      !@callbacks_lock.synchronize { @host_policy_pre_check_handler }.nil?
+    end
+
+    # @api private
+    # Runs the host policy pre-check callback for a +hostPolicy.preCheck+ request.
+    #
+    # @param params [Hash] the raw request params
+    # @return [Hash] +{ decision:, policyRevision: }+
+    # @raise [JsonRpcError] -32600 when no callback is registered
+    def _handle_host_policy_pre_check(params)
+      handler = @callbacks_lock.synchronize { @host_policy_pre_check_handler }
+      raise JsonRpcError.new(-32600, HOST_POLICY_OWNER_UNAVAILABLE) if handler.nil? || @disconnected
+
+      request = HostPolicyPreCheckRequest.from_hash(params)
+      result = handler.call(request)
+      wire = result.respond_to?(:to_wire) ? result.to_wire : result
+      raise "Host policy pre-check callback must return a HostPolicyPreCheckResult or a Hash" unless wire.is_a?(Hash)
+
+      wire = wire.transform_keys(&:to_s)
+      revision = wire["policyRevision"]
+      revision = wire["policy_revision"] if revision.nil?
+      revision = request.policy_revision if revision.nil?
+      { decision: wire["decision"].to_s, policyRevision: revision }
     end
 
     # @api private
@@ -572,5 +694,356 @@ module Copilot
         nil
       end
     end
+
+    private
+
+    # ---- Broadcast request events (SDK protocol 4) ----
+
+    def on_external_tool_requested(data)
+      # hasHandler false: declared without a handler, the consumer answers it.
+      return if data["hasHandler"] == false
+
+      request_id = data["requestId"]
+      tool_name = data["toolName"]
+      return unless request_id.is_a?(String) && tool_name.is_a?(String)
+
+      # Never answer for a tool this session does not own: another connection may own it.
+      handler = _get_tool_handler(tool_name)
+      return unless handler
+
+      token = PendingExternalTool.new(false)
+      @external_tools_lock.synchronize do
+        return if @disconnected || @pending_external_tools.key?(request_id)
+
+        @pending_external_tools[request_id] = token
+      end
+      Thread.new { run_external_tool(request_id, tool_name, data, handler, token) }
+    end
+
+    def on_external_tool_completed(data)
+      request_id = data["requestId"]
+      return unless request_id.is_a?(String)
+
+      # Still running and unclaimed: the runtime settled the call another way, so the result
+      # of the running handler must not be sent. A claimed call is being answered already.
+      @external_tools_lock.synchronize do
+        entry = @pending_external_tools[request_id]
+        @pending_external_tools.delete(request_id) if entry && !entry.claimed
+      end
+    end
+
+    def run_external_tool(request_id, tool_name, data, handler, token)
+      arguments = data["arguments"]
+      invocation = ToolInvocation.new(
+        session_id: @session_id,
+        tool_call_id: data["toolCallId"],
+        tool_name: tool_name,
+        arguments: arguments,
+        request_id: request_id,
+        traceparent: data["traceparent"],
+        tracestate: data["tracestate"]
+      )
+      invocation._progress_reporter = ->(message) { report_tool_progress(request_id, message) }
+
+      claimed = false
+      begin
+        begin
+          raw = handler.call(arguments, invocation)
+        ensure
+          # A handler can retain its invocation; progress ends with the handler.
+          invocation._progress_reporter = nil
+        end
+        result = Copilot.normalize_tool_result(raw)
+        return unless claim_external_tool(request_id, token)
+
+        claimed = true
+        answer_tool_call(request_id, result: result)
+      rescue StandardError => e
+        if claimed
+          # The result never reached the runtime, which is still waiting: answer with the failure.
+          return if @disconnected
+
+          $stderr.puts("[CopilotSDK] External tool result delivery failed (#{tool_name}): #{e.class}: #{e.message}")
+        elsif !claim_external_tool(request_id, token)
+          return
+        end
+        answer_tool_error(request_id, error_message(e), retry_once: !claimed)
+      end
+    rescue StandardError => e
+      $stderr.puts("[CopilotSDK] External tool #{tool_name} failed: #{e.class}: #{e.message}")
+    ensure
+      @external_tools_lock.synchronize do
+        @pending_external_tools.delete(request_id) if @pending_external_tools[request_id].equal?(token)
+      end
+    end
+
+    # Claims a running call for answering. Marked before the answer is sent, so an
+    # external_tool.completed that overtakes the answer's response is not a cancellation; the
+    # request id stays in flight (duplicates are ignored) until the answer completes.
+    def claim_external_tool(request_id, token)
+      @external_tools_lock.synchronize do
+        return false if @disconnected || token.claimed || !@pending_external_tools[request_id].equal?(token)
+
+        token.claimed = true
+      end
+    end
+
+    # A { success: false } result means another client answered first or the request is
+    # gone; it is not an error.
+    def answer_tool_call(request_id, result:)
+      @rpc_client.request("session.tools.handlePendingToolCall",
+                          { sessionId: @session_id, requestId: request_id, result: result })
+    end
+
+    def answer_tool_error(request_id, message, retry_once:)
+      attempts = retry_once ? 2 : 1
+      attempts.times do |attempt|
+        return if @disconnected
+
+        begin
+          @rpc_client.request("session.tools.handlePendingToolCall",
+                              { sessionId: @session_id, requestId: request_id, error: message })
+          return
+        rescue StandardError => e
+          return if attempt == attempts - 1 || @disconnected
+
+          $stderr.puts("[CopilotSDK] External tool error delivery failed: #{e.class}: #{e.message}")
+          message = error_message(e)
+        end
+      end
+    end
+
+    def report_tool_progress(request_id, message)
+      return if @disconnected
+
+      @rpc_client.request("session.tools.reportProgress",
+                          { sessionId: @session_id, requestId: request_id, message: message })
+      nil
+    rescue StandardError
+      # Progress is best-effort and never fails the tool call.
+      nil
+    end
+
+    def on_permission_requested(data)
+      # Already resolved by a permissionRequest hook; no client action needed.
+      return if data["resolvedByHook"] == true
+
+      handler = @permission_handler_lock.synchronize { @permission_handler }
+      request_id = data["requestId"]
+      return unless handler && request_id.is_a?(String)
+
+      Thread.new { run_permission_handler(handler, request_id, data) }
+    end
+
+    def run_permission_handler(handler, request_id, data)
+      raw_request = data["permissionRequest"].is_a?(Hash) ? data["permissionRequest"] : {}
+      context = { session_id: @session_id, request_id: request_id }
+      {
+        prompt_request: "promptRequest", agent_mode: "agentMode", permission_mode: "permissionMode",
+        owner_session_id: "ownerSessionId", assisted_approval_assessment: "assistedApprovalAssessment",
+        program_tool_call_id: "programToolCallId"
+      }.each { |key, wire_key| context[key] = data[wire_key] if data.key?(wire_key) }
+
+      result = Copilot.permission_result_to_wire(handler.call(PermissionRequest.from_hash(raw_request), context))
+      return if result.nil? || @disconnected
+
+      @rpc_client.request("session.permissions.handlePendingPermissionRequest",
+                          { sessionId: @session_id, requestId: request_id, result: result })
+    rescue StandardError => e
+      return if @disconnected
+
+      $stderr.puts("[CopilotSDK] Permission handler or response delivery failed: #{e.class}: #{e.message}")
+      begin
+        @rpc_client.request("session.permissions.handlePendingPermissionRequest",
+                            { sessionId: @session_id, requestId: request_id,
+                              result: { kind: PermissionKind::USER_NOT_AVAILABLE } })
+      rescue StandardError
+        # Connection lost or the request is gone; nothing else to do.
+      end
+    end
+
+    def on_elicitation_requested(data)
+      handler = @callbacks_lock.synchronize { @elicitation_handler }
+      request_id = data["requestId"]
+      return unless handler && request_id.is_a?(String)
+
+      Thread.new { run_elicitation_handler(handler, request_id, data) }
+    end
+
+    def run_elicitation_handler(handler, request_id, data)
+      context = ElicitationContext.new(
+        session_id: @session_id,
+        message: data["message"],
+        requested_schema: data["requestedSchema"],
+        mode: data["mode"],
+        elicitation_source: data["elicitationSource"],
+        url: data["url"],
+        request_id: request_id,
+        meta: data["_meta"]
+      )
+      result = Copilot.elicitation_result_to_wire(handler.call(context))
+      @rpc_client.request("session.ui.handlePendingElicitation",
+                          { sessionId: @session_id, requestId: request_id, result: result })
+    rescue StandardError
+      # The handler failed: cancel so the request does not hang.
+      begin
+        @rpc_client.request("session.ui.handlePendingElicitation",
+                            { sessionId: @session_id, requestId: request_id, result: { action: "cancel" } })
+      rescue StandardError
+        # Connection lost or the request is gone; nothing else to do.
+      end
+    end
+
+    def on_command_execute(data)
+      request_id = data["requestId"]
+      return unless request_id.is_a?(String)
+
+      Thread.new { run_command_handler(request_id, data) }
+    end
+
+    def run_command_handler(request_id, data)
+      command_name = data["commandName"].to_s
+      handler = @callbacks_lock.synchronize { @command_handlers[command_name] }
+      unless handler
+        answer_command(request_id, "Unknown command: #{command_name}")
+        return
+      end
+
+      begin
+        handler.call(CommandContext.new(session_id: @session_id, command: data["command"].to_s,
+                                        command_name: command_name, args: data["args"].to_s))
+      rescue StandardError => e
+        answer_command(request_id, error_message(e)) unless @disconnected
+        return
+      end
+      answer_command(request_id, nil) unless @disconnected
+    end
+
+    def answer_command(request_id, error)
+      params = { sessionId: @session_id, requestId: request_id }
+      params[:error] = error if error
+      @rpc_client.request("session.commands.handlePendingCommand", params)
+    rescue StandardError
+      # Connection lost or the request is gone; nothing else to do.
+    end
+
+    def on_mcp_oauth_required(data)
+      request_id = data["requestId"]
+      return unless request_id.is_a?(String)
+
+      handler = @callbacks_lock.synchronize { @mcp_auth_handler }
+      unless handler
+        $stderr.puts("[CopilotSDK] Received MCP OAuth request without a registered MCP auth handler. " \
+                     "SessionId=#{@session_id}, RequestId=#{request_id}")
+        return
+      end
+      Thread.new { run_mcp_auth_handler(handler, request_id, data) }
+    end
+
+    def run_mcp_auth_handler(handler, request_id, data)
+      request = McpAuthRequest.from_hash(data)
+      result = Copilot.mcp_auth_result_to_wire(handler.call(request, { session_id: @session_id }), request)
+      @rpc_client.request("session.mcp.oauth.handlePendingRequest",
+                          { sessionId: @session_id, requestId: request_id, result: result })
+    rescue StandardError
+      begin
+        @rpc_client.request("session.mcp.oauth.handlePendingRequest",
+                            { sessionId: @session_id, requestId: request_id, result: { kind: "cancelled" } })
+      rescue StandardError
+        # Connection lost or the request is gone; nothing else to do.
+      end
+    end
+
+    # A non-empty message: an empty error reads as no error.
+    def error_message(error)
+      message = (error.is_a?(JsonRpcError) ? error.rpc_message : error.message).to_s
+      message.empty? ? error.class.name : message
+    end
+  end
+
+  # Legacy permission result kinds mapped to "approve-once" on the wire.
+  LEGACY_APPROVE_PERMISSION_KINDS = %w[approved approve allow].freeze
+  private_constant :LEGACY_APPROVE_PERMISSION_KINDS
+
+  # @api private
+  # Converts a permission handler result (a {PermissionRequestResult}, a Hash with +kind+,
+  # or a kind String) into an SDK protocol 4 decision. Legacy values are mapped: "approved"
+  # becomes "approve-once" and every denial ("denied-*", "deny") becomes "reject".
+  #
+  # @return [Hash, nil] the decision, or nil for "no-result" (leave the request unanswered)
+  # @raise [ArgumentError] when the result has no kind
+  def self.permission_result_to_wire(result)
+    h = if result.is_a?(String) || result.is_a?(Symbol)
+          { "kind" => result.to_s }
+        elsif result.is_a?(Hash) || result.is_a?(Struct)
+          result.to_h.transform_keys(&:to_s)
+        end
+    kind = h && h["kind"]
+    raise ArgumentError, "Permission handler must return a PermissionRequestResult or a Hash with :kind" if kind.nil?
+
+    kind = kind.to_s
+    return nil if kind == PermissionKind::NO_RESULT
+    return { kind: PermissionKind::APPROVE_ONCE } if LEGACY_APPROVE_PERMISSION_KINDS.include?(kind)
+
+    if kind == "deny" || kind.start_with?("denied")
+      decision = { kind: PermissionKind::REJECT }
+      decision[:feedback] = h["feedback"] if h["feedback"].is_a?(String)
+      return decision
+    end
+
+    h.reject { |key, value| value.nil? || key == "rules" }.merge("kind" => kind)
+  end
+
+  # @api private
+  # Converts an elicitation handler result ({ElicitationResult} or a Hash with +action+)
+  # into the +session.ui.handlePendingElicitation+ result.
+  #
+  # @raise [ArgumentError] when the action is not "accept", "decline" or "cancel"
+  def self.elicitation_result_to_wire(result)
+    h = result.is_a?(Hash) || result.is_a?(Struct) ? result.to_h.transform_keys(&:to_s) : {}
+    action = h["action"].to_s
+    unless %w[accept decline cancel].include?(action)
+      raise ArgumentError, "Elicitation handler must return an ElicitationResult with action accept, decline or cancel"
+    end
+
+    wire = { action: action }
+    wire[:content] = h["content"] if h["content"]
+    meta = h.key?("_meta") ? h["_meta"] : h["meta"]
+    wire[:_meta] = meta unless meta.nil?
+    wire
+  end
+
+  # @api private
+  # Converts an MCP auth handler result into the +session.mcp.oauth.handlePendingRequest+
+  # result: a Hash (or Struct) with +access_token+ / +accessToken+ (and optional token type
+  # and lifetime), a non-empty token String, +{ kind: "cancelled" }+, or
+  # +{ kind: "runtimeRefresh" }+ for a refresh request that supports it. Anything else cancels.
+  def self.mcp_auth_result_to_wire(result, request)
+    return { kind: "token", accessToken: result } if result.is_a?(String) && !result.empty?
+
+    h = result.is_a?(Hash) || result.is_a?(Struct) ? result.to_h.transform_keys(&:to_s) : {}
+    return { kind: "cancelled" } if h["kind"].to_s == "cancelled"
+
+    token = h["accessToken"] || h["access_token"]
+    if token.is_a?(String) && !token.empty?
+      wire = { kind: "token", accessToken: token }
+      token_type = h["tokenType"] || h["token_type"]
+      expires_in = h.key?("expiresIn") ? h["expiresIn"] : h["expires_in"]
+      wire[:tokenType] = token_type if token_type
+      wire[:expiresIn] = expires_in unless expires_in.nil?
+      return wire
+    end
+    return { kind: "runtimeRefresh" } if h["kind"].to_s == "runtimeRefresh" && request.runtime_refresh_supported
+
+    { kind: "cancelled" }
+  end
+
+  # @api private
+  # Reads a field of a command definition given as a {CommandDefinition} or a Hash.
+  def self.command_field(command, field)
+    return command.public_send(field) if command.respond_to?(field)
+    return command[field] || command[field.to_s] if command.is_a?(Hash)
+
+    nil
   end
 end

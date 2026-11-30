@@ -8,6 +8,12 @@ Your application needs to give the AI assistant the ability to call custom COBOL
 
 ## Defining a Simple Tool
 
+A tool is a CALLable program named in `WS-TOOL-HANDLER-PGM`. The session engine sends the
+definition (`WS-TOOL-DEF`) in the create payload, and SDK protocol 4 asks for the tool with an
+`external_tool.requested` session event: the engine CALLs your program and answers with
+`session.tools.handlePendingToolCall`. Name a permission program as well: without
+`permissions.request` the runtime denies custom tools without asking.
+
 ```cobol
        IDENTIFICATION DIVISION.
        PROGRAM-ID. TOOL-EXAMPLE.
@@ -16,88 +22,86 @@ Your application needs to give the AI assistant the ability to call custom COBOL
        WORKING-STORAGE SECTION.
        COPY "COPILOT-TYPES.cpy".
        COPY "COPILOT-VERSION.cpy".
-
-       01  WS-TOOL-JSON             PIC X(2048) VALUE SPACES.
-       01  WS-TOOL-PTR              PIC 9(5) VALUE 1.
+       COPY "COPILOT-SESSION-WS.cpy".
 
        PROCEDURE DIVISION.
        MAIN-PARA.
            CALL "COPILOT-CLIENT-INIT"
                USING WS-CLIENT-OPTIONS WS-RETURN-CODE
 
-      *    Define a tool that returns current date
+      *    Define a tool that returns the current date
            MOVE "get_date" TO WS-TOOL-NAME
            MOVE "Returns the current system date"
                TO WS-TOOL-DESCRIPTION
            MOVE '{"type":"object","properties":{}}'
                TO WS-TOOL-SCHEMA
+           MOVE "GET-DATE-TOOL" TO WS-TOOL-HANDLER-PGM
+           MOVE "APPROVE-TOOLS" TO WS-PERMISSION-PGM
 
-      *    Build tool registration JSON
-           PERFORM BUILD-TOOL-JSON
-
-      *    Create session with tools
+      *    Create the session with the tool
            MOVE "tool-agent" TO WS-SESS-AGENT-NAME
            MOVE "1.0.0" TO WS-SESS-AGENT-VER
-           CALL "COPILOT-SESSION" USING WS-SESSION-CONFIG
-               WS-SESSION-STATE WS-RETURN-CODE
+           PERFORM CREATE-SESSION THRU CREATE-SESSION-EXIT
 
       *    Ask something that triggers the tool
            MOVE "What is today's date?" TO WS-SEND-MESSAGE
-           CALL "COPILOT-SESSION" USING WS-SEND-OPTIONS
-               WS-SEND-RESULT WS-RETURN-CODE
+           PERFORM SEND-MESSAGE THRU SEND-MESSAGE-EXIT
            DISPLAY "Response: "
                FUNCTION TRIM(WS-RESULT-MESSAGE)
 
+           PERFORM DESTROY-SESSION THRU DESTROY-SESSION-EXIT
            CALL "COPILOT-CLIENT-STOP" USING WS-RETURN-CODE
            STOP RUN
            .
 
-       BUILD-TOOL-JSON.
-           MOVE SPACES TO WS-TOOL-JSON
-           MOVE 1 TO WS-TOOL-PTR
-           STRING
-               '{"name":"'
-               FUNCTION TRIM(WS-TOOL-NAME)
-               '","description":"'
-               FUNCTION TRIM(WS-TOOL-DESCRIPTION)
-               '","inputSchema":'
-               FUNCTION TRIM(WS-TOOL-SCHEMA)
-               '}'
-               DELIMITED SIZE
-               INTO WS-TOOL-JSON
-               WITH POINTER WS-TOOL-PTR
-           END-STRING
-           .
+       COPY "COPILOT-SESSION-PROC.cpy".
+```
+
+Link the callback programs with the main program:
+
+```bash
+cobc -x -I src -o tool-example tool-example.cob tool-programs.cob \
+  src/COPILOT-CLIENT.cob src/copilot_pipe.c
 ```
 
 ## Handling Tool Invocations
 
-When the assistant calls your tool, you receive a tool invocation event:
+The tool program receives the call in `WS-TOOL-INVOCATION` (`WS-INVOKE-NAME`, the raw JSON
+arguments in `WS-INVOKE-ARGS`, the tool call id and the pending request id) and fills
+`WS-TOOL-RESULT`. `TOOL-FAILED` sends `WS-TRES-OUTPUT` back as the error.
 
 ```cobol
-       HANDLE-TOOL-CALL.
-           EVALUATE WS-INVOKE-NAME
-               WHEN "get_date"
-                   PERFORM TOOL-GET-DATE
-               WHEN "lookup_account"
-                   PERFORM TOOL-LOOKUP-ACCOUNT
-               WHEN OTHER
-                   MOVE 0 TO WS-TRES-SUCCESS
-                   MOVE "Unknown tool" TO WS-TRES-OUTPUT
-           END-EVALUATE
-           .
-
-       TOOL-GET-DATE.
-           MOVE 1 TO WS-TRES-SUCCESS
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. GET-DATE-TOOL.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       COPY "COPILOT-TYPES.cpy".
+       PROCEDURE DIVISION USING WS-TOOL-INVOCATION WS-TOOL-RESULT.
+      *    Optional, experimental and best-effort progress report
+           MOVE "Reading the system clock" TO WS-INVOKE-PROGRESS
+           CALL "COPILOT-REPORT-PROGRESS" USING WS-TOOL-INVOCATION
+           SET TOOL-SUCCEEDED TO TRUE
            MOVE FUNCTION CURRENT-DATE(1:8) TO WS-TRES-OUTPUT
-           .
+           GOBACK.
+       END PROGRAM GET-DATE-TOOL.
 
-       TOOL-LOOKUP-ACCOUNT.
-           MOVE 1 TO WS-TRES-SUCCESS
-      *    Parse WS-INVOKE-ARGS for "account_id" and look up
-           MOVE "Account: ACME Corp, Balance: $42,000"
-               TO WS-TRES-OUTPUT
-           .
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. APPROVE-TOOLS.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       COPY "COPILOT-TYPES.cpy".
+       PROCEDURE DIVISION USING WS-PERMISSION-REQUEST
+           WS-PERMISSION-RESULT.
+      *    Protocol 4 decisions: approve-once, approve-for-session,
+      *    approve-for-location, reject (optional feedback) or
+      *    user-not-available
+           IF WS-PRQ-KIND = "custom-tool"
+               SET PRS-APPROVE-ONCE TO TRUE
+           ELSE
+               SET PRS-REJECT TO TRUE
+           END-IF
+           GOBACK.
+       END PROGRAM APPROVE-TOOLS.
 ```
 
 ## Tool with Parameters
@@ -108,6 +112,7 @@ When the assistant calls your tool, you receive a tool invocation event:
            MOVE "search_records" TO WS-TOOL-NAME
            MOVE "Search business records by keyword"
                TO WS-TOOL-DESCRIPTION
+           MOVE SPACES TO WS-TOOL-SCHEMA
            STRING
                '{"type":"object",'
                '"properties":{"query":{"type":"string",'
@@ -116,5 +121,9 @@ When the assistant calls your tool, you receive a tool invocation event:
                DELIMITED SIZE
                INTO WS-TOOL-SCHEMA
            END-STRING
+           MOVE "SEARCH-TOOL" TO WS-TOOL-HANDLER-PGM
            .
 ```
+
+One tool definition (`WS-TOOL-DEF`) is sent per session; a single tool program can serve
+several behaviors by inspecting `WS-INVOKE-ARGS`.

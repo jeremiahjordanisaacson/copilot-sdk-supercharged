@@ -15,10 +15,15 @@ The SDK follows the same patterns as all other SDKs in this repository (see the 
 │   Haskell Client   │ ◄────── Content-Length framing ──────► │  Copilot CLI    │
 │                    │                                       │  (--headless    │
 │  CopilotClient     │  Requests:  session.create/send/etc   │   --stdio)      │
-│  CopilotSession    │  Server→:  tool.call, permission.*   │                 │
+│  CopilotSession    │  Server→:  userInput, hooks, ...     │                 │
 │  JsonRpcClient     │  Notifs:   session.event             │                 │
 └────────────────────┘                                       └─────────────────┘
 ```
+
+Custom tool calls, permission prompts, elicitation, and slash commands arrive
+as broadcast `session.event` notifications (SDK protocol 4); the session runs
+your handler on its own thread and answers with a session RPC (see
+[JSON-RPC Protocol](#json-rpc-protocol)).
 
 ### Modules
 
@@ -93,6 +98,140 @@ main = do
   _ <- stopClient client
   pure ()
 ```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+These v3.2.0 additions are optional; existing code compiles unchanged. Items
+marked experimental may change in future runtime versions.
+
+### Tool progress (experimental)
+
+A tool handler can report progress while it runs with `reportToolProgress`
+(exported by `Copilot.Session` and `Copilot.DefineTool`), passing the
+`ToolInvocation` it received:
+
+```haskell
+slowTool :: Tool
+slowTool = defineTool "index_repo" (Just "Index the repository") Nothing $ \_args inv -> do
+  reportToolProgress inv "Scanning files"
+  -- ... work ...
+  reportToolProgress inv "Building the index"
+  pure (ToolResultText "done")
+```
+
+The SDK sends `session.tools.reportProgress` (`sessionId`, the call's
+`requestId`, `message`) and the runtime emits a `tool.execution_progress`
+session event with the call's `toolCallId` and the message as
+`progressMessage`. Reporting is best effort: failures, including runtimes
+without the method (CLI 1.0.113 answers method-not-found), are ignored and never
+fail the tool call. Calls after the handler returned or after the session
+disconnected do nothing. `toolRequestId inv` returns the call's `requestId`
+while the handler runs. `ToolInvocation` keeps its four fields, so code that
+builds invocations (for example in tests) still compiles.
+
+### MCP tool deferral
+
+`scMcpDeferTools` (`rscMcpDeferTools` on resume) sets `deferTools` for servers
+in `scMcpServers`, by server name, for both local (stdio) and remote (http/sse)
+servers. `mcpDeferToolsNever` keeps a server's tools in the model's initial
+tool list even when tool search is enabled; `mcpDeferToolsAuto` lets the
+runtime defer them behind tool search. A server without an entry uses the
+runtime default. (The MCP server records keep their fields, so this is a
+separate option.)
+
+```haskell
+session <- createSession client defaultSessionConfig
+  { scMcpServers    = Just (Map.fromList [("docs", docsServer)])
+  , scMcpDeferTools = Just (Map.fromList [("docs", mcpDeferToolsNever)])
+  }
+```
+
+### Extension sources and host extension paths
+
+`scExtensionSources` (`ExtensionSources`: `esUser`, `esProject`, `esPlugins`,
+start from `defaultExtensionSources`) selects extension discovery sources and
+is sent as the root-level `extensionSources` with only the members you set; for
+example `esPlugins = Just False` excludes plugin extension processes.
+`scExtensionPaths` supplies standalone `extension.mjs` / `extension.cjs` /
+`extension.js` modules trusted by the host and is sent whenever it is `Just`,
+including `Just []` (on resume an empty list removes previously supplied
+entries). Neither option enables extensions or grants trust, relative paths
+resolve against the session working directory, warm resumes cannot change
+source overrides, and both need a supporting runtime. The resume options are
+`rscExtensionSources` and `rscExtensionPaths`.
+
+### Host policy pre-check (experimental)
+
+`scHostPolicyPreCheck` (`rscHostPolicyPreCheck` on resume; re-supply it on
+every resume) takes `HostPolicyPreCheckOptions { hpcoPolicyRevision,
+hpcoOnRequest }`. It is never sent in the create or resume payload: after the
+session is created the SDK calls `session.permissions.getCapabilities` and,
+only when the runtime reports `hostPolicyPreCheck: true`, enables it with
+`session.permissions.configure`. The runtime then sends `hostPolicy.preCheck`
+requests; your callback receives a `HostPolicyPreCheckRequest` and must decide
+without prompting or side effects, answering `HostPolicyApprove` (the request
+proceeds) or `HostPolicyDefer` (the normal Assisted Permissions flow decides)
+with the policy revision used. A request for a session without a callback gets
+JSON-RPC error -32600 `Host policy pre-check owner is unavailable`.
+Unsupported and remote runtimes ignore the option.
+
+```haskell
+session <- createSession client defaultSessionConfig
+  { scHostPolicyPreCheck = Just HostPolicyPreCheckOptions
+      { hpcoPolicyRevision = 3
+      , hpcoOnRequest = \req -> pure HostPolicyPreCheckResult
+          { hpcrDecision = HostPolicyDefer, hpcrPolicyRevision = hpcPolicyRevision req }
+      }
+  }
+```
+
+The two session RPCs are also public: `getPermissionsCapabilities session`
+(returns `PermissionsCapabilities`) and `configurePermissions session params`
+(any `PermissionsConfigureParams` members as a JSON object; returns the
+`success` flag).
+
+### Runtime command catalog (experimental)
+
+`listRuntimeCommands client defaultRuntimeCommandCatalogRequest
+{ rccIncludeUnavailable = Just True }` calls the server-scoped `commands.list`
+(each parameter only when set, `{}` by default) and returns the raw
+`CommandList` (`commands`: `name`, `description`, `kind`,
+`allowDuringAgentExecution`, and optional members such as `aliases` and
+`input`). It is not a session's command list.
+
+### Context board consolidation prompt (experimental)
+
+`getContextBoardConsolidationPrompt client` returns the runtime-owned
+instructions for an agent that consolidates a session context board
+(`contextBoard.getConsolidationPrompt`).
+
+### Event `occurredAt`
+
+`seOccurredAt evt` is the envelope's `occurredAt` (ISO 8601) when the runtime
+sends it. For copies recorded later, such as a sub-agent's event forwarded to
+its parent, `seTimestamp` is when the copy was recorded and `seOccurredAt` is
+when the event happened. `SessionEvent` stays a seven-field record pattern, so
+code that builds or matches events still compiles (such events have no
+`occurredAt`).
+
+### Other changes in this release
+
+- Tool calls, permission prompts, elicitation (`scOnElicitationRequest`), and
+  slash commands (`scCommands`) are answered through the protocol 4 session
+  events; the previous `tool.call` / `permission.request` handlers never ran
+  with a protocol 4 CLI. Create and resume now send `hasHandler`,
+  `requestElicitation`, and the declared `commands`.
+- `startClientOnHandles` connects over handles you already have (a CLI server
+  started separately, or an in-process fake in tests) instead of spawning the
+  CLI.
+- Without `ccoCliPath` the client spawns `COPILOT_CLI_PATH` when it is set.
+  With `ccoGithubToken` and no `ccoEnv`, the CLI now inherits this process's
+  environment (plus the token variable) instead of an environment holding only
+  the token. The CLI's stderr is drained so a chatty CLI never blocks.
+- `sendAndWait` waits for `session.idle` with a single STM transaction; the
+  previous polling could miss the idle signal and time out.
+- `SessionError` (`SessionRpcError`, `SessionTimeout`, `SessionErrorEvent`) is
+  exported from `Copilot.Session`.
 
 ## What's New in v3.1.0
 
@@ -418,6 +557,15 @@ searchTool = defineSimpleTool
 -- createSession client defaultSessionConfig { scTools = [searchTool] }
 ```
 
+The runtime requests a call with the `external_tool.requested` session event.
+The session runs the handler on its own thread and answers with
+`session.tools.handlePendingToolCall`; an exception becomes the call's
+`error`. Each `Tool` is declared with `hasHandler: true`, and events for tools
+this session did not register are left to other connections. Custom tools
+also need a permission handler (see below): without one the runtime denies
+them. Handlers can report progress with `reportToolProgress` (see
+[Tool Progress, MCP Tool Deferral, and Extension Sources](#tool-progress-mcp-tool-deferral-and-extension-sources)).
+
 For full control over the result type, use `defineTool` instead of `defineSimpleTool`:
 
 ```haskell
@@ -443,9 +591,27 @@ Register a handler to control tool permissions:
 session <- createSession client defaultSessionConfig
   { scOnPermissionRequest = Just $ \req sessionId -> do
       putStrLn $ "Permission requested: " ++ show (prKind req)
-      pure $ PermissionRequestResult "approved" Nothing
+      pure $ PermissionRequestResult permissionApproveOnce Nothing
   }
 ```
+
+Setting `scOnPermissionRequest` sends `permissions.request: true`; without it
+the runtime denies custom tools without asking. Prompts arrive as
+`permission.requested` session events (the handler receives the
+`permissionRequest`, whose `prKind` is for example `custom-tool`, `read`,
+`write`, `shell`, `url`, or `mcp`) and are answered with
+`session.permissions.handlePendingPermissionRequest`. Requests already
+resolved by a hook are not passed to the handler.
+
+Return one of the protocol 4 kinds in `prrKind`: `permissionApproveOnce`
+(`approve-once`), `permissionApproveForSession`, `permissionApproveForLocation`,
+`permissionReject`, or `permissionUserNotAvailable`; `permissionNoResult` leaves
+the request unanswered (for example for another client). Legacy kinds are still
+accepted and sent as their protocol 4 equivalents (`permissionKindToWire`):
+`approved` becomes `approve-once`, and every denial (`denied-interactively-by-user`,
+`denied-by-rules`, `denied-no-approval-rule-and-could-not-request-from-user`, ...)
+becomes `reject`. A handler that throws answers `user-not-available`.
+`prrRules` is not sent with protocol 4 answers.
 
 ## User Input Handling
 
@@ -703,20 +869,33 @@ Content-Length: 123\r\n
 | `session.model.switchAutoTier` | Change the Auto routing tier |
 | `session.managedSettings.recheckPolicyHelper` | Re-run the policy helper |
 | `session.permissions.setMode` | Set the permission mode |
+| `session.permissions.getCapabilities` | Permission capabilities (`getPermissionsCapabilities`) |
+| `session.permissions.configure` | Configure permissions (`configurePermissions`) |
+| `session.tools.handlePendingToolCall` | Answer an `external_tool.requested` event |
+| `session.tools.reportProgress` | Report tool progress (`reportToolProgress`, experimental) |
+| `session.permissions.handlePendingPermissionRequest` | Answer a `permission.requested` event |
+| `session.ui.handlePendingElicitation` | Answer an `elicitation.requested` event |
+| `session.commands.handlePendingCommand` | Answer a `command.execute` event |
+| `session.mcp.oauth.handlePendingRequest` | Answer an `mcp.oauth_required` event (`scOnMcpAuthRequest`) |
+| `commands.list` | Runtime command catalog (`listRuntimeCommands`, experimental) |
+| `contextBoard.getConsolidationPrompt` | Context board consolidation prompt (experimental) |
 
 ### Server-to-Client Requests
 
 | Method | Description |
 |--------|-------------|
-| `tool.call` | Execute a registered tool |
-| `permission.request` | Request permission for an operation |
 | `userInput.request` | Request user input |
 | `hooks.invoke` | Invoke a session hook (including `subagentStart` / `subagentStop`) |
-| `exitPlanMode.request` | Ask to leave plan mode |
+| `exitPlanMode.request` | Ask to leave plan mode (answered with `{"approved": ...}`) |
+| `hostPolicy.preCheck` | Host policy pre-check (`scHostPolicyPreCheck`, experimental) |
 | `gitHubToken.getToken` | Ask a GitHub token provider for a token |
 | `shellAuthentication.request` / `shellAuthentication.cancel` | Answer (or cancel) a shell authentication prompt |
 | `memoryStore.store` | Store a memory |
 | `network.resolveProxy`, `network.authenticateNegotiate`, `network.authenticateBasic` | Network callbacks |
+
+The CLI never sends `tool.call` or `permission.request` requests under SDK
+protocol 4; custom tools, permission prompts, elicitation, slash commands, and
+MCP OAuth requests arrive as the broadcast session events below.
 
 ### Server-to-Client Notifications
 
@@ -725,11 +904,32 @@ Content-Length: 123\r\n
 | `session.event` | Session event (message, idle, error, etc.) |
 | `session.lifecycle` | Session lifecycle event (created, deleted, etc.) |
 
+| Broadcast event (`session.event`) | Handler | Answer |
+|--------|---------|--------|
+| `external_tool.requested` | the `Tool` named by `toolName` | `session.tools.handlePendingToolCall` (`result` or `error`) |
+| `external_tool.completed` | (stops tracking the call) | none |
+| `permission.requested` | `scOnPermissionRequest` | `session.permissions.handlePendingPermissionRequest` |
+| `elicitation.requested` | `scOnElicitationRequest` | `session.ui.handlePendingElicitation` (`cancel` when it fails) |
+| `command.execute` | the `scCommands` entry named by `commandName` | `session.commands.handlePendingCommand` |
+| `mcp.oauth_required` | `scOnMcpAuthRequest` | `session.mcp.oauth.handlePendingRequest` |
+
+A `{"success": false}` answer (another connection answered first) is not an
+error.
+
 ## Building
 
 ```bash
 cabal build
 ```
+
+## Testing
+
+```bash
+cabal test unit   # protocol 4 dispatch and v3.2 options against an in-process fake server
+cabal test e2e    # end-to-end tests with the replaying proxy and the real CLI
+```
+
+The real-CLI conformance client is in [`conformance/`](conformance/README.md).
 
 ## Running the Example
 
@@ -749,4 +949,6 @@ servers that report a different version.
 - The JSON-RPC client uses STM (`TVar`, `TMVar`) for thread-safe pending request tracking
 - A write lock (`TMVar`) ensures atomic message writing to the CLI stdin
 - Session event handlers are called synchronously; handler exceptions are caught and ignored
+- Tool, permission, elicitation, command, and MCP OAuth handlers run on their own threads, so they can make SDK calls without blocking the reader
 - The async reader thread runs continuously in the background, dispatching messages
+- When the connection closes, pending requests fail instead of waiting forever

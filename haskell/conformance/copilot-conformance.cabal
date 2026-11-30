@@ -1,0 +1,16 @@
+cabal-version:      3.0
+name:               copilot-conformance
+version:            0
+synopsis:           Protocol conformance client for the Haskell Copilot SDK (not published)
+build-type:         Simple
+
+executable copilot-conformance
+  main-is:          Conformance.hs
+  build-depends:
+    , aeson        >=2.0   && <2.3
+    , base         >=4.14  && <5
+    , bytestring   >=0.10  && <0.13
+    , copilot-sdk-supercharged
+    , text         >=1.2   && <2.2
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded -rtsopts -with-rtsopts=-N

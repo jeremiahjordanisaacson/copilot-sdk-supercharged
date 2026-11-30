@@ -89,15 +89,17 @@ Future<void> main() async {
       // model: 'gpt-4o', // Uncomment to specify a model.
       tools: [weatherTool, timeTool],
 
-      // Permission handler: approve all read operations, deny writes.
+      // Permission handler: approve reads and this client's custom tools,
+      // reject everything else.
       onPermissionRequest: (request, context) async {
         print('[Permission] ${request.kind} requested');
-        if (request.kind == 'read') {
-          return const PermissionRequestResult(kind: 'approved');
+        if (request.kind == 'read' || request.kind == 'custom-tool') {
+          return const PermissionRequestResult(
+              kind: PermissionResultKind.approveOnce);
         }
-        // Deny everything else.
+        // Reject everything else.
         return const PermissionRequestResult(
-          kind: 'denied-interactively-by-user',
+          kind: PermissionResultKind.reject,
         );
       },
 

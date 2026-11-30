@@ -16,24 +16,26 @@ begin
   client.start
   puts "Connected to Copilot CLI"
 
-  # Create a new session
-  session = client.create_session(
-    CopilotSDK::SessionConfig.new(model: "gpt-4")
-  )
-  puts "Session created: #{session.session_id}"
-
-  # Register a simple tool
-  session.define_tool("get_time") do |t|
+  # Declare a tool with its handler, plus a permission handler so the runtime
+  # can ask before running it (both are sent when the session is created)
+  get_time, _ = CopilotSDK.define_tool("get_time") do |t|
     t.description = "Get the current date and time"
     t.handler do |_args, _invocation|
       JSON::Any.new(Time.utc.to_s)
     end
   end
 
-  # Approve all permission requests
-  session.on_permission do |_request, _session_id|
-    CopilotSDK::PermissionRequestResult.new(allowed: true)
-  end
+  # Create a new session
+  session = client.create_session(
+    CopilotSDK::SessionConfig.new(
+      model: "gpt-4",
+      tools: [get_time],
+      on_permission_request: ->(request : CopilotSDK::PermissionRequest, session_id : String) {
+        CopilotSDK.approve_all_permissions(request, session_id)
+      },
+    )
+  )
+  puts "Session created: #{session.session_id}"
 
   # Subscribe to streaming events
   session.on("assistant.message_delta") do |event|

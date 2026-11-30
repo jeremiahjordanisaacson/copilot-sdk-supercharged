@@ -1,0 +1,8 @@
+# dub build outputs
+.dub/
+/copilot-sdk
+/copilot-sdk.exe
+/copilot-sdk.pdb
+/copilot-sdk.lib
+/libcopilot-sdk.a
+/conformance/bin/

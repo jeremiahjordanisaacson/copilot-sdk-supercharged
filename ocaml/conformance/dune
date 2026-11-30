@@ -1,0 +1,3 @@
+(executable
+ (name conformance)
+ (libraries copilot-sdk-supercharged lwt lwt.unix yojson))

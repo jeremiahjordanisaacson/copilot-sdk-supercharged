@@ -9,6 +9,7 @@ use Scalar::Util qw(blessed);
 use Time::HiRes qw(time sleep);
 
 use GitHub::Copilot::Types;
+use GitHub::Copilot::JsonRpcClient ();
 
 =head1 NAME
 
@@ -45,6 +46,15 @@ sub new {
         _pending_shell_authentications => {},
         _memory_store_handler => undef,
         _destroy_callbacks => [],
+        _elicitation_handler => undef,
+        # command name => code ref (SessionConfig->commands)
+        _command_handlers  => {},
+        _mcp_auth_handler  => undef,
+        # { on_request => CODE, policy_revision => N } (host_policy_pre_check)
+        _host_policy_pre_check => undef,
+        # external tool request id => token while its handler runs and has not answered
+        _pending_external_tools => {},
+        _disconnected      => 0,
     }, $class;
 
     return $self;
@@ -256,6 +266,183 @@ sub _dispatch_event {
             warn "Error in session event handler: $@";
         }
     }
+
+    # Protocol 4 delivers tool calls, permission prompts, elicitations, commands and
+    # MCP OAuth requests as broadcast events that this client answers with session
+    # RPCs. Run them after the observers so they see the request before its outcome.
+    eval { $self->_handle_broadcast_event($event); 1 }
+        or warn "[CopilotSDK] Failed to handle " . $event->type . " event: $@";
+}
+
+# Internal: answer the broadcast request events this session owns.
+sub _handle_broadcast_event {
+    my ($self, $event) = @_;
+    return if $self->{_disconnected};
+
+    my $type = $event->type;
+    my $data = ref($event->data) eq 'HASH' ? $event->data : {};
+
+    if ($type eq 'external_tool.requested') {
+        # Another connection owns tools declared without a handler.
+        return if defined $data->{hasHandler} && !$data->{hasHandler};
+        my ($request_id, $tool_name) = @{$data}{qw(requestId toolName)};
+        return unless _is_string($request_id) && _is_string($tool_name);
+        my $handler = $self->{_tool_handlers}{$tool_name} or return;
+        $self->_execute_tool_and_respond($data, $handler);
+    } elsif ($type eq 'external_tool.completed') {
+        # Settled elsewhere (another connection answered first): stop tracking it.
+        my $request_id = $data->{requestId};
+        delete $self->{_pending_external_tools}{$request_id} if _is_string($request_id);
+    } elsif ($type eq 'permission.requested') {
+        return if $data->{resolvedByHook};
+        return unless $self->{_permission_handler} && _is_string($data->{requestId});
+        $self->_execute_permission_and_respond($data);
+    } elsif ($type eq 'elicitation.requested') {
+        return unless $self->{_elicitation_handler} && _is_string($data->{requestId});
+        $self->_handle_elicitation_request($data);
+    } elsif ($type eq 'command.execute') {
+        return unless _is_string($data->{requestId});
+        $self->_execute_command_and_respond($data);
+    } elsif ($type eq 'mcp.oauth_required') {
+        return unless $self->{_mcp_auth_handler} && _is_string($data->{requestId}) && length $data->{requestId};
+        $self->_execute_mcp_auth_and_respond($data);
+    }
+    return;
+}
+
+sub _is_string { return defined $_[0] && !ref $_[0] }
+
+# Message of an error for the wire: the text without Perl's " at FILE line N."
+# suffix, never empty.
+sub _error_text {
+    my ($err) = @_;
+    my $text = (blessed($err) && $err->can('message')) ? $err->message : $err;
+    $text = defined $text ? "$text" : '';
+    $text =~ s/\s+\z//;
+    $text =~ s/^(.*) at \S.*? line \d+(?:, <[^>]*> (?:line|chunk) \d+)?\.\z/$1/s;
+    return length $text ? $text : 'Error';
+}
+
+# Internal: claim an external tool request for answering. False when the request
+# completed elsewhere, the session was destroyed, or another run owns it.
+sub _claim_external_tool {
+    my ($self, $request_id, $token) = @_;
+    my $pending = $self->{_pending_external_tools}{$request_id};
+    return 0 if $self->{_disconnected} || !$pending || $pending != $token;
+    delete $self->{_pending_external_tools}{$request_id};
+    return 1;
+}
+
+# Internal: run a tool handler for an external_tool.requested event and answer
+# with session.tools.handlePendingToolCall.
+sub _execute_tool_and_respond {
+    my ($self, $data, $handler) = @_;
+    my $request_id = $data->{requestId};
+    return if $self->{_disconnected} || $self->{_pending_external_tools}{$request_id};
+    my $token = {};
+    $self->{_pending_external_tools}{$request_id} = $token;
+
+    my $client = $self->{_client};
+    my $session_id = $self->{session_id};
+    my $invocation = GitHub::Copilot::Types::ToolInvocation->new(
+        sessionId   => $session_id,
+        toolCallId  => $data->{toolCallId} // '',
+        toolName    => $data->{toolName},
+        arguments   => $data->{arguments},
+        requestId   => $request_id,
+        traceparent => $data->{traceparent},
+        tracestate  => $data->{tracestate},
+    );
+    $invocation->_progress_reporter(sub {
+        my ($message) = @_;
+        return if $self->{_disconnected};
+        # Best-effort: older runtimes answer method-not-found, which is ignored.
+        eval {
+            $client->request('session.tools.reportProgress',
+                { sessionId => $session_id, requestId => $request_id, message => $message });
+            1;
+        };
+        return;
+    });
+
+    my $result;
+    my $ok = eval { $result = $handler->($data->{arguments}, $invocation); 1 };
+    my $handler_error = $@;
+    # A handler can keep its invocation; reporting ends when the handler returns.
+    $invocation->_progress_reporter(undef);
+
+    my $claimed = 0;
+    my $message;
+    if ($ok) {
+        my $wire = _normalize_tool_result($result);
+        if (!eval { $json->encode($wire); 1 }) {
+            # An unencodable result would leave the call unanswered; answer the error instead.
+            $ok = 0;
+            $handler_error = "failed to serialize tool result: " . _error_text($@);
+        } elsif ($self->_claim_external_tool($request_id, $token)) {
+            $claimed = 1;
+            my $sent = eval {
+                $client->request('session.tools.handlePendingToolCall',
+                    { sessionId => $session_id, requestId => $request_id, result => $wire });
+                1;
+            };
+            # A { success => false } answer means another connection answered first.
+            return if $sent;
+            return if $self->{_disconnected};
+            $message = _error_text($@);
+            warn "[CopilotSDK] External tool result delivery failed (session $session_id, "
+                . "request $request_id): $message\n";
+        } else {
+            return;
+        }
+    }
+    if (!$ok) {
+        return unless $self->_claim_external_tool($request_id, $token);
+        $message = _error_text($handler_error);
+    }
+
+    # Handler errors are initial replies, so a failed delivery is retried once; a
+    # fallback after a failed result delivery is sent once.
+    for my $attempt (0 .. ($claimed ? 0 : 1)) {
+        my $sent = eval {
+            $client->request('session.tools.handlePendingToolCall',
+                { sessionId => $session_id, requestId => $request_id, error => $message });
+            1;
+        };
+        return if $sent;
+        return if $claimed || $attempt > 0 || $self->{_disconnected};
+        $message = _error_text($@);
+        warn "[CopilotSDK] External tool error delivery failed (session $session_id, "
+            . "request $request_id): $message\n";
+    }
+    return;
+}
+
+# Internal: the wire result for a tool handler's return value. A string becomes a
+# success result, a ToolResultObject (or a hashref with textResultForLlm and
+# resultType) passes through, undef is a failure, anything else is JSON-encoded.
+sub _normalize_tool_result {
+    my ($result) = @_;
+
+    if (!defined $result) {
+        return {
+            textResultForLlm => 'Tool returned no result',
+            resultType       => 'failure',
+            error            => 'tool returned no result',
+            toolTelemetry    => {},
+        };
+    }
+    if (blessed($result) && $result->can('textResultForLlm')) {
+        return $result->TO_JSON();
+    }
+    if (ref($result) eq 'HASH' && exists $result->{textResultForLlm} && exists $result->{resultType}) {
+        return $result;
+    }
+    if (!ref($result)) {
+        return { textResultForLlm => "$result", resultType => 'success', toolTelemetry => {} };
+    }
+    my $text = eval { $json->encode($result) } // "$result";
+    return { textResultForLlm => $text, resultType => 'success', toolTelemetry => {} };
 }
 
 # --------------------------------------------------------------------------
@@ -287,22 +474,324 @@ sub register_permission_handler {
     $self->{_permission_handler} = $handler;
 }
 
-sub _handle_permission_request {
-    my ($self, $request) = @_;
+# Legacy and alias permission result kinds mapped to the protocol 4 decision kinds.
+# Any other 'denied...' kind maps to 'reject'.
+my %PERMISSION_KIND_ALIASES = (
+    'approved'              => 'approve-once',
+    'Approved'              => 'approve-once',
+    'approve'               => 'approve-once',
+    'allow'                 => 'approve-once',
+    'approved-for-session'  => 'approve-for-session',
+    'approved-for-location' => 'approve-for-location',
+    'deny'                  => 'reject',
+);
 
-    if (!$self->{_permission_handler}) {
-        return { kind => 'denied-no-approval-rule-and-could-not-request-from-user' };
+# Internal: the protocol 4 wire decision for a permission handler result (a
+# hashref or PermissionRequestResult with a kind, or a kind string). Returns undef
+# for 'no-result' (leave the request unanswered); dies on a result without a kind.
+sub _permission_result_to_wire {
+    my ($result) = @_;
+    $result = $result->TO_JSON if blessed($result) && $result->can('TO_JSON');
+    my %wire = ref($result) eq 'HASH' ? %$result : (defined $result && !ref $result ? (kind => $result) : ());
+    my $kind = $wire{kind};
+    die "permission handler returned no result kind\n" unless defined $kind && !ref $kind && length $kind;
+    return undef if $kind eq 'no-result';
+
+    my $mapped = $PERMISSION_KIND_ALIASES{$kind} // ($kind =~ /^denied/ ? 'reject' : undef);
+    return \%wire unless $mapped;
+
+    # The runtime rejects legacy kinds, so send only the fields of the mapped decision.
+    my %decision = (kind => $mapped);
+    if ($mapped eq 'reject') {
+        $decision{feedback} = $wire{feedback} if defined $wire{feedback} && !ref $wire{feedback};
+    } elsif ($mapped eq 'approve-for-session' || $mapped eq 'approve-for-location') {
+        $decision{approval}    = $wire{approval}    if defined $wire{approval};
+        $decision{locationKey} = $wire{locationKey} if $mapped eq 'approve-for-location' && defined $wire{locationKey};
+    }
+    return \%decision;
+}
+
+# Internal: run the permission handler for a permission.requested event and answer
+# with session.permissions.handlePendingPermissionRequest. A failing handler
+# answers 'user-not-available'.
+sub _execute_permission_and_respond {
+    my ($self, $data) = @_;
+    my $client     = $self->{_client};
+    my $session_id = $self->{session_id};
+    my $request_id = $data->{requestId};
+
+    my %context = (session_id => $session_id, request_id => $request_id);
+    for my $field ([promptRequest => 'prompt_request'], [agentMode => 'agent_mode'],
+                   [permissionMode => 'permission_mode'], [ownerSessionId => 'owner_session_id'],
+                   [assistedApprovalAssessment => 'assisted_approval_assessment'],
+                   [programToolCallId => 'program_tool_call_id']) {
+        $context{ $field->[1] } = $data->{ $field->[0] } if defined $data->{ $field->[0] };
     }
 
-    my $result;
-    eval {
-        $result = $self->{_permission_handler}->($request, { session_id => $self->{session_id} });
+    my $ok = eval {
+        my $wire = _permission_result_to_wire(
+            $self->{_permission_handler}->($data->{permissionRequest} // {}, \%context)
+        );
+        if (defined $wire && !$self->{_disconnected}) {
+            # A { success => false } answer means the request was already settled.
+            $client->request('session.permissions.handlePendingPermissionRequest',
+                { sessionId => $session_id, requestId => $request_id, result => $wire });
+        }
+        1;
     };
-    if ($@) {
-        return { kind => 'denied-no-approval-rule-and-could-not-request-from-user' };
+    return if $ok || $self->{_disconnected};
+
+    warn "[CopilotSDK] Permission handler or response delivery failed (session $session_id, "
+        . "request $request_id): " . _error_text($@) . "\n";
+    eval {
+        $client->request('session.permissions.handlePendingPermissionRequest',
+            { sessionId => $session_id, requestId => $request_id, result => { kind => 'user-not-available' } });
+        1;
+    };
+    return;
+}
+
+# --------------------------------------------------------------------------
+# Elicitation, commands and MCP OAuth (protocol 4 broadcast events)
+# --------------------------------------------------------------------------
+
+sub register_elicitation_handler {
+    my ($self, $handler) = @_;
+    $self->{_elicitation_handler} = $handler;
+}
+
+# Register slash command handlers: an arrayref of CommandDefinition objects or
+# hashrefs with name and handler.
+sub register_commands {
+    my ($self, $commands) = @_;
+    $self->{_command_handlers} = {};
+    return unless ref($commands) eq 'ARRAY';
+    for my $command (@$commands) {
+        my ($name, $handler) = blessed($command)
+            ? ($command->name, $command->handler)
+            : (ref($command) eq 'HASH' ? @{$command}{qw(name handler)} : ());
+        $self->{_command_handlers}{$name} = $handler
+            if defined $name && ref($handler) eq 'CODE';
+    }
+}
+
+sub register_mcp_auth_handler {
+    my ($self, $handler) = @_;
+    $self->{_mcp_auth_handler} = $handler;
+}
+
+# Internal: the wire result of an elicitation handler (ElicitationResult, hashref
+# with action / content / _meta, or an action string).
+sub _elicitation_result_to_wire {
+    my ($result) = @_;
+    $result = $result->TO_JSON if blessed($result) && $result->can('TO_JSON');
+    $result = { action => $result } if defined $result && !ref $result;
+    die "elicitation handler returned no action\n"
+        unless ref($result) eq 'HASH' && defined $result->{action} && !ref $result->{action};
+    my %wire = (action => $result->{action});
+    $wire{content} = $result->{content} if defined $result->{content};
+    my $meta = $result->{_meta} // $result->{meta};
+    $wire{_meta} = $meta if defined $meta;
+    return \%wire;
+}
+
+# Internal: answer an elicitation.requested event with the handler's result
+# (session.ui.handlePendingElicitation); a failure answers 'cancel'.
+sub _handle_elicitation_request {
+    my ($self, $data) = @_;
+    my $client     = $self->{_client};
+    my $session_id = $self->{session_id};
+    my $request_id = $data->{requestId};
+
+    my $ok = eval {
+        my $context = GitHub::Copilot::Types::ElicitationContext->new(
+            session_id         => $session_id,
+            message            => $data->{message} // '',
+            requested_schema   => $data->{requestedSchema},
+            mode               => $data->{mode},
+            elicitation_source => $data->{elicitationSource},
+            url                => $data->{url},
+            request_id         => $request_id,
+            meta               => $data->{_meta},
+        );
+        my $wire = _elicitation_result_to_wire($self->{_elicitation_handler}->($context));
+        $client->request('session.ui.handlePendingElicitation',
+            { sessionId => $session_id, requestId => $request_id, result => $wire });
+        1;
+    };
+    return if $ok || $self->{_disconnected};
+    eval {
+        $client->request('session.ui.handlePendingElicitation',
+            { sessionId => $session_id, requestId => $request_id, result => { action => 'cancel' } });
+        1;
+    };
+    return;
+}
+
+# Internal: run the registered handler for a command.execute event and answer with
+# session.commands.handlePendingCommand (error on failure or for unknown commands).
+sub _execute_command_and_respond {
+    my ($self, $data) = @_;
+    my $client     = $self->{_client};
+    my $session_id = $self->{session_id};
+    my $request_id = $data->{requestId};
+    my $name       = $data->{commandName} // '';
+
+    my $handler = $self->{_command_handlers}{$name};
+    if (!$handler) {
+        eval {
+            $client->request('session.commands.handlePendingCommand',
+                { sessionId => $session_id, requestId => $request_id, error => "Unknown command: $name" });
+            1;
+        };
+        return;
     }
 
-    return $result;
+    my $ok = eval {
+        $handler->(GitHub::Copilot::Types::CommandContext->new(
+            session_id   => $session_id,
+            command      => $data->{command} // '',
+            command_name => $name,
+            args         => $data->{args} // '',
+        ));
+        return 1 if $self->{_disconnected};
+        $client->request('session.commands.handlePendingCommand',
+            { sessionId => $session_id, requestId => $request_id });
+        1;
+    };
+    return if $ok || $self->{_disconnected};
+    my $message = _error_text($@);
+    eval {
+        $client->request('session.commands.handlePendingCommand',
+            { sessionId => $session_id, requestId => $request_id, error => $message });
+        1;
+    };
+    return;
+}
+
+# Internal: the wire answer for an MCP OAuth handler result: a token (an access
+# token string, or a hashref with accessToken and optional tokenType / expiresIn),
+# { kind => 'cancelled' }, or { kind => 'runtimeRefresh' } when the request
+# supports it. Anything else cancels.
+sub _mcp_auth_result_to_wire {
+    my ($result, $request) = @_;
+    $result = $result->TO_JSON if blessed($result) && $result->can('TO_JSON');
+    return { kind => 'token', accessToken => $result } if defined $result && !ref $result && length $result;
+    return { kind => 'cancelled' } unless ref($result) eq 'HASH';
+
+    my $kind  = $result->{kind} // '';
+    my $token = $result->{accessToken} // $result->{access_token};
+    return { kind => 'cancelled' } if $kind eq 'cancelled';
+    if (defined $token && !ref $token && length $token) {
+        my %wire = (kind => 'token', accessToken => $token);
+        my $token_type = $result->{tokenType} // $result->{token_type};
+        my $expires_in = $result->{expiresIn} // $result->{expires_in};
+        $wire{tokenType} = $token_type      if defined $token_type;
+        $wire{expiresIn} = $expires_in + 0  if defined $expires_in;
+        return \%wire;
+    }
+    return { kind => 'runtimeRefresh' } if $kind eq 'runtimeRefresh' && $request->{runtimeRefreshSupported};
+    return { kind => 'cancelled' };
+}
+
+# Internal: answer an mcp.oauth_required event with session.mcp.oauth.handlePendingRequest;
+# a failing handler answers 'cancelled'.
+sub _execute_mcp_auth_and_respond {
+    my ($self, $data) = @_;
+    my $client     = $self->{_client};
+    my $session_id = $self->{session_id};
+    my $request_id = $data->{requestId};
+
+    my $ok = eval {
+        my $wire = _mcp_auth_result_to_wire(
+            $self->{_mcp_auth_handler}->($data, { session_id => $session_id }), $data,
+        );
+        $client->request('session.mcp.oauth.handlePendingRequest',
+            { sessionId => $session_id, requestId => $request_id, result => $wire });
+        1;
+    };
+    return if $ok || $self->{_disconnected};
+    eval {
+        $client->request('session.mcp.oauth.handlePendingRequest',
+            { sessionId => $session_id, requestId => $request_id, result => { kind => 'cancelled' } });
+        1;
+    };
+    return;
+}
+
+# --------------------------------------------------------------------------
+# Host policy pre-check and permission RPCs (experimental)
+# --------------------------------------------------------------------------
+
+# Internal: register the normalized host_policy_pre_check option
+# ({ on_request => CODE, policy_revision => N }).
+sub register_host_policy_pre_check {
+    my ($self, $options) = @_;
+    $self->{_host_policy_pre_check} = $options;
+}
+
+# Internal: answer a hostPolicy.preCheck request with
+# { decision => 'approve' | 'defer', policyRevision }.
+sub _handle_host_policy_pre_check {
+    my ($self, $params) = @_;
+    my $options = $self->{_host_policy_pre_check};
+    die GitHub::Copilot::JsonRpcClient::HandlerError->new(
+        code => -32600, message => 'Host policy pre-check owner is unavailable',
+    ) if !$options || $self->{_disconnected};
+
+    my $result = $options->{on_request}->(
+        GitHub::Copilot::Types::HostPolicyPreCheckRequest->from_hashref($params),
+        { session_id => $self->{session_id} },
+    );
+    $result = $result->TO_JSON if blessed($result) && $result->can('TO_JSON');
+    my ($decision, $revision) = ref($result) eq 'HASH'
+        ? ($result->{decision}, $result->{policyRevision} // $result->{policy_revision})
+        : ($result, undef);
+    die "host policy pre-check handler returned no decision\n" unless defined $decision && !ref $decision;
+    return { decision => "$decision", policyRevision => 0 + ($revision // $options->{policy_revision}) };
+}
+
+# Permission capabilities of this session (session.permissions.getCapabilities):
+# a hashref with assistedApproval, bypassPermissions and, on runtimes that
+# support it, hostPolicyPreCheck (JSON booleans).
+sub get_permission_capabilities {
+    my ($self) = @_;
+    return $self->{_client}->request(
+        'session.permissions.getCapabilities',
+        { sessionId => $self->{session_id} },
+    );
+}
+
+# Apply a patch of permission policy fields (session.permissions.configure), for
+# example { approveAllReadPermissionRequests => 1, assistedApprovalInstructions => '...',
+# hostPolicyPermissionHandler => 1, hostPolicyPreCheck => { enabled => 1, policyRevision => 3 } }.
+# Wire (camelCase) keys; undefined values are omitted and the known boolean fields
+# are sent as JSON booleans. Returns the result hashref ({ success }).
+sub configure_permissions {
+    my ($self, $params) = @_;
+    croak "configure_permissions expects a hashref" unless ref($params) eq 'HASH';
+
+    my %wire = (sessionId => $self->{session_id});
+    for my $key (keys %$params) {
+        my $value = $params->{$key};
+        next unless defined $value;
+        if ($key =~ /^(?:approveAllToolPermissionRequests|approveAllReadPermissionRequests|hostPolicyPermissionHandler)\z/) {
+            $value = _json_bool($value);
+        } elsif ($key eq 'hostPolicyPreCheck' && ref($value) eq 'HASH') {
+            $value = { %$value };
+            $value->{enabled} = _json_bool($value->{enabled}) if defined $value->{enabled};
+            $value->{policyRevision} += 0 if defined $value->{policyRevision};
+            delete $value->{$_} for grep { !defined $value->{$_} } keys %$value;
+        }
+        $wire{$key} = $value;
+    }
+    return $self->{_client}->request('session.permissions.configure', \%wire);
+}
+
+sub _json_bool {
+    my ($value) = @_;
+    return $value if JSON::PP::is_bool($value) || ref($value) eq 'SCALAR';
+    return $value ? \1 : \0;
 }
 
 # --------------------------------------------------------------------------
@@ -600,12 +1089,26 @@ sub destroy {
     $self->{_memory_store_handler} = undef;
     $self->{_pending_shell_authentications}{$_} = 1
         for keys %{ $self->{_pending_shell_authentications} };
+    $self->_mark_disconnected();
 
     my @callbacks = @{ $self->{_destroy_callbacks} || [] };
     $self->{_destroy_callbacks} = [];
     for my $callback (@callbacks) {
         eval { $callback->() };
     }
+}
+
+# Internal: stop answering runtime requests for this session. In-flight tool calls
+# are no longer answered and progress reports become no-ops.
+sub _mark_disconnected {
+    my ($self) = @_;
+    $self->{_disconnected}           = 1;
+    $self->{_pending_external_tools} = {};
+    $self->{_elicitation_handler}    = undef;
+    $self->{_command_handlers}       = {};
+    $self->{_mcp_auth_handler}       = undef;
+    $self->{_host_policy_pre_check}  = undef;
+    return;
 }
 
 sub abort {
@@ -683,11 +1186,27 @@ Returns an unsubscribe coderef.
 
 =head2 register_tools($tools)
 
-Register tool handlers. $tools is an arrayref of Tool objects.
+Register tool handlers. $tools is an arrayref of Tool objects. Calls arrive as
+C<external_tool.requested> session events; the SDK runs the handler and answers
+with C<session.tools.handlePendingToolCall> (a C<die> answers with the error).
 
 =head2 get_tool_handler($name)
 
 Get a registered tool handler by name.
+
+=head2 get_permission_capabilities()
+
+Return the session's permission capabilities
+(C<session.permissions.getCapabilities>): a hashref with C<assistedApproval>,
+C<bypassPermissions> and, on runtimes that support it, C<hostPolicyPreCheck>.
+
+=head2 configure_permissions(\%params)
+
+Apply a patch of permission policy fields (C<session.permissions.configure>,
+experimental). Keys are wire names (C<approveAllToolPermissionRequests>,
+C<approveAllReadPermissionRequests>, C<assistedApprovalInstructions>,
+C<hostPolicyPermissionHandler>, C<hostPolicyPreCheck =E<gt> { enabled, policyRevision }>, ...);
+undefined values are omitted. Returns the result hashref (C<success>).
 
 =head2 get_messages()
 

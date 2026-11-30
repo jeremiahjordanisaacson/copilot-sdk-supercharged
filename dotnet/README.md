@@ -1213,7 +1213,7 @@ var session = await client.CreateSessionAsync(new CreateSessionOptions
 });
 ```
 
-When Copilot invokes `lookup_issue`, the client automatically runs your handler and responds to the CLI. Handlers can return any JSON-serializable value (automatically wrapped), or a `ToolResultAIContent` wrapping a `ToolResultObject` for full control over result metadata. Include a `ToolInvocation` parameter in your handler if you need the session ID, tool call ID, tool name, or raw arguments.
+When Copilot invokes `lookup_issue`, the client automatically runs your handler and responds to the CLI. Handlers can return any JSON-serializable value (automatically wrapped), or a `ToolResultAIContent` wrapping a `ToolResultObject` for full control over result metadata. Include a `ToolInvocation` parameter in your handler if you need the session ID, tool call ID, tool name, or raw arguments. Long-running handlers can call the experimental `invocation.ReportProgressAsync(message)` to emit a `tool.execution_progress` event for the call; progress is best-effort and never fails the tool call.
 
 #### Overriding Built-in Tools
 
@@ -1905,6 +1905,113 @@ var session = await client.ResumeSessionAsync("session-id", new ResumeSessionOpt
 
 To let a specific custom tool bypass the permission prompt entirely, set `SkipPermission = true` in `CopilotToolOptions`. See [Skipping Permission Prompts](#skipping-permission-prompts) under Tools.
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Long-running tools can report progress, MCP servers can stay out of tool-search deferral, and hosts can choose where a session discovers extensions. The experimental APIs in this section carry the `MCPSDK001` diagnostic, so the snippets that use them start with `#pragma warning disable MCPSDK001`. Older runtimes reject the new RPCs as unknown methods and may ignore the new session options.
+
+### Tool Progress (experimental)
+
+Add a `ToolInvocation` parameter to a tool handler and call `invocation.ReportProgressAsync(message)` to report progress for the running call. The runtime emits a `ToolExecutionProgressEvent` (`tool.execution_progress`) with the call's `ToolCallId` and the message verbatim. Reporting is best-effort: a delivery failure never fails the tool call, and calls after the handler finishes do nothing. Canceling the optional `CancellationToken` throws `OperationCanceledException` to the caller. Hosts that resolve declaration-only tools themselves can call `session.Rpc.Tools.ReportProgressAsync(requestId, message)` with the `RequestId` of the `ExternalToolRequestedEvent`.
+
+```csharp
+#pragma warning disable MCPSDK001 // Tool progress reporting is experimental.
+using Microsoft.Extensions.AI;
+using System.ComponentModel;
+
+var buildProject = CopilotTool.DefineTool(async ([Description("Build target")] string target, ToolInvocation invocation) =>
+{
+    await invocation.ReportProgressAsync($"Restoring packages for {target}");
+    await RestorePackagesAsync(target);
+    await invocation.ReportProgressAsync("Compiling");
+    return await CompileAsync(target);
+}, factoryOptions: new AIFunctionFactoryOptions
+{
+    Name = "build_project",
+    Description = "Build the project and report each stage",
+});
+
+var session = await client.CreateSessionAsync(new CreateSessionOptions
+{
+    Model = "gpt-5",
+    Tools = new SessionToolOptions { Definitions = [buildProject] },
+});
+session.On<ToolExecutionProgressEvent>(evt =>
+    Console.WriteLine($"[{evt.Data.ToolCallId}] {evt.Data.ProgressMessage}"));
+```
+
+### MCP Tool Deferral
+
+Set `DeferTools` on `McpStdioServerConfig` or `McpHttpServerConfig`. `CopilotToolDefer.Never` keeps the server's tools in the model's initial tool list even when tool search is enabled; `CopilotToolDefer.Auto` lets the runtime defer them behind tool search. Leave it `null` to use the runtime default.
+
+```csharp
+var session = await client.CreateSessionAsync(new CreateSessionOptions
+{
+    Model = "gpt-5",
+    Tools = new SessionToolOptions { Search = new ToolSearchConfig { Enabled = true } },
+    Mcp = new SessionMcpOptions
+    {
+        Servers = new Dictionary<string, McpServerConfig>
+        {
+            ["github"] = new McpHttpServerConfig { Url = "https://api.githubcopilot.com/mcp/", DeferTools = CopilotToolDefer.Never },
+            ["docs"] = new McpStdioServerConfig { Command = "node", Args = ["docs-server.js"], DeferTools = CopilotToolDefer.Auto },
+        },
+    },
+});
+```
+
+### Extension Sources and Paths
+
+`CreateSessionOptions` and `ResumeSessionOptions` have `ExtensionSources` and `ExtensionPaths`. Neither enables extensions or grants trust, so keep your existing extension enablement. Both require a supporting runtime: pin one before relying on an exclusion.
+
+```csharp
+#pragma warning disable MCPSDK001 // ExtensionSources is experimental.
+using Microsoft.Copilot.Rpc;
+
+var sources = new ExtensionSources { Plugins = false };
+List<string> paths = ["./extensions/audit/extension.mjs"];
+var session = await client.CreateSessionAsync(
+    new CreateSessionOptions { Model = "gpt-5", ExtensionSources = sources, ExtensionPaths = paths });
+// Re-supply both options on resume.
+await client.ResumeSessionAsync(
+    session.SessionId, new ResumeSessionOptions { ExtensionSources = sources, ExtensionPaths = paths });
+```
+
+- `ExtensionSources` (in `Microsoft.Copilot.Rpc`) has optional `User`, `Project`, and `Plugins` (`bool?`) properties. `false` excludes a source: `Plugins = false` excludes plugin extension processes without disabling independently eligible plugin servers, hooks, skills, agents, or instructions. `null` or an empty instance preserves the existing source behavior. A warm resume cannot change source overrides (omitting them counts as a change); on a cold resume, omission restores the defaults.
+- `ExtensionPaths` lists standalone `extension.mjs`, `extension.cjs`, or `extension.js` modules supplied and trusted by the host. Relative entries resolve against the session working directory. On resume, `null` or an empty list removes the previous explicit entries.
+
+### Command Catalog and Context Board Prompt (experimental)
+
+These server-scoped RPCs need no session. `Commands.ListAsync` returns the runtime's built-in slash commands, and `IncludeUnavailable = true` adds the commands that need session state, authentication, or a synced session, with their argument grammar. `ContextBoard.GetConsolidationPromptAsync` returns the runtime-owned instructions for an agent that consolidates a session context board, so hosts don't copy runtime instructions.
+
+```csharp
+#pragma warning disable MCPSDK001 // The command catalog and context board APIs are experimental.
+using Microsoft.Copilot.Rpc;
+
+var catalog = await client.Rpc.Commands.ListAsync(new RuntimeCommandCatalogRequest { IncludeUnavailable = true });
+foreach (var command in catalog.Commands)
+{
+    Console.WriteLine($"/{command.Name} [{command.Kind}] {command.Description}");
+}
+
+// Give this prompt to the consolidation agent your host launches.
+var board = await client.Rpc.ContextBoard.GetConsolidationPromptAsync();
+Console.WriteLine(board.Prompt);
+```
+
+Each `SlashCommandInfo` has `Name`, `Description`, `Kind` (`SlashCommandKind.Builtin`, `Skill`, or `Client`), and `AllowDuringAgentExecution`, plus optional properties such as `Aliases`, `Input`, and `DisplayName`. `ForgeAgentEnabled = true` shows Forge chronicle choices and affects metadata only; presentation flags never grant execution permissions. `ListAsync()` without a request returns the default catalog.
+
+### Event `OccurredAt`
+
+`SessionEvent.OccurredAt` is a nullable `DateTimeOffset` parsed from the envelope's `occurredAt`. It appears on copies of events recorded later, such as a sub-agent's event forwarded to its parent: `Timestamp` is when the copy was recorded and `OccurredAt` is when the event happened.
+
+```csharp
+session.On<SessionEvent>(evt =>
+{
+    var happenedAt = evt.OccurredAt ?? evt.Timestamp;
+    Console.WriteLine($"{evt.Type} happened at {happenedAt:O}");
+});
+```
+
 ## MCP Secret Store and Plugin Extension Approvals
 
 Hosts that manage MCP credentials or plugin extensions can call these server-scoped RPCs on the client. They are experimental (diagnostic `MCPSDK001`) and need Copilot CLI 1.0.116 or newer; older runtimes reject them as unknown methods.
@@ -2268,12 +2375,12 @@ Development requires [.NET SDK 10+](https://dotnet.microsoft.com/download) and a
 
 ```bash
 cd nodejs
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash
 cd test/harness
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash

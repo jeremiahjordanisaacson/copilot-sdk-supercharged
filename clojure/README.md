@@ -64,6 +64,87 @@ The SDK requires:
 (client/stop! my-client)
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Custom tools, permission prompts, elicitation, and slash commands use the protocol 4 flow: the runtime broadcasts `external_tool.requested`, `permission.requested`, `elicitation.requested`, and `command.execute` session events, and the SDK runs your handler on a worker thread and answers with `session.tools.handlePendingToolCall`, `session.permissions.handlePendingPermissionRequest`, `session.ui.handlePendingElicitation`, or `session.commands.handlePendingCommand`. A request for a tool this client did not register is left to the connection that owns it. When the runtime completes a call elsewhere first (`external_tool.completed`), the SDK stops tracking it and discards the handler's result; the handler itself is not interrupted.
+
+### Tool progress (experimental)
+
+The invocation map passed to a tool handler carries `:request-id` and `:report-progress`, a `(fn [message])`. The runtime turns each report into a `tool.execution_progress` session event whose `:data` has the call's `:toolCallId` and the message in `:progressMessage`. Reporting is best-effort: failures, including the method-not-found answer of runtimes without `session.tools.reportProgress` (such as CLI 1.0.113), are ignored and never fail the tool call, and calls made after the handler returned or the session disconnected do nothing.
+
+```clojure
+(require '[clojure.string :as str]
+         '[copilot.define-tool :refer [define-tool]]
+         '[copilot.types :as types])
+
+(def encrypt
+  (define-tool "encrypt_string" "Encrypts a string"
+    {:type "object" :properties {:input {:type "string"}} :required ["input"]}
+    (fn [args invocation]
+      ((:report-progress invocation) "encrypting")
+      (str/upper-case (:input args)))))
+
+(session/on-type! sess types/tool-execution-progress-event
+  (fn [event] (println "progress:" (get-in event [:data :progressMessage]))))
+```
+
+`copilot.session/report-tool-progress!` is the raw `session.tools.reportProgress` wrapper (`session-atom request-id message`); unlike `:report-progress` it throws on errors.
+
+### MCP tool deferral
+
+`types/mcp-local-server-config` and `types/mcp-remote-server-config` accept `:defer-tools` (wire `deferTools`, sent only when set; see `types/mcp-defer-tools-modes`). `"never"` keeps the server's tools in the model's initial tool list even when tool search is enabled, `"auto"` lets the runtime defer them behind tool search, and leaving it unset uses the runtime default.
+
+```clojure
+(client/create-session! my-client
+  :mcp-servers {"github" (types/mcp-remote-server-config :http "https://api.githubcopilot.com/mcp/" ["*"]
+                                                         :defer-tools "never")})
+```
+
+### Extension sources and host extension paths
+
+`:extension-sources` selects the extension discovery sources (`types/extension-sources` with `:user`, `:project`, and `:plugins`; only the keys you pass are sent, and `:plugins false` excludes plugin extension processes). `:extension-paths` supplies standalone `extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host; it is sent whenever you pass it, including `[]` (on resume an empty vector removes previously supplied entries). Both are root-level session options. Neither enables extensions nor grants trust, relative paths resolve against the session working directory, warm resumes cannot change source overrides, and both require a supporting runtime.
+
+```clojure
+(client/create-session! my-client
+  :extension-sources (types/extension-sources :user true :plugins false)
+  :extension-paths   ["./tools/extension.mjs"])
+```
+
+### Host policy pre-check (experimental)
+
+`:host-policy-pre-check` (built with `types/host-policy-pre-check-options policy-revision on-request`) registers a callback for the runtime's `hostPolicy.preCheck` requests. It is never sent in the session payload: after create/resume the SDK calls `session.permissions.getCapabilities` and, only when the result has `:hostPolicyPreCheck true`, `session.permissions.configure` with `{:hostPolicyPreCheck {:enabled true :policyRevision n}}`. The callback receives a `types/host-policy-pre-check-request` map and must decide without prompting or side effects: `"approve"` lets the request proceed and `"defer"` hands it to the normal Assisted Permissions flow. A request for a session without a pre-check is answered with JSON-RPC error -32600 (`Host policy pre-check owner is unavailable`), and a call still running when the session disconnects is cancelled and answered with an error. Re-supply the option on resume; unsupported and remote runtimes ignore it.
+
+```clojure
+(client/create-session! my-client
+  :host-policy-pre-check
+  (types/host-policy-pre-check-options
+    3 (fn [{:keys [permission-request policy-revision]}]
+        {:decision        (if (= "read" (:kind permission-request)) "approve" "defer")
+         :policy-revision policy-revision})))
+```
+
+`session/get-permission-capabilities!` and `session/configure-permissions!` (see `types/permissions-configure-params`) are the raw `session.permissions.getCapabilities` and `session.permissions.configure` wrappers.
+
+### Runtime command catalog (experimental)
+
+`client/list-commands!` calls the server-scoped `commands.list` (not the session's `session.commands.list`). `:include-unavailable true` also lists commands that are unavailable before session creation; `:forge-agent-enabled` is passed through. Each option is sent only when set.
+
+```clojure
+(client/list-commands! my-client :include-unavailable true)
+;; => {:commands [{:name "help" :description "..." :kind "runtime" :allowDuringAgentExecution true ...}]}
+```
+
+### Context board consolidation prompt (experimental)
+
+```clojure
+(client/get-context-board-consolidation-prompt! my-client)
+;; => the runtime-owned instructions for an agent that consolidates a session context board
+```
+
+### Event `occurredAt`
+
+Session events are plain maps, so the envelope's `:occurredAt` is kept as is; `(types/event-occurred-at event)` reads it. On copies of events recorded later, such as a sub-agent's event forwarded to its parent, `:timestamp` is when the copy was recorded and `:occurredAt` is when the event originally happened; it is nil on other events.
+
 ## What's New in v3.1.0
 
 ### MCP secret store and plugin extension approvals
@@ -296,6 +377,8 @@ Tool handlers can return:
 
 Exceptions in handlers are caught and returned as failure results without exposing error details to the LLM.
 
+The invocation map has `:session-id`, `:tool-call-id`, `:tool-name`, `:arguments`, `:request-id`, and `:report-progress` (see [Tool progress](#tool-progress-experimental)). A handler of a tool built directly with `types/tool` (without `define-tool`) that throws is answered with the exception message as the tool error. Handlers run on worker threads, so they may block; a handler can also return a promise or future, which is dereferenced.
+
 ## API Reference
 
 ### copilot.client
@@ -392,6 +475,11 @@ Create a new conversation session. Returns a session atom.
 | `:trust-working-directory` | Create only: `"session"` or `"user"` |
 | `:allow-transcript-recovery` | Resume only: recover from the transcript |
 | `:image-generation` / `:autopilot` | `types/image-generation-config`, `types/autopilot-options` |
+| `:commands` | Slash commands (`types/command-definition`); each `:handler` answers the `command.execute` events of its name |
+| `:on-elicitation-request` | `(fn [context])` returning `types/elicitation-result`, for `elicitation.requested` events |
+| `:on-mcp-auth-request` | `(fn [request invocation])` returning `{:accessToken s :tokenType s :expiresIn n}`, for `mcp.oauth_required` events |
+| `:extension-sources` / `:extension-paths` | Extension discovery sources (`types/extension-sources`) and host extension module paths |
+| `:host-policy-pre-check` | Experimental host policy pre-check (`types/host-policy-pre-check-options`) |
 
 #### `resume-session!`
 
@@ -585,6 +673,7 @@ Sessions emit various events:
 | `assistant.reasoning` | Reasoning content |
 | `assistant.reasoning_delta` | Streaming reasoning chunk |
 | `tool.execution_start` | Tool execution started |
+| `tool.execution_progress` | Tool progress (`:toolCallId`, `:progressMessage`) |
 | `tool.execution_complete` | Tool execution completed |
 | `tool.shell_output` | Live shell output chunk (`types/tool-shell-output`) |
 | `session.idle` | Session finished processing |
@@ -683,12 +772,14 @@ Register skill directories and control sub-agent behavior:
 
 ## Permission Handling
 
+The handler runs for each `permission.requested` event. Registering it sends `permissions.request: true`; without it the runtime denies custom tools. Return a protocol 4 decision: `{:kind "approve-once"}`, `"approve-for-session"`, `"approve-for-location"`, `"reject"` (optional `:feedback`), or `"user-not-available"`; `{:kind "no-result"}` leaves the request unanswered. The legacy kinds (`"approved"`, `"denied-by-rules"`, `"denied-interactively-by-user"`, `"denied-no-approval-rule-and-could-not-request-from-user"`) are still accepted, for example from `types/permission-result`, and are sent as `approve-once` and `reject`. A handler that throws answers `user-not-available`. The invocation map has `:session-id` and `:request-id`, plus `:prompt-request`, `:agent-mode`, and the other optional event fields when the runtime sends them.
+
 ```clojure
 (def sess (client/create-session! my-client
             :on-permission-request
             (fn [request invocation]
-              (println "Permission:" (:kind request))
-              {:kind "approved"})))
+              (println "Permission:" (:kind request) (:request-id invocation))
+              {:kind "approve-once"})))
 ```
 
 ## Session Hooks
@@ -743,7 +834,7 @@ Options added in the v2.4 and v2.5 upstream syncs. Session keys are passed to
 **v2.4.0**
 
 - BYOK bearer-token provider — `types/bearer-token-provider`
-- MCP OAuth handler flag — `:on-mcp-auth-request`
+- MCP OAuth handler: `:on-mcp-auth-request` (answers `mcp.oauth_required` events)
 - HTTP request handler — `types/copilot-request-handler`
 - Session citations — `:enable-citations`
 - Excluded built-in agents — `:excluded-builtin-agents`
@@ -797,7 +888,7 @@ BYOK bearer-token provider and transport (client options):
 Permission decision context:
 
 ```clojure
-(types/permission-result :approved :decision-context {:source "policy"})
+(types/permission-result :approve-once :decision-context {:source "policy"})
 ```
 
 ## Error Handling
@@ -818,8 +909,8 @@ The SDK communicates with the Copilot CLI server via JSON-RPC 2.0:
 - **Transport**: stdio (default) or TCP
 - **Framing**: Content-Length header (`Content-Length: N\r\n\r\n{json}`)
 - **Protocol version**: 4 (verified on connect via ping; Copilot CLI 1.0.113 or newer)
-- **Server notifications**: `session.event`, `session.lifecycle`
-- **Server requests**: `tool.call`, `permission.request`, `userInput.request`, `hooks.invoke`, `gitHubToken.getToken`, `shellAuthentication.request`, `shellAuthentication.cancel`, `memoryStore.store`, `network.resolveProxy`, `network.authenticateNegotiate`, `network.authenticateBasic`
+- **Server notifications**: `session.event` (including the protocol 4 broadcast requests `external_tool.requested`, `permission.requested`, `elicitation.requested`, `command.execute`, and `mcp.oauth_required`, which the SDK answers with session RPCs), `session.lifecycle`
+- **Server requests**: `userInput.request`, `exitPlanMode.request`, `hooks.invoke`, `hostPolicy.preCheck`, `sessionFs.*`, `gitHubToken.getToken`, `shellAuthentication.request`, `shellAuthentication.cancel`, `memoryStore.store`, `network.resolveProxy`, `network.authenticateNegotiate`, `network.authenticateBasic`
 
 ## Requirements
 

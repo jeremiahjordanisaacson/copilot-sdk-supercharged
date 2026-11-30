@@ -102,6 +102,36 @@ pub const PermissionsExtensionApprovalsGrantResult = types.PermissionsExtensionA
 pub const PermissionsExtensionApprovalsListResult = types.PermissionsExtensionApprovalsListResult;
 pub const PermissionsExtensionApprovalsRevokeResult = types.PermissionsExtensionApprovalsRevokeResult;
 
+// v3.2.0 types (protocol 4 event dispatch, tool progress, MCP tool deferral, extension
+// sources, host policy pre-check, runtime command catalog)
+pub const PermissionDecision = types.PermissionDecision;
+pub const ToolProgressReporter = types.ToolProgressReporter;
+pub const ToolExecutionProgressData = types.ToolExecutionProgressData;
+pub const EVENT_TOOL_EXECUTION_PROGRESS = types.EVENT_TOOL_EXECUTION_PROGRESS;
+pub const ElicitationRequest = types.ElicitationRequest;
+pub const ElicitationResult = types.ElicitationResult;
+pub const ElicitationHandlerFn = types.ElicitationHandlerFn;
+pub const ExitPlanModeRequest = types.ExitPlanModeRequest;
+pub const ExitPlanModeResponse = types.ExitPlanModeResponse;
+pub const CommandDefinition = types.CommandDefinition;
+pub const CommandContext = types.CommandContext;
+pub const CommandHandlerFn = types.CommandHandlerFn;
+pub const ToolDefer = types.ToolDefer;
+pub const McpServer = types.McpServer;
+pub const McpServerConfig = types.McpServerConfig;
+pub const McpLocalServerConfig = types.McpLocalServerConfig;
+pub const McpRemoteServerConfig = types.McpRemoteServerConfig;
+pub const ExtensionSources = types.ExtensionSources;
+pub const HostPolicyPreCheckDecision = types.HostPolicyPreCheckDecision;
+pub const HostPolicyPreCheckRequest = types.HostPolicyPreCheckRequest;
+pub const HostPolicyPreCheckResult = types.HostPolicyPreCheckResult;
+pub const HostPolicyPreCheckHandlerFn = types.HostPolicyPreCheckHandlerFn;
+pub const HostPolicyPreCheckOptions = types.HostPolicyPreCheckOptions;
+pub const PermissionsCapabilities = types.PermissionsCapabilities;
+pub const PermissionsConfigureParams = types.PermissionsConfigureParams;
+pub const PermissionsConfigureHostPolicyPreCheck = types.PermissionsConfigureHostPolicyPreCheck;
+pub const CommandListOptions = types.CommandListOptions;
+
 pub const EventCallback = session.EventCallback;
 pub const EventSubscription = session.EventSubscription;
 pub const PermissionHandlerFn = session.PermissionHandlerFn;
@@ -141,4 +171,9 @@ test "public client and session APIs compile" {
     std.testing.refAllDecls(PolicyHelperFailure);
     std.testing.refAllDecls(ToolShellOutputData);
     std.testing.refAllDecls(SessionEvent);
+    std.testing.refAllDecls(ToolInvocation);
+    std.testing.refAllDecls(PermissionResult);
+    std.testing.refAllDecls(PermissionDecision);
+    std.testing.refAllDecls(PermissionsCapabilities);
+    std.testing.refAllDecls(ToolExecutionProgressData);
 }

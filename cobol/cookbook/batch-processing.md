@@ -16,6 +16,7 @@ Your nightly batch job needs to send multiple queries to Copilot and collect the
        WORKING-STORAGE SECTION.
        COPY "COPILOT-TYPES.cpy".
        COPY "COPILOT-VERSION.cpy".
+       COPY "COPILOT-SESSION-WS.cpy".
 
        01  WS-PROMPTS.
            05 WS-PROMPT-ENTRY OCCURS 5 TIMES.
@@ -68,8 +69,7 @@ Your nightly batch job needs to send multiple queries to Copilot and collect the
            MOVE "1.0.0" TO WS-SESS-AGENT-VER
            MOVE "Answer concisely in 2-3 sentences."
                TO WS-SESS-SYS-PROMPT
-           CALL "COPILOT-SESSION" USING WS-SESSION-CONFIG
-               WS-SESSION-STATE WS-RETURN-CODE
+           PERFORM CREATE-SESSION THRU CREATE-SESSION-EXIT
            .
 
        PROCESS-PROMPT.
@@ -77,8 +77,7 @@ Your nightly batch job needs to send multiple queries to Copilot and collect the
            MOVE WS-PROMPT-TEXT(WS-PROMPT-IDX) TO WS-SEND-MESSAGE
            MOVE 60000 TO WS-SEND-TIMEOUT-MS
 
-           CALL "COPILOT-SESSION" USING WS-SEND-OPTIONS
-               WS-SEND-RESULT WS-RETURN-CODE
+           PERFORM SEND-MESSAGE THRU SEND-MESSAGE-EXIT
 
            EVALUATE TRUE
                WHEN RESULT-IS-OK
@@ -94,10 +93,12 @@ Your nightly batch job needs to send multiple queries to Copilot and collect the
            .
 
        CLEANUP.
-           CALL "COPILOT-SESSION" USING WS-SESSION-STATE
-               WS-RETURN-CODE
+           PERFORM DESTROY-SESSION THRU DESTROY-SESSION-EXIT
            CALL "COPILOT-CLIENT-STOP" USING WS-RETURN-CODE
            .
+
+      *    The session engine paragraphs
+       COPY "COPILOT-SESSION-PROC.cpy".
 ```
 
 ## Writing Results to a Report File

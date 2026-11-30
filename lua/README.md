@@ -64,6 +64,107 @@ session:destroy()
 client:stop()
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Custom tools, permission prompts, elicitations and slash commands reach the client as protocol 4 session events (`external_tool.requested`, `permission.requested`, `elicitation.requested`, `command.execute`); the SDK runs your handler and answers with the matching session RPC. Tool handlers receive an invocation with `sessionId`, `toolCallId`, `toolName`, `arguments`, `requestId`, `traceparent`, `tracestate` and `reportProgress`.
+
+### Tool progress (experimental)
+
+Call `invocation.reportProgress(message)` (or `invocation:reportProgress(message)`) from a tool handler to show progress while it runs. The runtime turns each report into a `tool.execution_progress` session event (`event.data.toolCallId`, `event.data.progressMessage`). Reporting is best-effort: failures, including runtimes without `session.tools.reportProgress` (Copilot CLI 1.0.113 answers method-not-found), are ignored and never fail the tool, and calls made after the handler returned or the session was destroyed do nothing.
+
+```lua
+local index_tool = define_tool("index_repository", {
+    description = "Index the repository",
+    parameters  = { type = "object", properties = {} },
+    handler     = function(args, invocation)
+        invocation.reportProgress("scanning files")
+        local count = index_files()
+        invocation.reportProgress(string.format("indexed %d files", count))
+        return string.format("Indexed %d files", count)
+    end,
+})
+
+session:on(function(event)
+    if event.type == "tool.execution_progress" then
+        print("progress: " .. event.data.progressMessage)
+    end
+end)
+```
+
+### MCP tool deferral
+
+`types.MCPStdioServerConfig` and `types.MCPHTTPServerConfig` (or plain server tables) accept `deferTools`: `"never"` keeps the server's tools in the model's initial tool list even when tool search is enabled, `"auto"` lets the runtime defer them behind tool search, and leaving it unset uses the runtime default. `types.ToolDefer.NEVER` and `types.ToolDefer.AUTO` hold the values.
+
+```lua
+mcpServers = {
+    github = types.MCPHTTPServerConfig({ url = "https://api.githubcopilot.com/mcp/", deferTools = types.ToolDefer.NEVER }),
+},
+```
+
+### Extension sources and host extension paths
+
+Session options `extensionSources` (a table with optional booleans `user`, `project` and `plugins`; only the keys you set are sent) select extension discovery sources, for example `{ plugins = false }` excludes plugin extension processes, and `extensionPaths` (an array of standalone `extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host) adds host extensions. `extensionPaths` is sent whenever you supply it, including `{}` (sent as `[]`): on resume an empty array removes previously supplied entries. Neither option enables extensions or grants trust; relative paths resolve against the session working directory; warm resumes cannot change source overrides; both require a supporting runtime.
+
+```lua
+local session = client:create_session({
+    extensionSources = { plugins = false },
+    extensionPaths   = { "tools/extension.mjs" },
+})
+```
+
+### Host policy pre-check (experimental)
+
+`hostPolicyPreCheck` (`types.HostPolicyPreCheckOptions({ policyRevision = n, onRequest = fn })`) lets the host settle eligible path, read and custom-tool permission requests before the Assisted Permissions judge runs. It is never sent in the session payload: after `session.create` / `session.resume` the SDK calls `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck`, `session.permissions.configure`. `onRequest` receives the request (`sessionId`, `requestId`, `permissionRequest`, `promptRequest`, `agentMode`, `policyRevision`) and returns `"approve"` (the request proceeds) or `"defer"` (the normal Assisted Permissions flow handles it), or `{ decision = ..., policyRevision = ... }` (`types.HostPolicyPreCheckDecision` holds the values; `policyRevision` defaults to the option's). It must decide without prompting or side effects. Re-supply the option on resume; unsupported and remote runtimes ignore it. `session:get_permission_capabilities()` and `session:configure_permissions(params)` expose the two session RPCs directly.
+
+```lua
+hostPolicyPreCheck = types.HostPolicyPreCheckOptions({
+    policyRevision = 3,
+    onRequest = function(request)
+        if request.permissionRequest.kind == "read" then return "approve" end
+        return "defer"
+    end,
+}),
+```
+
+### Runtime command catalog (experimental)
+
+`client:list_commands({ includeUnavailable = true })` lists the runtime's built-in slash commands without a session (`commands.list`). By default commands that need session state, authentication or a synced session are omitted; `includeUnavailable` also returns them with their argument grammar (`forgeAgentEnabled` is the other optional flag). The result is `{ commands = { { name, description, kind, allowDuringAgentExecution, aliases, input, ... } } }`. This server-scoped catalog is separate from a session's command list.
+
+### Context board consolidation prompt (experimental)
+
+`client:get_context_board_consolidation_prompt()` returns `{ prompt = ... }`, the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`). Older runtimes answer method-not-found, returned as the error value.
+
+### Event `occurredAt`
+
+Events are the decoded JSON envelope, so `event.occurredAt` (ISO 8601) is available next to `event.id`, `event.timestamp`, `event.parentId`, `event.agentId` and `event.ephemeral` (see `types.SessionEvent`). For copies of events recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was recorded and `occurredAt` is when the event originally happened; it is `nil` otherwise.
+
+### Slash commands, elicitation and MCP OAuth
+
+```lua
+local session = client:create_session({
+    -- Declared in interaction.commands; a command.execute event runs the handler
+    commands = {
+        types.CommandDefinition({
+            name = "deploy",
+            description = "Deploy the current project",
+            handler = function(ctx)   -- CommandContext: sessionId, command, commandName, args
+                deploy(ctx.args)
+            end,
+        }),
+    },
+    -- Declares requestElicitation; answers elicitation.requested events
+    onElicitationRequest = function(ctx)   -- ElicitationContext: message, requestedSchema, mode, requestId, ...
+        return types.ElicitationResult({ action = "accept", content = { environment = "staging" } })
+    end,
+    -- Answers mcp.oauth_required events with an access token (or { kind = "cancelled" })
+    onMcpAuthRequest = function(request, ctx)   -- serverName, serverUrl, reason, ...
+        return { accessToken = fetch_token(request.serverUrl), expiresIn = 3600 }
+    end,
+})
+```
+
+A command handler that raises an error answers with that error, and a command without a handler answers `Unknown command: <name>`. An elicitation handler that fails answers `cancel`; an MCP OAuth handler that fails answers `cancelled`.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call server-scoped RPCs that require **Copilot CLI 1.0.116 or newer**; older CLIs answer with a JSON-RPC method-not-found error, returned like any other RPC error (`nil` or `false`, the error message, and the structured `{ code, message, data }` error).
@@ -398,7 +499,8 @@ local weather_tool = define_tool("get_weather", {
     },
     handler = function(args, invocation)
         -- args.city, args.unit are parsed from the JSON arguments
-        -- invocation has sessionId, toolCallId, toolName, arguments
+        -- invocation has sessionId, toolCallId, toolName, arguments, requestId
+        -- and reportProgress(message)
         return string.format("Weather in %s: 22 degrees %s",
             args.city, args.unit or "celsius")
     end,
@@ -418,6 +520,8 @@ The handler can return:
 
 If the handler raises an error, a failure `ToolResult` is returned automatically.
 
+Tools are declared with `hasHandler`, so the runtime sends their calls to this client as `external_tool.requested` session events; the SDK runs the handler and answers with `session.tools.handlePendingToolCall`. A raw `types.Tool` handler (`function(invocation)`) that raises an error, or returns `nil, err`, answers the call with that error message.
+
 ## Permission Handling
 
 Register a handler to approve or deny tool permission requests:
@@ -427,12 +531,26 @@ local types = require("copilot.types")
 
 local session = client:create_session({
     onPermissionRequest = function(request, invocation)
+        -- request.kind: "custom-tool", "read", "write", "shell", "url", "mcp", ...
+        -- invocation: sessionId, requestId, and promptRequest / agentMode / permissionMode when sent
         print("Permission requested:", request.kind)
-        -- Return approval
-        return types.PermissionRequestResult({ kind = "approved" })
+        return { kind = types.PermissionDecisionKind.APPROVE_ONCE }
     end,
 })
 ```
+
+Permission prompts arrive as `permission.requested` session events and are answered with `session.permissions.handlePendingPermissionRequest`. Return a table with one of the protocol 4 kinds (or just the kind string; `types.PermissionDecisionKind` holds the values):
+
+| `kind` | Meaning |
+|--------|---------|
+| `approve-once` | Approve this request |
+| `approve-for-session` | Approve and remember for the session (optional `approval`) |
+| `approve-for-location` | Approve and persist for the project location (`approval`, `locationKey`) |
+| `reject` | Reject (optional `feedback` string) |
+| `user-not-available` | No user can answer |
+| `no-result` | Leave the request unanswered (another client answers it) |
+
+The legacy values stay accepted as aliases: `approved` (for example `types.PermissionRequestResult({ kind = "approved" })`) is sent as `approve-once`, and every denied kind (`denied-interactively-by-user`, `denied-by-rules`, `denied-no-approval-rule-and-could-not-request-from-user`, `deny`) is sent as `reject` with its `feedback`. A handler that raises an error answers `user-not-available`. Requests already resolved by a permission hook are not passed to the handler.
 
 ## User Input Handling
 
@@ -720,6 +838,8 @@ The client automatically verifies protocol compatibility on startup via the `pin
 | `client:extension_approvals_grant(session_id, request_id)` | Persist a pending plugin extension approval (result has `granted`, `approval`) |
 | `client:extension_approvals_list(session_id)` | List plugin extension approvals (result has `approvals`) |
 | `client:extension_approvals_revoke(extension_name, installation_key, session_id)` | Revoke a plugin extension approval (result has `revoked`) |
+| `client:list_commands(opts)` | List the runtime's built-in slash commands (`commands.list`, experimental; `opts.includeUnavailable`, `opts.forgeAgentEnabled`) |
+| `client:get_context_board_consolidation_prompt()` | Context board consolidation instructions (`{ prompt }`, experimental) |
 
 ### CopilotSession
 
@@ -736,6 +856,8 @@ The client automatically verifies protocol compatibility on startup via the `pin
 | `session:get_managed_settings()` | Get the managed settings in effect |
 | `session:recheck_policy_helper()` | Re-run the managed-settings policy helper |
 | `session:set_permission_mode(mode)` | Change the permission mode (result has `success`, `mode`, `reason`) |
+| `session:get_permission_capabilities()` | Permission capabilities (`session.permissions.getCapabilities`) |
+| `session:configure_permissions(params)` | Patch the permission policy (`session.permissions.configure`, experimental) |
 
 ### define_tool
 

@@ -24,7 +24,8 @@ namespace eval ::copilot::client {
                      set_session_fs_provider clear_managed_settings_cache \
                      mcp_secrets_save mcp_secrets_delete mcp_secrets_delete_server \
                      extension_approvals_grant extension_approvals_list \
-                     extension_approvals_revoke
+                     extension_approvals_revoke list_commands \
+                     get_context_board_consolidation_prompt
 }
 
 # ---- Resolve the CLI path ---------------------------------------------------
@@ -128,13 +129,23 @@ proc ::copilot::client::start {handle} {
 
 # ---- Spawn the CLI process --------------------------------------------------
 
+# The CLI's --log-level value for a log_level option. The CLI accepts none, error,
+# warning, info, debug, all, and default, and exits at startup for any other value;
+# "warn" (this SDK's default log_level) is sent as "warning".
+proc ::copilot::client::_cli_log_level {level} {
+    if {$level eq "warn"} {
+        return warning
+    }
+    return $level
+}
+
 proc ::copilot::client::_spawn_process {handle} {
     variable clients
     set cdata [dict get $clients $handle]
     set opts  [dict get $cdata opts]
 
     set cli_path [_resolve_cli_path $opts]
-    set log_level [dict get $opts log_level]
+    set log_level [_cli_log_level [dict get $opts log_level]]
 
     # A .js entry point (for example npm-loader.js) is run with node; other paths
     # (such as node_modules/.bin/copilot) are executed directly.
@@ -259,6 +270,43 @@ proc ::copilot::client::_client_rpc {handle method params} {
 # Clear the runtime's cached managed (enterprise) settings so they are re-read.
 proc ::copilot::client::clear_managed_settings_cache {handle} {
     return [_client_rpc $handle "managedSettings.clearCache" [::copilot::jsonrpc::json_raw "\{\}"]]
+}
+
+# ---- Runtime command catalog and context board (experimental) ---------------
+
+# Runtime command catalog (commands.list, no session). Options:
+# include_unavailable (1 adds the commands that need session state,
+# authentication, or a synced session) and forge_agent_enabled (1 shows Forge
+# chronicle choices; metadata only); each is sent only when given. Returns the
+# result dict: commands is a list of SlashCommandInfo dicts (name, description,
+# kind, allowDuringAgentExecution, and optional displayName, aliases, input, ...).
+proc ::copilot::client::list_commands {handle args} {
+    set members [dict create]
+    foreach {key value} $args {
+        switch -- $key {
+            include_unavailable {
+                dict set members includeUnavailable [::copilot::jsonrpc::json_bool $value]
+            }
+            forge_agent_enabled {
+                dict set members forgeAgentEnabled [::copilot::jsonrpc::json_bool $value]
+            }
+            default {
+                error "Unknown list_commands option: $key"
+            }
+        }
+    }
+    return [_client_rpc $handle "commands.list" [_object_params $members]]
+}
+
+# The runtime-owned instructions for an agent that consolidates a session context
+# board (contextBoard.getConsolidationPrompt, experimental).
+proc ::copilot::client::get_context_board_consolidation_prompt {handle} {
+    set result [_client_rpc $handle "contextBoard.getConsolidationPrompt" \
+        [::copilot::jsonrpc::json_raw "\{\}"]]
+    if {[catch {dict get $result prompt} prompt]} {
+        return ""
+    }
+    return $prompt
 }
 
 # ---- MCP secret store and plugin extension approvals ------------------------

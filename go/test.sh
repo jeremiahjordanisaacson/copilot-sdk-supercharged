@@ -17,13 +17,14 @@ fi
 # Determine COPILOT_CLI_PATH
 if [ -z "$COPILOT_CLI_PATH" ]; then
     SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-    if POTENTIAL_PATH="$(cd "$SCRIPT_DIR/../nodejs" && npm run --silent prepare:runtime -- --print-path)" &&
-        [ -n "$POTENTIAL_PATH" ] && [ -f "$POTENTIAL_PATH" ]; then
+    # `cd nodejs && npm install --ignore-scripts` installs the pinned CLI here (CI uses the same path).
+    POTENTIAL_PATH="$SCRIPT_DIR/../nodejs/node_modules/.bin/copilot"
+    if [ -f "$POTENTIAL_PATH" ]; then
         export COPILOT_CLI_PATH="$POTENTIAL_PATH"
         echo "📍 Auto-detected CLI path: $COPILOT_CLI_PATH"
     else
         echo "❌ COPILOT_CLI_PATH environment variable not set"
-        echo "   Run: export COPILOT_CLI_PATH=/path/to/copilot"
+        echo "   Run: (cd nodejs && npm install --ignore-scripts), or export COPILOT_CLI_PATH=/path/to/copilot"
         exit 1
     fi
 fi

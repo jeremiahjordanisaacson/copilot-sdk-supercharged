@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <Compile Include="ClientTests.fs" />
+    <Compile Include="ProtocolTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

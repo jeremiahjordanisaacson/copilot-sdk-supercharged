@@ -62,4 +62,22 @@ NSDictionary<NSString *, id> *CPDefineSimpleTool(
 /// ```
 NSDictionary<NSString *, id> *CPIdempotentTool(NSDictionary<NSString *, id> *tool);
 
+/// Defines a slash command for `CPSessionConfig.commands`. The command is declared to the
+/// runtime as `{name, description}` (`interaction.commands`); `handler` runs when the command
+/// is executed (`command.execute`) and the client answers with
+/// `session.commands.handlePendingCommand`.
+///
+/// ```objc
+/// config.commands = @[CPDefineCommand(@"deploy", @"Deploy the app",
+///     ^(CPCommandContext *context, void (^done)(NSError *)) {
+///         NSLog(@"deploy %@", context.args);
+///         done(nil);
+///     })];
+/// ```
+NSDictionary<NSString *, id> *CPDefineCommand(
+    NSString *name,
+    NSString * _Nullable description,
+    CPCommandHandler handler
+);
+
 NS_ASSUME_NONNULL_END

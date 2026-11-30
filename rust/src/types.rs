@@ -75,6 +75,9 @@ pub enum ToolResult {
 }
 
 /// Information about a tool invocation.
+///
+/// While the handler runs, [`ToolInvocation::report_progress`] reports progress for this
+/// call and [`ToolInvocation::request_id`] returns the runtime's pending request ID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolInvocation {
@@ -82,6 +85,38 @@ pub struct ToolInvocation {
     pub tool_call_id: String,
     pub tool_name: String,
     pub arguments: serde_json::Value,
+}
+
+/// Clonable, debuggable tool handler for [`ToolDefinition::handler`].
+///
+/// Wraps a [`crate::ToolHandler`]: it receives the arguments and the [`ToolInvocation`] and
+/// returns the tool result (a string, any JSON value, or a [`ToolResultObject`]).
+#[derive(Clone)]
+pub struct ToolHandlerFn(pub crate::session::ToolHandler);
+
+impl ToolHandlerFn {
+    /// Wraps an async closure as a tool handler.
+    pub fn new<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(serde_json::Value, ToolInvocation) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<serde_json::Value, crate::CopilotError>> + Send + 'static,
+    {
+        Self(Arc::new(move |arguments, invocation| {
+            Box::pin(handler(arguments, invocation))
+        }))
+    }
+}
+
+impl From<crate::session::ToolHandler> for ToolHandlerFn {
+    fn from(handler: crate::session::ToolHandler) -> Self {
+        Self(handler)
+    }
+}
+
+impl std::fmt::Debug for ToolHandlerFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<tool_handler>")
+    }
 }
 
 /// Definition of a tool that can be exposed to the Copilot CLI.
@@ -97,9 +132,16 @@ pub struct ToolDefinition {
     /// have no additional side effects (`idempotent`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotent: Option<bool>,
+    /// Handler that runs the tool (not serialized). When set, the SDK declares the tool with
+    /// `hasHandler: true` and registers the handler before the session is returned. Without
+    /// it, register a handler later with [`crate::CopilotSession::register_tool`].
+    #[serde(skip)]
+    pub handler: Option<ToolHandlerFn>,
 }
 
-/// Payload sent by the server when requesting a tool call.
+/// Payload of the legacy server-to-client tool request, which SDK protocol 4 runtimes no
+/// longer send (tool calls arrive as `external_tool.requested` session events). Kept for
+/// source compatibility.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRequestPayload {
@@ -109,7 +151,8 @@ pub struct ToolCallRequestPayload {
     pub arguments: serde_json::Value,
 }
 
-/// Response payload for a tool call.
+/// Response payload of the legacy server-to-client tool request. Kept for source
+/// compatibility; SDK protocol 4 answers with `session.tools.handlePendingToolCall`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallResponsePayload {
     pub result: ToolResultObject,
@@ -189,7 +232,9 @@ pub enum SystemMessageConfig {
 // Permission Types
 // ============================================================================
 
-/// Kind of permission being requested.
+/// Kind of permission being requested (`permissionRequest.kind`).
+///
+/// Kinds this SDK does not know yet deserialize as [`PermissionKind::Unknown`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionKind {
@@ -198,6 +243,27 @@ pub enum PermissionKind {
     Mcp,
     Read,
     Url,
+    /// A custom tool declared by an SDK client (`custom-tool`).
+    #[serde(rename = "custom-tool")]
+    CustomTool,
+    /// Storing a memory (`memory`).
+    Memory,
+    /// Running a hook (`hook`).
+    Hook,
+    /// Managing extensions (`extension-management`).
+    #[serde(rename = "extension-management")]
+    ExtensionManagement,
+    /// Running a workflow (`workflow`).
+    Workflow,
+    /// An extension asking for a permission (`extension-permission-access`).
+    #[serde(rename = "extension-permission-access")]
+    ExtensionPermissionAccess,
+    /// An extension asking for environment access (`extension-env-access`).
+    #[serde(rename = "extension-env-access")]
+    ExtensionEnvAccess,
+    /// A kind added by a newer runtime.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Permission request from the server.
@@ -213,24 +279,106 @@ pub struct PermissionRequest {
 }
 
 /// Result of a permission request.
+///
+/// SDK protocol 4 answers with `approve-once`, `approve-for-session`, `reject`, or
+/// `user-not-available`; `no-result` leaves the request unanswered (for another client to
+/// answer). The legacy values are still accepted and mapped on the wire: `Approved` is sent
+/// as `approve-once`, and every `Denied*` value as `reject`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionResultKind {
+    /// Legacy alias of [`PermissionResultKind::ApproveOnce`].
     Approved,
+    /// Legacy alias of [`PermissionResultKind::Reject`].
     DeniedByRules,
+    /// Legacy alias of [`PermissionResultKind::Reject`].
     DeniedNoApprovalRuleAndCouldNotRequestFromUser,
+    /// Legacy alias of [`PermissionResultKind::Reject`].
     DeniedInteractivelyByUser,
+    /// Approve this request only (`approve-once`).
+    ApproveOnce,
+    /// Approve and remember for the rest of the session (`approve-for-session`).
+    ApproveForSession,
+    /// Reject the request (`reject`).
+    Reject,
+    /// No user is available to decide (`user-not-available`).
+    UserNotAvailable,
+    /// Do not answer the request (`no-result`).
+    NoResult,
+}
+
+impl PermissionResultKind {
+    /// The SDK protocol 4 decision kind sent on the wire, or `None` for
+    /// [`PermissionResultKind::NoResult`] (the request is left unanswered).
+    pub fn wire_kind(&self) -> Option<&'static str> {
+        match self {
+            PermissionResultKind::Approved | PermissionResultKind::ApproveOnce => {
+                Some("approve-once")
+            }
+            PermissionResultKind::ApproveForSession => Some("approve-for-session"),
+            PermissionResultKind::DeniedByRules
+            | PermissionResultKind::DeniedNoApprovalRuleAndCouldNotRequestFromUser
+            | PermissionResultKind::DeniedInteractivelyByUser
+            | PermissionResultKind::Reject => Some("reject"),
+            PermissionResultKind::UserNotAvailable => Some("user-not-available"),
+            PermissionResultKind::NoResult => None,
+        }
+    }
 }
 
 /// Permission result returned by the handler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionRequestResult {
     pub kind: PermissionResultKind,
+    /// Legacy approval rules. SDK protocol 4 has no equivalent, so they are not sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<serde_json::Value>>,
     /// Opaque context forwarded on permission replies.
     #[serde(rename = "decisionContext", skip_serializing_if = "Option::is_none")]
     pub decision_context: Option<serde_json::Value>,
+}
+
+/// Clonable, debuggable permission handler for `SessionConfig::on_permission_request` and
+/// `ResumeSessionConfig::on_permission_request`.
+///
+/// Wraps a [`crate::PermissionHandlerFn`]: it receives the request and the session ID.
+#[derive(Clone)]
+pub struct PermissionRequestHandlerFn(pub crate::session::PermissionHandlerFn);
+
+impl PermissionRequestHandlerFn {
+    /// Wraps an async closure as a permission handler.
+    pub fn new<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(PermissionRequest, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<PermissionRequestResult, crate::CopilotError>> + Send + 'static,
+    {
+        Self(Arc::new(move |request, session_id| {
+            Box::pin(handler(request, session_id))
+        }))
+    }
+
+    /// A handler that approves every request once (`approve-once`).
+    pub fn approve_all() -> Self {
+        Self::new(|_request, _session_id| async {
+            Ok(PermissionRequestResult {
+                kind: PermissionResultKind::ApproveOnce,
+                rules: None,
+                decision_context: None,
+            })
+        })
+    }
+}
+
+impl From<crate::session::PermissionHandlerFn> for PermissionRequestHandlerFn {
+    fn from(handler: crate::session::PermissionHandlerFn) -> Self {
+        Self(handler)
+    }
+}
+
+impl std::fmt::Debug for PermissionRequestHandlerFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<permission_handler>")
+    }
 }
 
 // ============================================================================
@@ -1043,17 +1191,45 @@ pub struct SessionConfig {
     #[serde(skip)]
     pub github_token_provider: Option<GitHubTokenProviderFn>,
 
-    /// Slash commands registered for this session (not serialized).
+    /// Slash commands registered for this session (not serialized). Each command's name and
+    /// description are declared as `interaction.commands`; its handler answers the runtime's
+    /// `command.execute` events.
     #[serde(skip)]
     pub commands: Option<Vec<CommandDefinition>>,
-    /// Handler for elicitation requests from the server (not serialized).
+    /// Handler for elicitation requests from the server (not serialized). When set, the SDK
+    /// sends `interaction.requestElicitation` and answers `elicitation.requested` events.
     #[serde(skip)]
     pub on_elicitation_request: Option<ElicitationHandlerFn>,
     /// Handler invoked when an MCP server requests an OAuth host token (not serialized).
     ///
-    /// When present, the SDK sets the `mcpAuthHandler` wire flag on `session.create`.
+    /// When present, the SDK sets the `mcpAuthHandler` wire flag on `session.create`,
+    /// registers interest in `mcp.oauth_required` events, and answers them.
     #[serde(skip)]
     pub on_mcp_auth_request: Option<McpAuthHandlerFn>,
+
+    // --- v3.2.0 session options (protocol 4 conformance, parity with @github/copilot-sdk) ---
+    /// Permission handler (not serialized). When set, the SDK sends `permissions.request:
+    /// true` and answers the runtime's `permission.requested` events with this handler.
+    /// Without a permission handler the runtime denies custom tools.
+    #[serde(skip)]
+    pub on_permission_request: Option<PermissionRequestHandlerFn>,
+    /// Extension discovery sources (`extensionSources`), for example `plugins: Some(false)`
+    /// to exclude plugin extension processes. Only the sources that are set are sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_sources: Option<ExtensionSources>,
+    /// Standalone extension modules trusted by the host (`extensionPaths`): paths to
+    /// `extension.mjs`, `extension.cjs`, or `extension.js` files, relative paths resolving
+    /// against the session working directory. Sent whenever set, including an empty list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_paths: Option<Vec<String>>,
+    /// Per-server MCP options keyed by the `mcp_servers` name (not serialized on its own):
+    /// each entry is merged into that server's configuration, for example `deferTools`.
+    #[serde(skip)]
+    pub mcp_server_options: Option<HashMap<String, McpServerOptions>>,
+    /// Non-prompting host policy pre-check (experimental, not serialized). See
+    /// [`HostPolicyPreCheckOptions`].
+    #[serde(skip)]
+    pub host_policy_pre_check: Option<HostPolicyPreCheckOptions>,
 }
 
 // ============================================================================
@@ -1275,6 +1451,39 @@ pub struct ResumeSessionConfig {
     /// Per-session GitHub token provider (not serialized; mutually exclusive with `github_token`).
     #[serde(skip)]
     pub github_token_provider: Option<GitHubTokenProviderFn>,
+
+    // --- v3.2.0 session options (protocol 4 conformance, parity with @github/copilot-sdk) ---
+    /// Slash commands registered for the resumed session (not serialized). See
+    /// `SessionConfig::commands`.
+    #[serde(skip)]
+    pub commands: Option<Vec<CommandDefinition>>,
+    /// Handler for elicitation requests (not serialized). See
+    /// `SessionConfig::on_elicitation_request`.
+    #[serde(skip)]
+    pub on_elicitation_request: Option<ElicitationHandlerFn>,
+    /// Handler for MCP OAuth host-token requests (not serialized). See
+    /// `SessionConfig::on_mcp_auth_request`.
+    #[serde(skip)]
+    pub on_mcp_auth_request: Option<McpAuthHandlerFn>,
+    /// Permission handler (not serialized). When set, the SDK sends `permissions.request:
+    /// true` and answers `permission.requested` events with this handler.
+    #[serde(skip)]
+    pub on_permission_request: Option<PermissionRequestHandlerFn>,
+    /// Extension discovery sources (`extensionSources`). Warm resumes cannot change source
+    /// overrides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_sources: Option<ExtensionSources>,
+    /// Standalone extension modules trusted by the host (`extensionPaths`). Sent whenever
+    /// set; an empty list removes previously supplied entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_paths: Option<Vec<String>>,
+    /// Per-server MCP options keyed by the `mcp_servers` name (not serialized on its own).
+    #[serde(skip)]
+    pub mcp_server_options: Option<HashMap<String, McpServerOptions>>,
+    /// Non-prompting host policy pre-check (experimental, not serialized). Re-supply it on
+    /// every resume.
+    #[serde(skip)]
+    pub host_policy_pre_check: Option<HostPolicyPreCheckOptions>,
 }
 
 // ============================================================================
@@ -1497,6 +1706,7 @@ impl<'de> Deserialize<'de> for MessageSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEvent {
     pub id: String,
+    /// When this copy of the event was recorded.
     pub timestamp: String,
     #[serde(rename = "parentId")]
     pub parent_id: Option<String>,
@@ -1509,6 +1719,15 @@ pub struct SessionEvent {
     /// The event data, varying by event_type. Use helper methods or
     /// deserialize into specific types based on event_type.
     pub data: serde_json::Value,
+    /// When the event originally happened (`occurredAt`, ISO 8601), set on copies recorded
+    /// later, such as a sub-agent's event forwarded to its parent. `None` when the runtime
+    /// does not send it.
+    #[serde(
+        rename = "occurredAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub occurred_at: Option<String>,
 }
 
 impl SessionEvent {
@@ -1564,6 +1783,16 @@ impl SessionEvent {
             None
         }
     }
+
+    /// Returns the data of a `tool.execution_progress` event (a tool's progress report).
+    /// Returns `None` for other event types or malformed data.
+    pub fn tool_execution_progress(&self) -> Option<ToolExecutionProgressData> {
+        if self.event_type == event_types::TOOL_EXECUTION_PROGRESS {
+            serde_json::from_value(self.data.clone()).ok()
+        } else {
+            None
+        }
+    }
 }
 
 /// Session event type identifiers (`SessionEvent::event_type`).
@@ -1579,8 +1808,34 @@ pub mod event_types {
     pub const TOOL_EXECUTION_COMPLETE: &str = "tool.execution_complete";
     /// Removed in SDK protocol 4; still delivered if an older runtime sends it.
     pub const TOOL_EXECUTION_PARTIAL_RESULT: &str = "tool.execution_partial_result";
+    /// A tool's progress report (`toolCallId`, `progressMessage`).
+    pub const TOOL_EXECUTION_PROGRESS: &str = "tool.execution_progress";
     /// Live, append-only shell output (ephemeral; not replayed to late subscribers).
     pub const TOOL_SHELL_OUTPUT: &str = "tool.shell_output";
+    /// A custom tool call for an SDK client; the SDK runs the registered handler.
+    pub const EXTERNAL_TOOL_REQUESTED: &str = "external_tool.requested";
+    /// A custom tool call was answered or is no longer pending.
+    pub const EXTERNAL_TOOL_COMPLETED: &str = "external_tool.completed";
+    /// A permission prompt; the SDK answers it with the permission handler.
+    pub const PERMISSION_REQUESTED: &str = "permission.requested";
+    /// A permission prompt was answered.
+    pub const PERMISSION_COMPLETED: &str = "permission.completed";
+    /// An elicitation (form or URL) request; the SDK answers it with the elicitation handler.
+    pub const ELICITATION_REQUESTED: &str = "elicitation.requested";
+    /// A registered slash command was invoked; the SDK runs its handler.
+    pub const COMMAND_EXECUTE: &str = "command.execute";
+    /// An MCP server needs an OAuth token; the SDK answers with the MCP auth handler.
+    pub const MCP_OAUTH_REQUIRED: &str = "mcp.oauth_required";
+}
+
+/// Data of a `tool.execution_progress` event: one progress report of a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolExecutionProgressData {
+    /// Tool call that reported progress.
+    pub tool_call_id: String,
+    /// The progress message, verbatim (`progressMessage`).
+    pub progress_message: String,
 }
 
 /// Data of a `tool.shell_output` event: one chunk of live shell output.
@@ -2690,6 +2945,281 @@ pub struct PermissionsExtensionApprovalsListResult {
 pub struct PermissionsExtensionApprovalsRevokeResult {
     /// Whether a matching approval was revoked.
     pub revoked: bool,
+}
+
+// ============================================================================
+// v3.2.0 types (parity with the Microsoft Copilot SDK 2.0.3-preview.5)
+// ============================================================================
+
+/// Extension discovery sources (`extensionSources`). Only the sources that are set are
+/// sent; unset sources keep the runtime default. Selecting sources does not enable
+/// extensions or grant trust, and requires a supporting runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionSources {
+    /// Discover user-level extensions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<bool>,
+    /// Discover project-level extensions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<bool>,
+    /// Discover plugin extension processes (`Some(false)` excludes them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<bool>,
+}
+
+/// Whether an MCP server's tools may be deferred behind tool search (`deferTools`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpDeferTools {
+    /// Let the runtime defer the server's tools behind tool search.
+    Auto,
+    /// Keep the server's tools in the model's initial tool list, even when tool search is
+    /// enabled.
+    Never,
+}
+
+/// Options for one MCP server, set through `SessionConfig::mcp_server_options` (or
+/// `ResumeSessionConfig::mcp_server_options`) under the server's `mcp_servers` name. They
+/// apply to local (stdio) and remote (HTTP/SSE) servers alike.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerOptions {
+    /// Tool deferral policy, sent as the server's `deferTools`; `None` uses the runtime
+    /// default.
+    #[serde(rename = "deferTools", skip_serializing_if = "Option::is_none")]
+    pub defer_tools: Option<McpDeferTools>,
+}
+
+/// Host policy decision returned by a host policy pre-check (`decision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostPolicyPreCheckDecision {
+    /// Host policy approves the request; it proceeds without prompting.
+    Approve,
+    /// Hand the request to the normal Assisted Permissions flow.
+    Defer,
+}
+
+/// One non-prompting host policy decision requested by the runtime (`hostPolicy.preCheck`)
+/// before it invokes the Assisted Permissions judge. Experimental.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPolicyPreCheckRequest {
+    /// Session whose connection declared the pre-check.
+    pub session_id: String,
+    /// Runtime correlation ID of the permission request.
+    pub request_id: String,
+    /// The permission request being evaluated (same shape as
+    /// `permission.requested` `permissionRequest`).
+    #[serde(default)]
+    pub permission_request: serde_json::Value,
+    /// The user-facing gate the host may settle without prompting.
+    #[serde(default)]
+    pub prompt_request: serde_json::Value,
+    /// Agent mode captured for the request, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_mode: Option<String>,
+    /// Live host policy revision whose decision the runtime accepts.
+    pub policy_revision: u64,
+}
+
+/// Host policy decision and the exact policy revision used to make it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPolicyPreCheckResult {
+    pub decision: HostPolicyPreCheckDecision,
+    /// Policy revision used for the decision.
+    pub policy_revision: u64,
+}
+
+/// Future returned by a [`HostPolicyPreCheckHandlerFn`].
+pub type HostPolicyPreCheckFuture =
+    Pin<Box<dyn Future<Output = Result<HostPolicyPreCheckResult, CallbackError>> + Send>>;
+
+/// Clonable, debuggable host policy pre-check callback. It must decide without prompting
+/// and without side effects. An error fails the runtime's request.
+#[derive(Clone)]
+pub struct HostPolicyPreCheckHandlerFn(
+    pub Arc<dyn Fn(HostPolicyPreCheckRequest) -> HostPolicyPreCheckFuture + Send + Sync>,
+);
+
+impl HostPolicyPreCheckHandlerFn {
+    /// Wraps an async closure as a host policy pre-check callback.
+    pub fn new<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(HostPolicyPreCheckRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HostPolicyPreCheckResult, CallbackError>> + Send + 'static,
+    {
+        Self(Arc::new(
+            move |request: HostPolicyPreCheckRequest| -> HostPolicyPreCheckFuture {
+                Box::pin(handler(request))
+            },
+        ))
+    }
+}
+
+impl std::fmt::Debug for HostPolicyPreCheckHandlerFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<host_policy_pre_check>")
+    }
+}
+
+/// Non-prompting host policy pre-check (experimental), set through
+/// `SessionConfig::host_policy_pre_check` or `ResumeSessionConfig::host_policy_pre_check`.
+///
+/// It is never sent in the create or resume payload. After the session opens, the SDK
+/// calls `session.permissions.getCapabilities` and, only when the runtime reports
+/// `hostPolicyPreCheck: true`, declares the pre-check with `session.permissions.configure`.
+/// The runtime then calls `on_request` (`hostPolicy.preCheck`) for eligible path, read, and
+/// custom-tool requests before the Assisted Permissions judge: `Approve` lets the request
+/// proceed, `Defer` hands it to the normal Assisted Permissions flow. Re-supply it on
+/// resume; unsupported and remote runtimes ignore it.
+#[derive(Debug, Clone)]
+pub struct HostPolicyPreCheckOptions {
+    /// Host policy revision, 0 through 2^53 - 1.
+    pub policy_revision: u64,
+    /// The pre-check callback.
+    pub on_request: HostPolicyPreCheckHandlerFn,
+}
+
+/// Permission capabilities of a session (`session.permissions.getCapabilities`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionsCapabilities {
+    /// Whether LLM-assisted approval is enabled for the session.
+    #[serde(default)]
+    pub assisted_approval: bool,
+    /// Whether managed policy currently permits unconditional approval.
+    #[serde(default)]
+    pub bypass_permissions: bool,
+    /// Whether the session supports the host policy pre-check (`hostPolicyPreCheck`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_policy_pre_check: Option<bool>,
+}
+
+/// Host policy pre-check declaration for `session.permissions.configure`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionsConfigureHostPolicyPreCheck {
+    /// Whether this connection declares the pre-check (`false` disables it).
+    pub enabled: bool,
+    /// Host policy revision, 0 through 2^53 - 1.
+    pub policy_revision: u64,
+}
+
+/// Patch of permission policy fields for `session.permissions.configure`. Every field is
+/// optional and only the fields that are set are sent. Fields without a typed member here
+/// (for example `rules`, `paths`, `urls`) go in `additional`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionsConfigureParams {
+    /// Auto-approve tool permission requests without prompting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approve_all_tool_permission_requests: Option<bool>,
+    /// Auto-approve path and URL read permission requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approve_all_read_permission_requests: Option<bool>,
+    /// Instructions appended to the assisted-approval judge's system prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assisted_approval_instructions: Option<String>,
+    /// Declares that this connection's permission handler applies non-human host policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_policy_permission_handler: Option<bool>,
+    /// Declares (or disables) the non-prompting host policy pre-check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_policy_pre_check: Option<PermissionsConfigureHostPolicyPreCheck>,
+    /// Other `session.permissions.configure` fields, sent unchanged.
+    #[serde(flatten)]
+    pub additional: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Result of `session.permissions.configure`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionsConfigureResult {
+    /// Whether the operation succeeded.
+    #[serde(default)]
+    pub success: bool,
+}
+
+/// Parameters of the runtime command catalog (`commands.list`). Only the fields that are
+/// set are sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCommandCatalogRequest {
+    /// Also list commands that are currently unavailable (`includeUnavailable`).
+    #[serde(rename = "includeUnavailable", skip_serializing_if = "Option::is_none")]
+    pub include_unavailable: Option<bool>,
+    /// Include commands that need the forge agent (`forgeAgentEnabled`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forge_agent_enabled: Option<bool>,
+}
+
+/// A literal choice a slash command's input accepts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SlashCommandInputChoice {
+    pub name: String,
+    pub description: String,
+}
+
+/// Input hint of a slash command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SlashCommandInput {
+    /// Hint to display when no input is provided.
+    pub hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<SlashCommandInputChoice>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    /// Completion hint, for example `directory`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_multiline_input: Option<bool>,
+}
+
+/// Metadata of one slash command in the runtime command catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SlashCommandInfo {
+    /// Command name without the leading slash.
+    pub name: String,
+    pub description: String,
+    /// `runtime` (built-in), skill-backed, or client-owned.
+    pub kind: String,
+    /// Whether the command may run while an agent turn is active.
+    pub allow_during_agent_execution: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<SlashCommandInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stops_queue_processing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_at_session_start: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_args_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experimental: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedulable: Option<bool>,
+}
+
+/// The runtime command catalog (`commands.list` result).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandList {
+    pub commands: Vec<SlashCommandInfo>,
 }
 
 // ============================================================================

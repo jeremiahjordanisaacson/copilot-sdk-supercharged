@@ -5,7 +5,7 @@
 ## creation and resumption.
 
 import std/[json, options, osproc, streams, os, strutils, tables,
-            asyncdispatch, locks, threadpool, sysrand]
+            asyncdispatch, locks, sysrand, atomics]
 import ./types
 import ./jsonrpc
 import ./session
@@ -14,6 +14,17 @@ import ./session_params
 import ./sdk_protocol_version
 
 type
+  ReaderShared = object
+    ## Shared between the reader thread and the thread that started the client.
+    inbox: Channel[string]
+    done: Atomic[bool]
+    stderrDone: Atomic[bool]
+
+  ReaderArgs = object
+    input: Stream
+    shared: ptr ReaderShared
+    wake: AsyncEvent
+
   CopilotClient* = ref object
     config*: ClientConfig
     state*: ConnectionState
@@ -24,9 +35,18 @@ type
     tools: seq[Tool]
     sessions: Table[string, CopilotSession]
     permissionHandler*: PermissionHandler
+      ## Client-wide permission handler (`pdAllow` answers `approve-once`, `pdDeny`
+      ## answers `reject`). Prefer `SessionConfig.onPermissionRequest`.
     userInputHandler*: UserInputHandler
     elicitationHandler*: ElicitationHandler
-    readerThread: Thread[CopilotClient]
+      ## Legacy; SDK protocol 4 runtimes send elicitations as session events,
+      ## answered with `SessionConfig.onElicitationRequest`.
+    readerThread: Thread[ReaderArgs]
+    readerStarted: bool
+    stderrThread: Thread[ReaderArgs]
+    stderrStarted: bool
+    shared: ptr ReaderShared
+    wake: AsyncEvent
     running: bool
     runLock: Lock
     gitHubTokenProviders: Table[string, GitHubTokenProvider]
@@ -129,10 +149,17 @@ proc writeMessage(client: CopilotClient; msg: JsonNode) =
 
 proc sendRpcRequest(client: CopilotClient; `method`: string;
                     params: JsonNode): Future[JsonNode] =
+  if not client.running or client.inputStream.isNil:
+    let failed = newFuture[JsonNode]("rpc-" & `method`)
+    failed.fail(newException(IOError, "Client is not connected. Call start() first."))
+    return failed
   let id = nextRequestId()
   let fut = client.pending.register(id)
   let req = buildRequest(`method`, params, id)
-  client.writeMessage(req)
+  try:
+    client.writeMessage(req)
+  except CatchableError as e:
+    client.pending.reject(id, "Failed to send " & `method` & ": " & e.msg)
   result = fut
 
 proc sendNotification(client: CopilotClient; `method`: string;
@@ -140,96 +167,67 @@ proc sendNotification(client: CopilotClient; `method`: string;
   let notif = buildNotification(`method`, params)
   client.writeMessage(notif)
 
+proc respond(client: CopilotClient; request: JsonNode; resultNode: JsonNode) =
+  ## Answers a server-to-client request, echoing its ID unchanged.
+  client.writeMessage(%*{
+    "jsonrpc": JsonRpcVersion,
+    "id": request["id"],
+    "result": resultNode,
+  })
+
+proc respondError(client: CopilotClient; request: JsonNode; code: int;
+                  message: string) =
+  client.writeMessage(%*{
+    "jsonrpc": JsonRpcVersion,
+    "id": request["id"],
+    "error": {"code": code, "message": message},
+  })
+
 # ---------------------------------------------------------------------------
-# Server request dispatcher (tool calls, permissions, etc.)
+# Server request dispatcher
 # ---------------------------------------------------------------------------
 
 proc handleServerRequest(client: CopilotClient; msg: JsonNode) =
+  ## Answers the requests SDK protocol 4 runtimes still send as JSON-RPC
+  ## requests. Custom tool calls, permission prompts, elicitations and slash
+  ## commands arrive as session events instead (see `CopilotSession`).
   let meth = msg.getMethod()
   let params = msg.getParams()
-  let id = msg.getId()
   let sessionId = params{"sessionId"}.getStr()
   let owner = if sessionId.len > 0 and client.sessions.hasKey(sessionId):
                 client.sessions[sessionId]
               else: nil
 
   case meth
-  of "tool.call":
-    let toolName = if params.hasKey("toolName"): params["toolName"].getStr()
-                   else: params{"name"}.getStr()
-    let callParams = if params.hasKey("arguments"): params["arguments"]
-                     elif params.hasKey("parameters"): params["parameters"]
-                     else: newJObject()
-    var resultStr = """{"error": """ & $(%("Tool not found: " & toolName)) & "}"
-
-    var candidates: seq[Tool] = @[]
-    if not owner.isNil:
-      candidates.add(owner.config.tools)
-    candidates.add(client.tools)
-    for t in candidates:
-      if t.name == toolName and not t.handler.isNil:
-        try:
-          resultStr = t.handler(callParams)
-        except CatchableError as e:
-          resultStr = """{"error": """ & $(%e.msg) & "}"
-        break
-
-    let resp = buildResponse(id, %*{"result": resultStr})
-    client.writeMessage(resp)
-
-  of "permission.request":
-    var decision = pdAllow
-    var decisionContext = ""
-    if not client.permissionHandler.isNil:
-      let req = PermissionRequest(
-        id: params{"id"}.getStr(),
-        toolName: params{"toolName"}.getStr(),
-        description: params{"description"}.getStr(),
-      )
-      decision = client.permissionHandler(req)
-      decisionContext = req.decisionContextJson
-
-    var replyBody = %*{"decision": $decision}
-    if decisionContext.len > 0:
-      replyBody["decisionContext"] = parseJson(decisionContext)
-    let resp = buildResponse(id, replyBody)
-    client.writeMessage(resp)
-
   of "userInput.request":
     let req = parseUserInputRequest(params)
     if not owner.isNil and not owner.config.onUserInputRequest.isNil:
       try:
         let answer = owner.config.onUserInputRequest(req)
-        client.writeMessage(buildResponse(id, answer.toWireJson()))
+        client.respond(msg, answer.toWireJson())
       except CatchableError as e:
-        client.writeMessage(buildErrorResponse(id, -32603,
-          "User input handler failed: " & e.msg))
+        client.respondError(msg, -32603, "User input handler failed: " & e.msg)
+    elif not client.userInputHandler.isNil:
+      try:
+        let answer = client.userInputHandler(req)
+        client.respond(msg, %*{"answer": answer, "wasFreeform": true})
+      except CatchableError as e:
+        client.respondError(msg, -32603, "User input handler failed: " & e.msg)
     else:
-      var answer = ""
-      if not client.userInputHandler.isNil:
-        answer = client.userInputHandler(req)
+      client.respondError(msg, -32603,
+        "User input requested but no handler is registered")
 
-      let resp = buildResponse(id, %*{"response": answer})
-      client.writeMessage(resp)
-
-  of "elicitation.request":
-    var answer = ""
-    if not client.elicitationHandler.isNil:
-      var opts: seq[string] = @[]
-      if params.hasKey("options"):
-        for o in params["options"]:
-          opts.add(o.getStr())
-      let req = ElicitationRequest(
-        id: params{"id"}.getStr(),
-        message: params{"message"}.getStr(),
-        options: opts,
-        requestId: params{"requestId"}.getStr(),
-        meta: params{"_meta"},
-      )
-      answer = client.elicitationHandler(req)
-
-    let resp = buildResponse(id, %*{"response": answer})
-    client.writeMessage(resp)
+  of "hostPolicy.preCheck":
+    if owner.isNil:
+      let unavailable = hostPolicyOwnerUnavailable()
+      client.respondError(msg, unavailable.code, unavailable.msg)
+    else:
+      try:
+        client.respond(msg, owner.handleHostPolicyPreCheck(params))
+      except CopilotRpcError as e:
+        client.respondError(msg, e.code, e.msg)
+      except CatchableError as e:
+        client.respondError(msg, -32603, "Host policy pre-check failed: " & e.msg)
 
   of "hooks.invoke":
     let hookType = params{"hookType"}.getStr()
@@ -243,16 +241,15 @@ proc handleServerRequest(client: CopilotClient; msg: JsonNode) =
           reply["output"] = output
       except CatchableError as e:
         reply = nil
-        client.writeMessage(buildErrorResponse(id, -32603,
-          "Hook " & hookType & " failed: " & e.msg))
+        client.respondError(msg, -32603, "Hook " & hookType & " failed: " & e.msg)
     if not reply.isNil:
-      client.writeMessage(buildResponse(id, reply))
+      client.respond(msg, reply)
 
   of "gitHubToken.getToken":
     let registrationId = params{"registrationId"}.getStr()
     if not client.gitHubTokenProviders.hasKey(registrationId):
-      client.writeMessage(buildErrorResponse(id, -32603,
-        "No GitHub token provider is registered for this request"))
+      client.respondError(msg, -32603,
+        "No GitHub token provider is registered for this request")
     else:
       let request = GitHubTokenRequest(
         registrationId: registrationId,
@@ -262,10 +259,9 @@ proc handleServerRequest(client: CopilotClient; msg: JsonNode) =
       )
       try:
         let answer = client.gitHubTokenProviders[registrationId](request)
-        client.writeMessage(buildResponse(id, answer.toWireJson()))
+        client.respond(msg, answer.toWireJson())
       except CatchableError as e:
-        client.writeMessage(buildErrorResponse(id, -32603,
-          "GitHub token provider failed: " & e.msg))
+        client.respondError(msg, -32603, "GitHub token provider failed: " & e.msg)
 
   of "shellAuthentication.request":
     var reply = %*{"action": "cancel"}
@@ -285,17 +281,16 @@ proc handleServerRequest(client: CopilotClient; msg: JsonNode) =
           reply = %*{"action": "accept", "value": answer.value}
       except CatchableError:
         discard
-    client.writeMessage(buildResponse(id, reply))
+    client.respond(msg, reply)
 
   of "shellAuthentication.cancel":
-    # Requests are answered synchronously on the reader thread, so a
-    # cancellation always refers to a request that was already answered.
-    client.writeMessage(buildResponse(id, newJObject()))
+    # Requests are answered synchronously when they arrive, so a cancellation
+    # always refers to a request that was already answered.
+    client.respond(msg, newJObject())
 
   of "memoryStore.store":
     if owner.isNil or owner.config.onStoreMemory.isNil:
-      client.writeMessage(buildErrorResponse(id, -32603,
-        "Memory store owner is unavailable"))
+      client.respondError(msg, -32603, "Memory store owner is unavailable")
     else:
       let memory = StoredMemory(
         sessionId: sessionId,
@@ -306,48 +301,43 @@ proc handleServerRequest(client: CopilotClient; msg: JsonNode) =
       )
       try:
         owner.config.onStoreMemory(memory)
-        client.writeMessage(buildResponse(id, newJNull()))
+        client.respond(msg, newJNull())
       except CatchableError as e:
-        client.writeMessage(buildErrorResponse(id, -32603,
-          "Memory store failed: " & e.msg))
+        client.respondError(msg, -32603, "Memory store failed: " & e.msg)
 
   of "network.resolveProxy":
     let resolver = client.config.network.resolveProxy
     if resolver.isNil:
-      client.writeMessage(buildErrorResponse(id, -32601,
-        "No network.resolveProxy callback registered"))
+      client.respondError(msg, -32601, "No network.resolveProxy callback registered")
     else:
       try:
         let reply = newJObject()
         let proxy = resolver(params{"url"}.getStr())
         if proxy.isSome and proxy.get().len > 0:
           reply["proxy"] = %proxy.get()
-        client.writeMessage(buildResponse(id, reply))
+        client.respond(msg, reply)
       except CatchableError:
-        client.writeMessage(buildErrorResponse(id, -32603,
-          "network.resolveProxy callback failed"))
+        client.respondError(msg, -32603, "network.resolveProxy callback failed")
 
   of "network.authenticateNegotiate":
     let authenticator = client.config.network.authenticateNegotiate
     if authenticator.isNil:
-      client.writeMessage(buildErrorResponse(id, -32601,
-        "No network.authenticateNegotiate callback registered"))
+      client.respondError(msg, -32601,
+        "No network.authenticateNegotiate callback registered")
     else:
       try:
         let reply = newJObject()
         let token = authenticator(params{"spn"}.getStr())
         if token.isSome and token.get().len > 0:
           reply["token"] = %token.get()
-        client.writeMessage(buildResponse(id, reply))
+        client.respond(msg, reply)
       except CatchableError:
-        client.writeMessage(buildErrorResponse(id, -32603,
-          "network.authenticateNegotiate callback failed"))
+        client.respondError(msg, -32603, "network.authenticateNegotiate callback failed")
 
   of "network.authenticateBasic":
     let authenticator = client.config.network.authenticateBasic
     if authenticator.isNil:
-      client.writeMessage(buildErrorResponse(id, -32601,
-        "No network.authenticateBasic callback registered"))
+      client.respondError(msg, -32601, "No network.authenticateBasic callback registered")
     else:
       try:
         let reply = newJObject()
@@ -361,15 +351,12 @@ proc handleServerRequest(client: CopilotClient; msg: JsonNode) =
             reply["username"] = %credentials.get().username
           if credentials.get().password.len > 0:
             reply["password"] = %credentials.get().password
-        client.writeMessage(buildResponse(id, reply))
+        client.respond(msg, reply)
       except CatchableError:
-        client.writeMessage(buildErrorResponse(id, -32603,
-          "network.authenticateBasic callback failed"))
+        client.respondError(msg, -32603, "network.authenticateBasic callback failed")
 
   else:
-    let errResp = buildErrorResponse(id, -32601,
-      "Method not found: " & meth)
-    client.writeMessage(errResp)
+    client.respondError(msg, -32601, "Method not found: " & meth)
 
 # ---------------------------------------------------------------------------
 # Notification dispatcher
@@ -385,34 +372,100 @@ proc handleServerNotification(client: CopilotClient; msg: JsonNode) =
     if client.sessions.hasKey(sid):
       client.sessions[sid].handleNotification(meth, params)
 
+proc processMessage*(client: CopilotClient; msg: JsonNode) =
+  ## Handles one message from the CLI: resolves the pending request a response
+  ## answers, answers a server-to-client request, or delivers a notification to
+  ## its session. The client calls it on the thread that started it for every
+  ## message read from the CLI; call it yourself only together with
+  ## `attachTransport`.
+  if msg.isNil or msg.kind != JObject:
+    return
+  if msg.isResponse():
+    let id = msg.getId()
+    let err = msg.getError()
+    if err.isSome:
+      client.pending.rejectWithError(id, err.get())
+    else:
+      client.pending.resolve(id, msg.getResult())
+  elif msg.isRequest():
+    client.handleServerRequest(msg)
+  elif msg.isNotification():
+    client.handleServerNotification(msg)
+
+proc attachTransport*(client: CopilotClient; output: Stream) =
+  ## Advanced: uses `output` for the messages the client sends (instead of a
+  ## spawned CLI's stdin) and marks the client connected. Every message read
+  ## from the other side must be passed to `processMessage` on the same thread.
+  ## Used for custom transports and tests.
+  client.inputStream = output
+  client.running = true
+  client.state = csConnected
+
 # ---------------------------------------------------------------------------
-# Reader loop (runs in a separate thread)
+# Reader thread
 # ---------------------------------------------------------------------------
 
-proc readerLoop(client: CopilotClient) {.thread.} =
-  # Handlers are user closures shared with the owning thread; the client
-  # serializes writes with `runLock`, so the GC-safety check is waived here.
-  {.cast(gcsafe).}:
-    while client.running:
-      try:
-        let msg = readMessage(client.outputStream)
+proc readerLoop(args: ReaderArgs) {.thread.} =
+  ## Reads framed messages and hands them to the thread that started the
+  ## client. It touches no other client state, so every handler runs on that
+  ## thread. An empty message marks the end of the connection.
+  while true:
+    var raw = ""
+    try:
+      raw = readRawMessage(args.input)
+    except CatchableError:
+      raw = ""
+    args.shared.inbox.send(raw)
+    args.wake.trigger()
+    if raw.len == 0:
+      break
+  args.shared.done.store(true)
 
-        if msg.isResponse():
-          let id = msg.getId()
-          let err = msg.getError()
-          if err.isSome:
-            client.pending.rejectWithError(id, err.get())
-          else:
-            client.pending.resolve(id, msg.getResult())
-        elif msg.isRequest():
-          client.handleServerRequest(msg)
-        elif msg.isNotification():
-          client.handleServerNotification(msg)
-      except IOError:
-        break
-      except CatchableError:
-        if not client.running:
-          break
+proc stderrLoop(args: ReaderArgs) {.thread.} =
+  ## Drains the CLI's stderr, which is diagnostic text and never protocol data,
+  ## so the CLI cannot block on a full pipe. The text is discarded.
+  var line = ""
+  try:
+    while args.input.readLine(line):
+      discard
+  except CatchableError:
+    discard
+  args.shared.stderrDone.store(true)
+
+proc connectionLost(client: CopilotClient) =
+  client.running = false
+  client.state = csDisconnected
+  client.pending.rejectAll("Connection to the Copilot CLI closed")
+
+proc drainInbox(client: CopilotClient) =
+  ## Processes the messages the reader thread queued. After a response it stops,
+  ## so the code awaiting that response runs before later messages (for example,
+  ## a new session is registered before its first events); the rest is drained
+  ## in the next dispatcher tick.
+  if client.shared.isNil:
+    return
+  while true:
+    let (ok, raw) = client.shared.inbox.tryRecv()
+    if not ok:
+      return
+    if raw.len == 0:
+      client.connectionLost()
+      continue
+    var msg: JsonNode
+    try:
+      msg = parseJson(raw)
+    except CatchableError:
+      continue
+    let isResponse = msg.isResponse()
+    try:
+      client.processMessage(msg)
+    except CatchableError:
+      discard
+    if isResponse:
+      callSoon(proc() {.gcsafe.} =
+        {.cast(gcsafe).}:
+          client.drainInbox())
+      return
 
 # ---------------------------------------------------------------------------
 # Client lifecycle
@@ -420,6 +473,10 @@ proc readerLoop(client: CopilotClient) {.thread.} =
 
 proc start*(client: CopilotClient) {.async.} =
   ## Start the Copilot CLI process and establish the JSON-RPC connection.
+  ##
+  ## Messages from the CLI are processed on the thread that calls `start`, by
+  ## its async dispatcher (`waitFor` / `await`), so handlers never run on the
+  ## reader thread. Use the client from that thread.
   if client.state == csConnected:
     return
 
@@ -441,18 +498,40 @@ proc start*(client: CopilotClient) {.async.} =
     command = "node"
     args.insert(cliPath, 0)
 
+  # stderr stays a separate pipe (drained by its own thread): merged into
+  # stdout, CLI diagnostics could corrupt the framed JSON-RPC stream.
   client.process = startProcess(
     command,
     args = args,
-    options = {poUsePath, poStdErrToStdOut},
+    options = {poUsePath},
   )
 
   client.inputStream = client.process.inputStream
   client.outputStream = client.process.outputStream
+  client.shared = cast[ptr ReaderShared](allocShared0(sizeof(ReaderShared)))
+  client.shared.inbox.open()
+  client.wake = newAsyncEvent()
+  let owner = client
+  addEvent(client.wake, proc(fd: AsyncFD): bool {.gcsafe.} =
+    # Runs on the thread that started the client.
+    {.cast(gcsafe).}:
+      owner.drainInbox()
+    false
+  )
   client.running = true
 
   # Start the reader thread
-  createThread(client.readerThread, readerLoop, client)
+  createThread(client.readerThread, readerLoop, ReaderArgs(
+    input: client.outputStream,
+    shared: client.shared,
+    wake: client.wake,
+  ))
+  client.readerStarted = true
+  createThread(client.stderrThread, stderrLoop, ReaderArgs(
+    input: client.process.errorStream,
+    shared: client.shared,
+  ))
+  client.stderrStarted = true
 
   # Handshake. `connect` is only needed to declare `clientInfo`; servers
   # without `connect` (method not found) fall back to `ping`.
@@ -502,6 +581,8 @@ proc stop*(client: CopilotClient) =
   ## Stop the CLI process and clean up resources.
   client.running = false
   client.state = csDisconnected
+  for session in client.sessions.values:
+    session.markDisconnected()
   client.pending.rejectAll("Client stopped")
 
   if not client.process.isNil:
@@ -513,23 +594,56 @@ proc stop*(client: CopilotClient) =
         client.process.kill()
       except CatchableError:
         discard
-    client.process.close()
 
-  joinThread(client.readerThread)
+  # The reader threads see the end of the CLI's stdout and stderr; wait for
+  # them before releasing what they use. A thread still blocked after the wait
+  # (for example because a leftover process holds a pipe open) is left
+  # running with its resources.
+  var readerDone = not client.readerStarted
+  var stderrDone = not client.stderrStarted
+  if client.readerStarted or client.stderrStarted:
+    for _ in 0 ..< 100:
+      if not readerDone and client.shared.done.load():
+        readerDone = true
+      if not stderrDone and client.shared.stderrDone.load():
+        stderrDone = true
+      if readerDone and stderrDone:
+        break
+      sleep(50)
+    if readerDone and client.readerStarted:
+      joinThread(client.readerThread)
+      client.readerStarted = false
+    if stderrDone and client.stderrStarted:
+      joinThread(client.stderrThread)
+      client.stderrStarted = false
+
+  if readerDone and stderrDone:
+    if not client.process.isNil:
+      client.process.close()
+      client.process = nil
+    if not client.wake.isNil:
+      try:
+        unregister(client.wake)
+      except CatchableError:
+        discard
+      client.wake.close()
+      client.wake = nil
+    if not client.shared.isNil:
+      client.shared.inbox.close()
+      deallocShared(client.shared)
+      client.shared = nil
 
 # ---------------------------------------------------------------------------
 # Tool management
 # ---------------------------------------------------------------------------
 
 proc registerTools*(client: CopilotClient; newTools: seq[Tool]) {.async.} =
-  ## Register tools that the model can call during sessions.
+  ## Register tools that the model can call in the sessions this client creates
+  ## or resumes afterwards: SDK protocol 4 declares tools per session
+  ## (`tools.definitions`), so register them before `createSession`. A tool in
+  ## `SessionConfig.tools` with the same name takes precedence.
   for t in newTools:
     client.tools.add(t)
-
-  let toolsJson = toolsMod.toolsToJson(client.tools)
-  discard await client.sendRpcRequest("tools.register", %*{
-    "tools": toolsJson,
-  })
 
 proc registerTool*(client: CopilotClient; tool: Tool) {.async.} =
   ## Register a single tool.
@@ -546,12 +660,14 @@ proc defineTool*(client: CopilotClient; name, description: string;
 # Session management
 # ---------------------------------------------------------------------------
 
-proc buildSessionParams(config: SessionConfig): JsonNode =
+proc buildSessionParams*(config: SessionConfig): JsonNode =
   ## Flat session payload shared by create and resume. `groupSessionParams`
   ## converts it to the grouped protocol 4 shape right before it is sent.
   var params = %*{}
   if config.model.len > 0:
     params["model"] = %config.model
+  if config.workingDirectory.len > 0:
+    params["workingDirectory"] = %config.workingDirectory
   if config.systemPrompt.len > 0:
     params["systemMessage"] = %*{"mode": "append", "content": config.systemPrompt}
   if config.githubToken.len > 0:
@@ -588,7 +704,17 @@ proc buildSessionParams(config: SessionConfig): JsonNode =
     params["modelCapabilities"] = parseJson(config.modelCapabilitiesJson)
   if config.mcpServersJson.len > 0:
     params["mcpServers"] = parseJson(config.mcpServersJson)
-  if config.commandsJson.len > 0:
+    let servers = params["mcpServers"]
+    for name, options in config.mcpServerOptions:
+      if options.deferTools != mdtDefault and servers.kind == JObject and
+          servers.hasKey(name) and servers[name].kind == JObject:
+        servers[name]["deferTools"] = %($options.deferTools)
+  if config.commands.len > 0:
+    let commands = newJArray()
+    for command in config.commands:
+      commands.add(%*{"name": command.name, "description": command.description})
+    params["commands"] = commands
+  elif config.commandsJson.len > 0:
     params["commands"] = parseJson(config.commandsJson)
   if config.includeSubAgentStreamingEvents:
     params["includeSubAgentStreamingEvents"] = %true
@@ -668,6 +794,16 @@ proc buildSessionParams(config: SessionConfig): JsonNode =
     params["hasMemoryStore"] = %true
   if not config.onUserInputRequest.isNil:
     params["requestUserInput"] = %true
+
+  # --- v3.2.0 / protocol 4 conformance ---
+  if not config.onPermissionRequest.isNil:
+    params["requestPermission"] = %true
+  if not config.onElicitationRequest.isNil:
+    params["requestElicitation"] = %true
+  if config.extensionSources.isSome:
+    params["extensionSources"] = config.extensionSources.get().toWireJson()
+  if config.extensionPaths.isSome:
+    params["extensionPaths"] = %config.extensionPaths.get()
   result = params
 
 proc prepareTokenProvider(client: CopilotClient; config: SessionConfig;
@@ -695,6 +831,8 @@ proc registerSession(client: CopilotClient; sessionId: string;
       client.sendRpcRequest(`method`, p),
     proc(`method`: string; p: JsonNode) =
       client.sendNotification(`method`, p),
+    clientPermissionHandler = proc(): PermissionHandler = client.permissionHandler,
+    clientTools = proc(): seq[Tool] = client.tools,
   )
   if registrationId.len > 0:
     sess.addCloseCallback(proc() =
@@ -702,16 +840,35 @@ proc registerSession(client: CopilotClient; sessionId: string;
   client.sessions[sessionId] = sess
   result = sess
 
+proc removeSession*(client: CopilotClient; sessionId: string)
+
 proc requireAvailableTools(client: CopilotClient; config: SessionConfig) =
   if client.config.mode == cmEmpty and config.availableTools.isNone:
     raise newException(ValueError,
       "Client mode \"empty\" requires availableTools on every session")
+
+proc declareClientTools(client: CopilotClient; config: SessionConfig;
+                        params: JsonNode) =
+  ## Adds the tools registered on the client to the session's tool definitions.
+  var tools = config.tools
+  for tool in client.tools:
+    var declared = false
+    for existing in tools:
+      if existing.name == tool.name:
+        declared = true
+    if not declared:
+      tools.add(tool)
+  if tools.len > 0:
+    params["tools"] = toolsMod.toolsToJson(tools)
 
 proc createSession*(client: CopilotClient;
                     config: SessionConfig = newSessionConfig()): Future[CopilotSession] {.async.} =
   ## Create a new Copilot session.
   client.requireAvailableTools(config)
   let params = buildSessionParams(config)
+  client.declareClientTools(config, params)
+  if not client.permissionHandler.isNil:
+    params["requestPermission"] = %true
   let registrationId = client.prepareTokenProvider(config, params)
   let payload = groupSessionParams(params, isResume = false)
   if client.config.mode == cmEmpty:
@@ -726,6 +883,13 @@ proc createSession*(client: CopilotClient;
     raise e
   let sessionId = res["sessionId"].getStr()
   result = client.registerSession(sessionId, config, registrationId)
+  try:
+    await result.configureHostPolicyPreCheck()
+    await result.registerMcpOauthInterest()
+  except CatchableError as e:
+    result.markDisconnected()
+    client.removeSession(sessionId)
+    raise e
 
 proc resumeSession*(client: CopilotClient;
                     config: ResumeSessionConfig): Future[CopilotSession] {.async.} =
@@ -741,6 +905,9 @@ proc resumeSession*(client: CopilotClient;
   client.requireAvailableTools(options)
 
   let params = buildSessionParams(options)
+  client.declareClientTools(options, params)
+  if not client.permissionHandler.isNil:
+    params["requestPermission"] = %true
   params["sessionId"] = %config.sessionId
   if config.disableResume:
     params["disableResume"] = %true
@@ -753,15 +920,39 @@ proc resumeSession*(client: CopilotClient;
   if client.config.mode == cmEmpty:
     applyEmptyModeDefaults(payload)
 
+  # Register the session first, so events and callbacks that arrive while it
+  # resumes reach its handlers.
+  let preRegistered =
+    if client.sessions.hasKey(config.sessionId): nil
+    else: client.registerSession(config.sessionId, options, "")
   var res: JsonNode
   try:
     res = await client.sendRpcRequest("session.resume", payload)
   except CatchableError as e:
     if registrationId.len > 0:
       client.gitHubTokenProviders.del(registrationId)
+    if not preRegistered.isNil:
+      preRegistered.markDisconnected()
+      client.sessions.del(config.sessionId)
     raise e
   let sessionId = res{"sessionId"}.getStr(config.sessionId)
-  result = client.registerSession(sessionId, options, registrationId)
+  if not preRegistered.isNil and sessionId == config.sessionId:
+    result = preRegistered
+    if registrationId.len > 0:
+      result.addCloseCallback(proc() =
+        client.gitHubTokenProviders.del(registrationId))
+  else:
+    if not preRegistered.isNil:
+      preRegistered.markDisconnected()
+      client.sessions.del(config.sessionId)
+    result = client.registerSession(sessionId, options, registrationId)
+  try:
+    await result.configureHostPolicyPreCheck()
+    await result.registerMcpOauthInterest()
+  except CatchableError as e:
+    result.markDisconnected()
+    client.removeSession(sessionId)
+    raise e
 
 proc getSession*(client: CopilotClient;
                  sessionId: string): Option[CopilotSession] =
@@ -786,6 +977,27 @@ proc deleteSession*(client: CopilotClient; sessionId: string) {.async.} =
 proc clearManagedSettingsCache*(client: CopilotClient) {.async.} =
   ## Clear the runtime's cached managed settings (`managedSettings.clearCache`).
   discard await client.sendRpcRequest("managedSettings.clearCache", newJObject())
+
+proc listCommands*(client: CopilotClient; includeUnavailable = none(bool);
+                   forgeAgentEnabled = none(bool)): Future[JsonNode] {.async.} =
+  ## The runtime's slash command catalog (`commands.list`). Experimental.
+  ## `includeUnavailable` (sent as `includeUnavailable`) also lists commands that
+  ## are not available right now. Returns `{"commands": [...]}`, each entry with
+  ## `name`, `description`, `kind`, `allowDuringAgentExecution` and optional
+  ## metadata such as `aliases` and `input`. This is the runtime catalog, not the
+  ## commands a session registers.
+  let params = newJObject()
+  if includeUnavailable.isSome:
+    params["includeUnavailable"] = %includeUnavailable.get()
+  if forgeAgentEnabled.isSome:
+    params["forgeAgentEnabled"] = %forgeAgentEnabled.get()
+  result = await client.sendRpcRequest("commands.list", params)
+
+proc getContextBoardConsolidationPrompt*(client: CopilotClient): Future[string] {.async.} =
+  ## The runtime-owned instructions for an agent that consolidates a session
+  ## context board (`contextBoard.getConsolidationPrompt`). Experimental.
+  let res = await client.sendRpcRequest("contextBoard.getConsolidationPrompt", newJObject())
+  result = res{"prompt"}.getStr()
 
 proc mcpSecretsSave*(client: CopilotClient; secretId, value: string;
                      configDir = ""): Future[McpSecretsSaveResult] {.async.} =

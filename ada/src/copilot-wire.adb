@@ -364,7 +364,7 @@ package body Copilot.Wire is
      & "|enableConfigDiscovery|systemMessage|diagnostics"
      & "|lifecycleDiagnostics|cloud|traceparent|tracestate"
      & "|suppressResumeEvent|continuePendingWork|allowTranscriptRecovery"
-     & "|requestedEnvironmentVariables|";
+     & "|requestedEnvironmentVariables|extensionSources|extensionPaths|";
 
    --  Flat wire key => group.member (docs/v2-breaking-changes.md).
    Group_Table : constant String :=

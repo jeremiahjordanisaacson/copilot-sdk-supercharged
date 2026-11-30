@@ -51,7 +51,8 @@ Console.WriteLine($"Workspace:     {metadata.WorkspacePath}")
 
 ## 5. Commands and Elicitation
 
-Handle structured user input requests from the assistant:
+Handle structured user input requests (`elicitation.requested`) and slash commands
+(`command.execute`) from the runtime:
 
 ```vb
 Dim session = Await client.CreateSessionAsync(New SessionConfig With {
@@ -61,14 +62,25 @@ Dim session = Await client.CreateSessionAsync(New SessionConfig With {
                        Return Console.ReadLine()
                    End Function,
     .OnElicitation = Async Function(req)
-                         Console.WriteLine($"[{req.Title}] {req.Message}")
-                         For Each opt In req.Options
-                             Console.WriteLine($"  [{opt.Id}] {opt.Label}")
-                         Next
-                         Console.Write("Choose: ")
-                         Dim choice = Console.ReadLine()
-                         Return New ElicitationResponse With { .Result = choice }
-                     End Function
+                         Console.WriteLine(req.Message)
+                         Console.Write("Your name (empty to decline): ")
+                         Dim name = Console.ReadLine()
+                         If String.IsNullOrEmpty(name) Then Return New ElicitationResponse With {.Action = "decline"}
+                         Return New ElicitationResponse With {
+                             .Action = "accept",
+                             .Content = New Dictionary(Of String, Object) From {{"name", name}}
+                         }
+                     End Function,
+    .Commands = New List(Of CommandDefinition) From {
+        New CommandDefinition With {
+            .Name = "deploy",
+            .Description = "Deploy the app",
+            .Handler = Async Function(args)
+                           Await DeployAsync(args)
+                           Return "deployed"
+                       End Function
+        }
+    }
 })
 ```
 
@@ -151,20 +163,23 @@ Dim session = Await client.CreateSessionAsync(New SessionConfig With {
 
 ## 10. Permissions
 
-Control which actions the assistant is allowed to perform:
+Control which actions the assistant is allowed to perform. Requests arrive as
+`permission.requested` events; `req.Kind` is the permission kind ("custom-tool", "read", "write",
+"shell", "url", "mcp", ...). Answer with a protocol 4 `Kind` (`PermissionDecisionKind`), or with the
+legacy `Allowed` flag (True is sent as "approve-once", False as "reject" with `Reason` as feedback):
 
 ```vb
 ' Selective permission handler
 Dim session = Await client.CreateSessionAsync(New SessionConfig With {
     .OnPermissionRequest = Async Function(req)
-        ' Allow read operations, deny writes
-        If req.Tool IsNot Nothing AndAlso req.Tool.StartsWith("write") Then
+        ' Allow everything except file writes
+        If req.Kind = "write" Then
             Return New PermissionResponse With {
-                .Allowed = False,
+                .Kind = PermissionDecisionKind.Reject,
                 .Reason = "Write operations are not allowed"
             }
         End If
-        Return New PermissionResponse With { .Allowed = True }
+        Return New PermissionResponse With { .Kind = PermissionDecisionKind.ApproveOnce }
     End Function
 })
 ```

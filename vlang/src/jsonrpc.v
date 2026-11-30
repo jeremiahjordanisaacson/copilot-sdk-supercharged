@@ -298,8 +298,9 @@ pub fn (mut t RpcTransport) dispatch_response(id int, result string, rpc_err Jso
 }
 
 // handle_incoming routes one decoded message: responses complete pending
-// requests, requests are answered through `request_handler`, and
-// notifications go to `notification_handler`.
+// requests, requests are answered through `request_handler` on a worker
+// thread (so a handler that waits for an RPC response cannot deadlock the
+// reader), and notifications go to `notification_handler`.
 pub fn (mut t RpcTransport) handle_incoming(msg IncomingMessage) {
 	if msg.is_response() {
 		mut rpc_err := msg.error
@@ -318,17 +319,24 @@ pub fn (mut t RpcTransport) handle_incoming(msg IncomingMessage) {
 			t.write_message(encode_error_response(msg.id, -32601, 'Method not found: ${msg.method}')) or {}
 			return
 		}
-		result := t.request_handler(msg.method, msg.params) or {
-			code := if err.code() != 0 { err.code() } else { -32603 }
-			t.write_message(encode_error_response(msg.id, code, err.msg())) or {}
-			return
-		}
-		t.write_message(encode_result_response(msg.id, result)) or {}
+		spawn t.answer_request(msg)
 		return
 	}
 	if msg.method.len > 0 && !isnil(t.notification_handler) {
 		t.notification_handler(msg.method, msg.params)
 	}
+}
+
+// answer_request runs `request_handler` for one server-to-client request and
+// writes the reply. An `RpcError` keeps its code and message.
+fn (mut t RpcTransport) answer_request(msg IncomingMessage) {
+	result := t.request_handler(msg.method, msg.params) or {
+		code := if err.code() != 0 { err.code() } else { -32603 }
+		message := if err is RpcError { err.message } else { err.msg() }
+		t.write_message(encode_error_response(msg.id, code, message)) or {}
+		return
+	}
+	t.write_message(encode_result_response(msg.id, result)) or {}
 }
 
 // run reads and routes messages until the stream closes. The client starts

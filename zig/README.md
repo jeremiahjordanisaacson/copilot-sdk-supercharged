@@ -7,7 +7,7 @@ This SDK communicates with the Copilot CLI server using JSON-RPC 2.0 over stdio 
 ## Requirements
 
 - **Zig** 0.14.0 or later
-- **Copilot CLI** 1.0.113 or newer, installed and on PATH (or specify `cli_path`; `.js` entry points such as `@github/copilot/npm-loader.js` are run with `node`)
+- **Copilot CLI** 1.0.113 or newer, installed and on PATH (or specify `cli_path` or set `COPILOT_CLI_PATH`; `.js` entry points such as `@github/copilot/npm-loader.js` are run with `node`)
 - **GitHub authentication** (OAuth token, `gh` CLI auth, or `GITHUB_TOKEN` environment variable)
 
 ## Building
@@ -75,6 +75,84 @@ pub fn main() !void {
     try client.stop();
 }
 ```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5. Custom tools, permission prompts, elicitations and slash commands now use the protocol 4 event path (see [Custom Tools](#custom-tools), [Permission Handling](#permission-handling) and [Elicitation, Slash Commands, and Exit Plan Mode](#elicitation-slash-commands-and-exit-plan-mode)). Features marked experimental may change.
+
+### Tool progress (experimental)
+
+A tool handler can report progress while it runs with `invocation.reportProgress(message)`. It sends `session.tools.reportProgress` with the call's `requestId` (from the `external_tool.requested` event, also in `invocation.request_id`), and the runtime turns each report into a `tool.execution_progress` session event with the message verbatim in `progressMessage` (`event.tool_progress`: `tool_call_id`, `progress_message`). Reporting is best-effort: failures, including runtimes without the method (Copilot CLI 1.0.113 answers method-not-found), are ignored and never fail the tool call, and calls made after the handler returned or after the session was detached do nothing.
+
+```zig
+fn encrypt(invocation: copilot.ToolInvocation) anyerror!copilot.ToolResult {
+    invocation.reportProgress("encrypting");
+    return .{ .text_result_for_llm = "HELLO" };
+}
+
+_ = session.onEvent(copilot.EVENT_TOOL_EXECUTION_PROGRESS, struct {
+    fn handler(event: copilot.SessionEvent) void {
+        if (event.tool_progress) |progress| std.debug.print("{s}: {s}\n", .{ progress.tool_call_id, progress.progress_message });
+    }
+}.handler);
+```
+
+### MCP tool deferral
+
+`SessionConfig.mcp_servers` takes typed MCP servers: `McpServer{ .name, .config }` where `config` is `.local` (`McpLocalServerConfig`: `command`, `args`, `env_json`, `working_directory`, `tools`, `timeout_ms`) or `.remote` (`McpRemoteServerConfig`: `url`, `transport` `"http"` or `"sse"`, `headers_json`, `tools`, `timeout_ms`). Both shapes have `defer_tools` (`ToolDefer`, sent as `deferTools` only when set): `.never` keeps the server's tools in the model's initial tool list even when tool search is enabled, `.auto` lets the runtime defer them behind tool search, and `null` uses the runtime default. Typed servers are added to the servers of `mcp_servers_json`.
+
+```zig
+const session = try client.createSession(.{
+    .mcp_servers = &.{
+        .{ .name = "tickets", .config = .{ .remote = .{ .url = "https://mcp.example.com/tickets", .defer_tools = .never } } },
+        .{ .name = "files", .config = .{ .local = .{ .command = "mcp-files", .args = &.{"--stdio"}, .defer_tools = .auto } } },
+    },
+});
+```
+
+### Extension sources and host extension paths
+
+`extension_sources` (`ExtensionSources{ .user, .project, .plugins }`) selects extension discovery sources and is sent as the root-level `extensionSources` with only the keys you set; for example `.plugins = false` excludes plugin extension processes. `extension_paths` supplies standalone `extension.mjs`, `extension.cjs` or `extension.js` modules trusted by the host and is sent as `extensionPaths` whenever it is non-null, including an empty list (on resume an empty list removes the previously supplied paths). Neither enables extensions nor grants trust, relative paths resolve against the session working directory, warm resumes cannot change the source overrides, and both require a supporting runtime.
+
+```zig
+const session = try client.createSession(.{
+    .extension_sources = .{ .plugins = false },
+    .extension_paths = &.{"./extensions/audit/extension.mjs"},
+});
+```
+
+### Host policy pre-check (experimental)
+
+`host_policy_pre_check` (`HostPolicyPreCheckOptions{ .policy_revision, .on_request }`) lets the host decide permission requests by policy before the normal permission flow. It is never sent in the session payload: after `session.create` / `session.resume` the client calls `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck: true`, enables the pre-check with `session.permissions.configure`. The runtime then sends `hostPolicy.preCheck` requests (`HostPolicyPreCheckRequest`: `request_id`, `permission_request`, `prompt_request`, `agent_mode`, `policy_revision`). The callback must decide without prompting or side effects: `.approve` lets the request proceed and `.@"defer"` hands it to the normal Assisted Permissions flow. A request for a session without a pre-check fails with -32600 `Host policy pre-check owner is unavailable`. Re-supply the option on resume; unsupported and remote runtimes ignore it. `session.getPermissionCapabilities()` and `session.configurePermissions(params)` (`PermissionsConfigureParams`) are also available directly.
+
+```zig
+fn preCheck(req: copilot.HostPolicyPreCheckRequest) anyerror!copilot.HostPolicyPreCheckResult {
+    // isAllowedByPolicy is your own check of `req.permission_request` (any JSON).
+    const allowed = isAllowedByPolicy(req.permission_request);
+    return .{ .decision = if (allowed) .approve else .@"defer", .policy_revision = req.policy_revision };
+}
+
+const session = try client.createSession(.{
+    .on_permission_request = onPermission,
+    .host_policy_pre_check = .{ .policy_revision = 1, .on_request = preCheck },
+});
+```
+
+### Runtime command catalog (experimental)
+
+`client.listCommands(.{ .include_unavailable = true })` returns the runtime's slash command catalog (`commands.list`) as JSON: `{commands: [{name, description, kind, allowDuringAgentExecution, displayName?, aliases?, input?, ...}]}`. `include_unavailable` also lists commands that are unavailable before session creation and `forge_agent_enabled` shows Forge chronicle choices; each option is sent only when set (`.{}` sends `{}`). This is the server-scoped catalog, not the session-scoped `session.commands.list`. The result is valid until the next request.
+
+### Context board consolidation prompt (experimental)
+
+`client.getContextBoardConsolidationPrompt()` returns the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`). The text is valid until the next request.
+
+### Event `occurredAt`
+
+`SessionEvent.occurred_at` holds the envelope's `occurredAt` (ISO 8601) when present. For copies of events recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was recorded and `occurred_at` is when the event originally happened.
+
+### Conformance client
+
+[`conformance/`](conformance/README.md) holds a client that runs the shared protocol conformance scenarios against the real Copilot CLI.
 
 ## What's New in v3.1.0
 
@@ -299,47 +377,54 @@ _ = blocked;
 
 - The runtime-supervised AHP host (`startAhpHost`, the `ahp.*` / `host.*` RPC families) is not implemented: it is an experimental upstream surface that depends on the runtime's in-process hosting library.
 - In-process native runtime hosting is not the default connection: the SDK keeps spawning the CLI. The existing `in_process` option is unchanged.
-- The transport is synchronous: server requests (GitHub token, shell authentication, memory store, user input, hooks, network callbacks) and session events are handled only while the client is blocked in a request or in `sendAndWait`. JSON values returned by client and session methods stay valid until the next request on the client.
+- The transport is synchronous: server requests (GitHub token, shell authentication, memory store, user input, exit plan mode, host policy pre-check, hooks, network callbacks) and broadcast session events (tool calls, permission prompts, elicitations, slash commands) are handled only while the client is blocked in a request or in `sendAndWait`. JSON values returned by client and session methods stay valid until the next request on the client.
 - `cli_url` (connecting to an already running server) is not implemented yet; `start` returns `SdkError.NotConnected`.
-- Permission handlers registered on a session are stored but not yet answered over protocol 4; the runtime applies the session's permission mode instead (`permission_mode`, `setPermissionMode`). User input handlers are answered over protocol 4 when the session is created with `on_user_input` (see [Ask-user image attachments](#ask-user-image-attachments)).
-- Elicitation requests are not dispatched to a handler, so elicitation `requestId` / `_meta` passthrough does not apply to this SDK.
+- MCP OAuth requests (`mcp.oauth_required`) are not dispatched: the SDK has no MCP auth handler option (the `mcp_auth_handler` flag only sets a wire flag).
 
 ## Custom Tools
 
-Register tools that the Copilot agent can invoke:
+Declare tools when you create (or resume) the session. Protocol 4 delivers each call as an `external_tool.requested` session event; the session runs the tool's `handler` and answers with `session.tools.handlePendingToolCall` (`result`, or `error` with the error name when the handler fails). A definition with a `handler` is sent with `hasHandler: true`. The session ignores calls for tools it has no handler for (another client may own them), calls declared with `hasHandler: false`, and duplicates of a call in flight; a call that `external_tool.completed` reports as finished before its handler returns is not answered.
 
 ```zig
-const weather_tool = copilot.defineTool(
-    "get_weather",
-    "Get weather for a location",
-    \\{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}
-);
-
 fn weatherHandler(invocation: copilot.ToolInvocation) anyerror!copilot.ToolResult {
-    _ = invocation;
+    _ = invocation.arguments_json; // the arguments as JSON; `invocation.request_id` identifies the call
     return .{
         .text_result_for_llm = "{\"temp\":72,\"condition\":\"sunny\"}",
         .result_type = .success,
     };
 }
 
-try session.registerTool(weather_tool, weatherHandler);
+const session = try client.createSession(.{
+    .tools = &.{.{
+        .name = "get_weather",
+        .description = "Get weather for a location",
+        .parameters_json =
+        \\{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}
+        ,
+        .handler = weatherHandler,
+    }},
+    .on_permission_request = onPermission, // custom tools need a permission answer, see below
+});
 ```
+
+`session.registerTool(definition, handler)` still attaches a handler to a tool declared without one (for example `copilot.defineTool(...)` in `SessionConfig.tools`). The runtime only calls tools declared at session creation or resume.
 
 ## Permission Handling
 
-Register a handler to approve or deny permission requests from the agent (see Known limitations: protocol 4 does not deliver these requests to the Zig SDK yet; use `permission_mode` / `setPermissionMode`):
+Set `on_permission_request` when you create (or resume) the session. It sends `permissions.request: true`, and protocol 4 delivers each prompt as a `permission.requested` session event; the session calls the handler and answers with `session.permissions.handlePendingPermissionRequest`. Without a permission handler the runtime cannot ask the app and denies custom tools. Requests already resolved by a hook are not answered, and a failing handler answers `user-not-available`.
+
+Return a protocol 4 decision in `decision` (`PermissionDecision`): `.approve_once`, `.approve_for_session`, `.approve_for_location` (with `approval_json` and `location_key`), `.reject` (optional `feedback` for the model), `.user_not_available`, or `.no_result` (send nothing). The legacy `kind` still works and is mapped on the wire: `.approved` is sent as `approve-once`, and `.denied_interactively_by_user` / `.denied_by_policy` as `reject`. `PermissionRequest` carries `kind` (`.read`, `.write`, `.shell`, or `.unknown`), `kind_name` (the wire kind, such as `"custom-tool"`), `request_id`, `tool_call_id`, `description`, `raw_json` (the full `permissionRequest`) and `prompt_request_json`.
 
 ```zig
-session.registerPermissionHandler(struct {
-    fn handler(req: copilot.PermissionRequest, _: []const u8) anyerror!copilot.PermissionResult {
-        return switch (req.kind) {
-            .read => .{ .kind = .approved },
-            else => .{ .kind = .denied_interactively_by_user },
-        };
-    }
-}.handler);
+fn onPermission(req: copilot.PermissionRequest, _: []const u8) anyerror!copilot.PermissionResult {
+    if (std.mem.eql(u8, req.kind_name, "custom-tool") or req.kind == .read) return .{ .decision = .approve_once };
+    return .{ .decision = .reject, .feedback = "Only reads are allowed" };
+}
+
+const session = try client.createSession(.{ .on_permission_request = onPermission });
 ```
+
+`session.registerPermissionHandler(h)` replaces the handler later; the runtime only asks when the session was created or resumed with `on_permission_request`.
 
 ## User Input Handling
 
@@ -352,6 +437,28 @@ fn askUser(req: copilot.UserInputRequest, _: []const u8) anyerror!copilot.UserIn
 }
 
 const session = try client.createSession(.{ .on_user_input = askUser });
+```
+
+## Elicitation, Slash Commands, and Exit Plan Mode
+
+- **Elicitation.** `on_elicitation_request` sends `interaction.requestElicitation`. Each `elicitation.requested` event calls the handler with an `ElicitationRequest` (`message`, `mode`, `schema_json`, `request_id`, `elicitation_source`, `url`, `meta_json`), and the session answers with `session.ui.handlePendingElicitation` (`ElicitationResult`: `action` `"accept"`, `"decline"` or `"cancel"`, optional `content_json` and `meta_json`). A failing handler answers `cancel`.
+- **Slash commands.** `commands` (`CommandDefinition{ .name, .description, .handler }`) is sent as `interaction.commands` and takes precedence over `commands_json`. Each `command.execute` event runs the command's handler with a `CommandContext` (`command`, `command_name`, `args`) and is answered with `session.commands.handlePendingCommand`, with `error` when the handler fails or `Unknown command: <name>` when no handler is registered for the command.
+- **Exit plan mode.** `on_exit_plan_mode` sends `interaction.requestExitPlanMode` and answers `exitPlanMode.request` with `{approved, selectedAction?, feedback?}` (`ExitPlanModeResponse`); `registerExitPlanModeHandler` replaces it later.
+
+```zig
+fn onElicitation(req: copilot.ElicitationRequest, _: []const u8) anyerror!copilot.ElicitationResult {
+    std.debug.print("{s}\n", .{req.message});
+    return .{ .action = "accept", .content_json = "{\"environment\":\"staging\"}" };
+}
+
+fn deploy(ctx: copilot.CommandContext) anyerror!void {
+    std.debug.print("deploying {s}\n", .{ctx.args});
+}
+
+const session = try client.createSession(.{
+    .on_elicitation_request = onElicitation,
+    .commands = &.{.{ .name = "deploy", .description = "Deploy the app", .handler = deploy }},
+});
 ```
 
 ## Event Subscription
@@ -469,6 +576,8 @@ var session = try client.createSession(.{
 | `client.extensionApprovalsRevoke(extension_name, installation_key, session_id)` | Revoke a plugin extension approval |
 | `client.lastRpcError()` | JSON-RPC error of the last failed request |
 | `client.lastPolicyHelperFailure(arena)` | Policy Helper failure from the last failed request's error data |
+| `client.listCommands(options)` | Runtime slash command catalog (`commands.list`, experimental) |
+| `client.getContextBoardConsolidationPrompt()` | Context board consolidation prompt (`contextBoard.getConsolidationPrompt`, experimental) |
 | `client.getState()` | Get current connection state |
 | `client.onLifecycle(handler)` | Subscribe to lifecycle events |
 
@@ -480,9 +589,12 @@ var session = try client.createSession(.{
 | `session.sendAndWait(options, timeout)` | Send and wait for idle |
 | `session.on(handler)` | Subscribe to all events |
 | `session.onEvent(type, handler)` | Subscribe to specific event type |
-| `session.registerTool(def, handler)` | Register a tool handler |
-| `session.registerPermissionHandler(h)` | Register permission handler |
+| `session.registerTool(def, handler)` | Attach a handler to a declared tool (prefer `ToolDefinition.handler`) |
+| `session.registerPermissionHandler(h)` | Replace the permission handler (set `on_permission_request` at creation) |
 | `session.registerUserInputHandler(h)` | Register user input handler |
+| `session.registerExitPlanModeHandler(h)` | Replace the exit plan mode handler (set `on_exit_plan_mode` at creation) |
+| `session.getPermissionCapabilities()` | Permission capabilities (`session.permissions.getCapabilities`, experimental) |
+| `session.configurePermissions(params)` | Update permission settings (`session.permissions.configure`, experimental) |
 | `session.getMessages()` | Get session history |
 | `session.detach()` | Release the session (`session.detach`); it stays resumable |
 | `session.destroy()` | Alias of `detach()` |
@@ -498,7 +610,7 @@ var session = try client.createSession(.{
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `cli_path` | `?[]const u8` | `null` | Path to CLI executable |
+| `cli_path` | `?[]const u8` | `null` | Path to CLI executable; defaults to `COPILOT_CLI_PATH`, then `copilot` on PATH |
 | `cli_args` | `?[]const []const u8` | `null` | Extra CLI arguments |
 | `cwd` | `?[]const u8` | `null` | Working directory |
 | `cli_url` | `?[]const u8` | `null` | External server URL |

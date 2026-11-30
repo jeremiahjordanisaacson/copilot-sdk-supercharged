@@ -9,6 +9,7 @@ import groovy.transform.PackageScope
 
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.regex.Matcher
 import java.util.regex.Pattern
 
@@ -85,6 +86,8 @@ class CopilotClient {
     private NetworkConfig network
     /** GitHub token provider registrations keyed by registration ID. */
     private final ConcurrentHashMap<String, GitHubTokenRegistration> gitHubTokenProviders = new ConcurrentHashMap<>()
+    /** Host policy pre-checks of sessions whose create/resume is in flight, keyed by session ID. */
+    private final ConcurrentHashMap<String, PendingHostPolicyPreCheck> pendingHostPolicyPreChecks = new ConcurrentHashMap<>()
 
     // Session config defaults (stored for createSession)
     private List<Tool> defaultTools
@@ -285,10 +288,12 @@ class CopilotClient {
                 session.destroy()
             } catch (Exception e) {
                 errors << new StopError("Failed to destroy session ${session.sessionId}: ${e.message}")
+                session.markDisconnected()
             }
         }
         sessions.clear()
         gitHubTokenProviders.clear()
+        pendingHostPolicyPreChecks.clear()
 
         if (rpcClient) {
             rpcClient.stop()
@@ -318,8 +323,10 @@ class CopilotClient {
 
     /** Forcefully stops the CLI server without graceful cleanup. */
     void forceStop() {
+        sessions.values().each { CopilotSession session -> session.markDisconnected() }
         sessions.clear()
         gitHubTokenProviders.clear()
+        pendingHostPolicyPreChecks.clear()
         if (rpcClient) { rpcClient.stop(); rpcClient = null }
         synchronized (modelsCacheLock) { modelsCache = null }
         if (tcpSocket) { try { tcpSocket.close() } catch (IOException ignored) {}; tcpSocket = null }
@@ -361,6 +368,17 @@ class CopilotClient {
      *   <li>{@code askUserVariant}, {@code sandboxConfig}, {@code featureFlags}, {@code allowedModels},
      *       {@code authClientIdMetadataUrl}, {@code agentDirectories}, {@code hookDirectories},
      *       {@code trustWorkingDirectory} (create only), {@code autopilot}, {@code autoTier}</li>
+     *   <li>{@code commands} - List of {@link CommandDefinition}; each handler answers the
+     *       {@code command.execute} events of its name</li>
+     *   <li>{@code onElicitationRequest} - Closure receiving an {@link ElicitationContext}</li>
+     *   <li>{@code onMcpAuthRequest} - Closure receiving the {@code mcp.oauth_required} data (and the
+     *       session ID) and returning {@code [accessToken: ..., tokenType: ..., expiresIn: ...]}</li>
+     *   <li>{@code extensionSources} - {@link ExtensionSources} (or map) selecting extension discovery
+     *       sources; only set flags are sent</li>
+     *   <li>{@code extensionPaths} - Standalone extension module paths; sent whenever supplied, including
+     *       an empty list</li>
+     *   <li>{@code hostPolicyPreCheck} - {@link HostPolicyPreCheckOptions} (or map with
+     *       {@code policyRevision} and {@code onRequest}); experimental, never sent in the payload</li>
      * </ul>
      *
      * <p>The SDK translates these flat options into the grouped SDK protocol 4 payload.
@@ -368,28 +386,36 @@ class CopilotClient {
     CopilotSession createSession(Map<String, Object> config = [:]) throws Exception {
         Map<String, Object> cfg = config ?: [:] as Map<String, Object>
         validateSessionOptions(cfg)
+        HostPolicyPreCheckOptions preCheck = toHostPolicyPreCheckOptions(cfg.hostPolicyPreCheck)
         ensureConnected()
 
         String registrationId = registerGitHubTokenProvider(cfg, cfg.sessionId as String)
-        Map<String, Object> payload = buildCreateSessionPayload(cfg, false)
-        if (registrationId != null) payload.gitHubTokenProviderRegistrationId = registrationId
-        Map<String, Object> wire = groupSessionParams(payload, false)
-        applyModeDefaults(wire)
-        Map<String, Object> response
+        PendingHostPolicyPreCheck pendingPreCheck = registerPendingPreCheck(cfg.sessionId as String, preCheck)
         try {
-            response = rpcClient.request('session.create', wire)
-        } catch (Exception e) {
-            if (registrationId != null) gitHubTokenProviders.remove(registrationId)
-            throw e
-        }
+            Map<String, Object> payload = buildCreateSessionPayload(cfg, false)
+            if (registrationId != null) payload.gitHubTokenProviderRegistrationId = registrationId
+            Map<String, Object> wire = groupSessionParams(payload, false)
+            applyModeDefaults(wire)
+            Map<String, Object> response
+            try {
+                response = rpcClient.request('session.create', wire)
+            } catch (Exception e) {
+                if (registrationId != null) gitHubTokenProviders.remove(registrationId)
+                throw e
+            }
 
-        String sessionId = (String) response.sessionId
-        String workspacePath = (String) response.workspacePath
-        CopilotSession session = new CopilotSession(sessionId, rpcClient, workspacePath)
-        registerSessionHandlers(session, cfg)
-        commitGitHubTokenProvider(session, registrationId)
-        sessions.put(sessionId, session)
-        session
+            String sessionId = (String) response.sessionId
+            String workspacePath = (String) response.workspacePath
+            CopilotSession session = new CopilotSession(sessionId, rpcClient, workspacePath)
+            registerSessionHandlers(session, cfg)
+            if (preCheck != null) session.registerHostPolicyPreCheck(preCheck.onRequest)
+            commitGitHubTokenProvider(session, registrationId)
+            sessions.put(sessionId, session)
+            finishSessionOpen(session, cfg, preCheck)
+            session
+        } finally {
+            releasePendingPreCheck(cfg.sessionId as String, pendingPreCheck)
+        }
     }
 
     /**
@@ -400,29 +426,37 @@ class CopilotClient {
     CopilotSession resumeSession(String sessionId, Map<String, Object> config = [:]) throws Exception {
         Map<String, Object> cfg = config ?: [:] as Map<String, Object>
         validateSessionOptions(cfg)
+        HostPolicyPreCheckOptions preCheck = toHostPolicyPreCheckOptions(cfg.hostPolicyPreCheck)
         ensureConnected()
 
         String registrationId = registerGitHubTokenProvider(cfg, sessionId)
-        Map<String, Object> payload = buildCreateSessionPayload(cfg, true)
-        payload.sessionId = sessionId
-        if (registrationId != null) payload.gitHubTokenProviderRegistrationId = registrationId
-        Map<String, Object> wire = groupSessionParams(payload, true)
-        applyModeDefaults(wire)
-        Map<String, Object> response
+        PendingHostPolicyPreCheck pendingPreCheck = registerPendingPreCheck(sessionId, preCheck)
         try {
-            response = rpcClient.request('session.resume', wire)
-        } catch (Exception e) {
-            if (registrationId != null) gitHubTokenProviders.remove(registrationId)
-            throw e
-        }
+            Map<String, Object> payload = buildCreateSessionPayload(cfg, true)
+            payload.sessionId = sessionId
+            if (registrationId != null) payload.gitHubTokenProviderRegistrationId = registrationId
+            Map<String, Object> wire = groupSessionParams(payload, true)
+            applyModeDefaults(wire)
+            Map<String, Object> response
+            try {
+                response = rpcClient.request('session.resume', wire)
+            } catch (Exception e) {
+                if (registrationId != null) gitHubTokenProviders.remove(registrationId)
+                throw e
+            }
 
-        String resumedId = (String) response.sessionId
-        String workspacePath = (String) response.workspacePath
-        CopilotSession session = new CopilotSession(resumedId, rpcClient, workspacePath)
-        registerSessionHandlers(session, cfg)
-        commitGitHubTokenProvider(session, registrationId)
-        sessions.put(resumedId, session)
-        session
+            String resumedId = (String) response.sessionId
+            String workspacePath = (String) response.workspacePath
+            CopilotSession session = new CopilotSession(resumedId, rpcClient, workspacePath)
+            registerSessionHandlers(session, cfg)
+            if (preCheck != null) session.registerHostPolicyPreCheck(preCheck.onRequest)
+            commitGitHubTokenProvider(session, registrationId)
+            sessions.put(resumedId, session)
+            finishSessionOpen(session, cfg, preCheck)
+            session
+        } finally {
+            releasePendingPreCheck(sessionId, pendingPreCheck)
+        }
     }
 
     /**
@@ -531,6 +565,35 @@ class CopilotClient {
         Map<String, Object> params = [extensionName: extensionName, installationKey: installationKey] as Map<String, Object>
         if (sessionId != null) params.sessionId = sessionId
         PermissionsExtensionApprovalsRevokeResult.fromMap(rpcClient.request('permissions.extensionApprovals.revoke', params))
+    }
+
+    /**
+     * Lists the runtime's slash command catalog ({@code commands.list}, experimental). This is the
+     * server-scoped catalog, not the session's {@code session.commands.list}.
+     *
+     * @param options optional {@code includeUnavailable} (also list commands that are unavailable
+     *                before session creation) and {@code forgeAgentEnabled}; each is sent only when set
+     * @return the raw result: {@code commands}, a list of maps with {@code name}, {@code description},
+     *         {@code kind}, {@code allowDuringAgentExecution}, and optional {@code displayName},
+     *         {@code aliases}, {@code input}, ...
+     */
+    Map<String, Object> listCommands(Map<String, Object> options = [:]) throws Exception {
+        ensureConnected()
+        Map<String, Object> params = [:] as Map<String, Object>
+        if (options?.includeUnavailable != null) params.includeUnavailable = options.includeUnavailable as Boolean
+        if (options?.forgeAgentEnabled != null) params.forgeAgentEnabled = options.forgeAgentEnabled as Boolean
+        rpcClient.request('commands.list', params)
+    }
+
+    /**
+     * Returns the runtime-owned instructions for an agent that consolidates a session context board
+     * ({@code contextBoard.getConsolidationPrompt}, experimental).
+     *
+     * @return the prompt
+     */
+    String getContextBoardConsolidationPrompt() throws Exception {
+        ensureConnected()
+        (String) rpcClient.request('contextBoard.getConsolidationPrompt', [:] as Map<String, Object>).prompt
     }
 
     /** Gets the current connection state. */
@@ -702,6 +765,8 @@ class CopilotClient {
                 Map<String, Object> def_ = [name: t.name] as Map<String, Object>
                 if (t.description) def_.description = t.description
                 if (t.parameters) def_.parameters = t.parameters
+                // Tells the runtime this client answers the tool's external_tool.requested events.
+                def_.hasHandler = t.handler != null
                 if (t.defer) def_.defer = t.defer
                 if (t.idempotent != null) def_.idempotent = t.idempotent
                 def_
@@ -710,9 +775,7 @@ class CopilotClient {
         if (config.commands) {
             List<CommandDefinition> commands = (List<CommandDefinition>) config.commands
             payload.commands = commands.collect { CommandDefinition cmd ->
-                Map<String, Object> def_ = [name: cmd.name] as Map<String, Object>
-                if (cmd.description) def_.description = cmd.description
-                def_
+                [name: cmd.name, description: cmd.description ?: ''] as Map<String, Object>
             }
         }
         if (config.systemMessage) payload.systemMessage = config.systemMessage
@@ -735,8 +798,14 @@ class CopilotClient {
         } else {
             payload.includeSubAgentStreamingEvents = true
         }
-        if (config.mcpServers) payload.mcpServers = config.mcpServers
-        if (config.customAgents) payload.customAgents = config.customAgents
+        if (config.mcpServers) payload.mcpServers = config.mcpServers instanceof Map
+            ? Types.mcpServersToWire((Map<?, ?>) config.mcpServers)
+            : config.mcpServers
+        if (config.customAgents) payload.customAgents = config.customAgents instanceof List
+            ? ((List<Object>) config.customAgents).collect { Object agent ->
+                agent instanceof CustomAgentConfig ? ((CustomAgentConfig) agent).toMap() : agent
+            }
+            : config.customAgents
         if (config.skillDirectories) payload.skillDirectories = config.skillDirectories
         if (config.disabledSkills) payload.disabledSkills = config.disabledSkills
         if (config.infiniteSessions) payload.infiniteSessions = config.infiniteSessions
@@ -840,6 +909,11 @@ class CopilotClient {
         }
         if (config.onShellAuthenticationRequest) payload.requestShellAuthentication = true
         if (config.permissionMode) payload.permissionMode = config.permissionMode
+
+        // --- v3.2.0 session options (root-level keys) ---
+        if (config.extensionSources != null) payload.extensionSources = toExtensionSourcesWire(config.extensionSources)
+        // Sent whenever supplied, including an empty list (on resume it removes earlier entries).
+        if (config.extensionPaths != null) payload.extensionPaths = (config.extensionPaths as List<Object>).collect { Object p -> p?.toString() }
         if (resume) {
             if (config.allowTranscriptRecovery != null) payload.allowTranscriptRecovery = config.allowTranscriptRecovery
             if (config.suppressResumeEvent != null) payload.suppressResumeEvent = config.suppressResumeEvent
@@ -864,6 +938,20 @@ class CopilotClient {
         if (value instanceof ImageGenerationConfig) return ((ImageGenerationConfig) value).toMap()
         if (value instanceof AutopilotOptions) return ((AutopilotOptions) value).toMap()
         throw new IllegalArgumentException("Unsupported session option value: ${value?.getClass()?.name}")
+    }
+
+    /** The {@code extensionSources} wire object: only the {@code user}/{@code project}/{@code plugins} flags that are set. */
+    @SuppressWarnings('unchecked')
+    private static Map<String, Object> toExtensionSourcesWire(Object value) {
+        if (value instanceof ExtensionSources) return ((ExtensionSources) value).toMap()
+        if (!(value instanceof Map)) throw new IllegalArgumentException('extensionSources must be an ExtensionSources or a Map')
+        Map<String, Object> map = (Map<String, Object>) value
+        Map<String, Object> wire = [:]
+        for (String key : ['user', 'project', 'plugins']) {
+            Object flag = map.get(key)
+            if (flag != null) wire.put(key, flag as Boolean)
+        }
+        wire
     }
 
     /** Whether a {@code memory} option ({@link MemoryConfiguration} or map) enables memory (default true). */
@@ -1266,6 +1354,80 @@ class CopilotClient {
 
         Closure storeMemory = config.memory != null ? memoryStoreClosure(config.memory) : null
         if (storeMemory) session.registerMemoryStore(storeMemory)
+
+        Closure mcpAuthHandler = (Closure) config.onMcpAuthRequest
+        if (mcpAuthHandler) session.registerMcpAuthHandler(mcpAuthHandler)
+    }
+
+    /**
+     * Steps that follow a successful create/resume: enabling the host policy pre-check
+     * ({@code session.permissions.getCapabilities}, then {@code session.permissions.configure} only
+     * when the runtime reports the capability) and, with {@code onMcpAuthRequest}, registering
+     * interest in {@code mcp.oauth_required} events (without it the runtime does not delegate MCP
+     * OAuth to the client). On failure the session is released locally and the error propagates.
+     */
+    private void finishSessionOpen(CopilotSession session, Map<String, Object> config,
+                                   HostPolicyPreCheckOptions preCheck) throws Exception {
+        try {
+            if (preCheck != null) {
+                PermissionsCapabilities capabilities = session.getPermissionCapabilities()
+                if (capabilities.hostPolicyPreCheck == Boolean.TRUE) {
+                    session.configurePermissions([
+                        hostPolicyPreCheck: [enabled: true, policyRevision: preCheck.policyRevision]
+                    ] as Map<String, Object>)
+                }
+            }
+            if (config.onMcpAuthRequest) {
+                rpcClient.request('session.eventLog.registerInterest',
+                    [sessionId: session.sessionId, eventType: 'mcp.oauth_required'] as Map<String, Object>)
+            }
+        } catch (Exception e) {
+            sessions.remove(session.sessionId, session)
+            session.markDisconnected()
+            throw e
+        }
+    }
+
+    /** Validates and converts the {@code hostPolicyPreCheck} session option (null when absent). */
+    @SuppressWarnings('unchecked')
+    private static HostPolicyPreCheckOptions toHostPolicyPreCheckOptions(Object value) {
+        if (value == null) return null
+        HostPolicyPreCheckOptions options
+        if (value instanceof HostPolicyPreCheckOptions) {
+            options = (HostPolicyPreCheckOptions) value
+        } else if (value instanceof Map) {
+            Map<String, Object> map = (Map<String, Object>) value
+            Object revision = map.get('policyRevision')
+            Object onRequest = map.get('onRequest')
+            if (!(revision instanceof Number) || ((Number) revision).doubleValue() != ((Number) revision).longValue()) {
+                throw new IllegalArgumentException('hostPolicyPreCheck.policyRevision must be an integer from 0 to 2^53-1')
+            }
+            if (onRequest != null && !(onRequest instanceof Closure)) {
+                throw new IllegalArgumentException('hostPolicyPreCheck.onRequest must be a Closure')
+            }
+            options = new HostPolicyPreCheckOptions()
+            options.policyRevision = ((Number) revision).longValue()
+            options.onRequest = (Closure) onRequest
+        } else {
+            throw new IllegalArgumentException('hostPolicyPreCheck must be a HostPolicyPreCheckOptions or a Map')
+        }
+        if (options.onRequest == null) throw new IllegalArgumentException('hostPolicyPreCheck.onRequest is required')
+        if (options.policyRevision < 0L || options.policyRevision > 9007199254740991L) {
+            throw new IllegalArgumentException('hostPolicyPreCheck.policyRevision must be an integer from 0 to 2^53-1')
+        }
+        options
+    }
+
+    /** Routes pre-check requests of a session whose ID is known to its closure while create/resume runs. */
+    private PendingHostPolicyPreCheck registerPendingPreCheck(String sessionId, HostPolicyPreCheckOptions options) {
+        if (sessionId == null || options == null) return null
+        PendingHostPolicyPreCheck pending = new PendingHostPolicyPreCheck(options.onRequest, options.policyRevision)
+        pendingHostPolicyPreChecks.put(sessionId, pending)
+        pending
+    }
+
+    private void releasePendingPreCheck(String sessionId, PendingHostPolicyPreCheck pending) {
+        if (sessionId != null && pending != null) pendingHostPolicyPreChecks.remove(sessionId, pending)
     }
 
     /**
@@ -1276,7 +1438,7 @@ class CopilotClient {
         Map<String, Object> wire = clientInfo?.toWire()
         if (wire == null) return
         try {
-            rpcClient.request('connect', [clientInfo: wire] as Map<String, Object>)
+            rpcClient.request('connect', [clientInfo: wire] as Map<String, Object>, STARTUP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         } catch (Exception e) {
             if (!JsonRpcClient.isMethodNotFound(e, 'connect')) throw e
         }
@@ -1355,19 +1517,28 @@ class CopilotClient {
         }
     }
 
+    /**
+     * Limit for the startup handshake ({@code connect}, {@code ping}): on its first start the CLI
+     * extracts its runtime package before it answers, which can take more than the default 30 second
+     * request limit on slow disks.
+     */
+    private static final long STARTUP_TIMEOUT_SECONDS = 120L
+
     private void verifyProtocolVersion() throws Exception {
         int expected = SdkProtocolVersion.get()
-        PingResponse pingResp = ping()
-        if (pingResp.protocolVersion == null) {
+        Map<String, Object> result = rpcClient.request('ping', [message: ''] as Map<String, Object>,
+            STARTUP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        Integer protocolVersion = result.containsKey('protocolVersion') ? (result.protocolVersion as Number)?.intValue() : null
+        if (protocolVersion == null) {
             throw new RuntimeException(
                 "SDK protocol version mismatch: SDK supports version ${expected}, " +
                 "but server does not report a protocol version. Please update your server to ensure compatibility."
             )
         }
-        if (pingResp.protocolVersion != expected) {
+        if (protocolVersion != expected) {
             throw new RuntimeException(
                 "SDK protocol version mismatch: SDK supports version ${expected}, " +
-                "but server reports version ${pingResp.protocolVersion}. " +
+                "but server reports version ${protocolVersion}. " +
                 'Please update your SDK or server to ensure compatibility.'
             )
         }
@@ -1494,17 +1665,14 @@ class CopilotClient {
             }
         }
 
-        rpcClient.setRequestHandler('tool.call') { Map<String, Object> params ->
-            handleToolCallRequest(params)
-        }
-        rpcClient.setRequestHandler('permission.request') { Map<String, Object> params ->
-            handlePermissionRequest(params)
-        }
         rpcClient.setRequestHandler('userInput.request') { Map<String, Object> params ->
             handleUserInputRequest(params)
         }
         rpcClient.setRequestHandler('hooks.invoke') { Map<String, Object> params ->
             handleHooksInvoke(params)
+        }
+        rpcClient.setRequestHandler('hostPolicy.preCheck') { Map<String, Object> params ->
+            handleHostPolicyPreCheck(params)
         }
         rpcClient.setRequestHandler('gitHubToken.getToken') { Map<String, Object> params ->
             handleGitHubTokenRequest(params)
@@ -1556,6 +1724,35 @@ class CopilotClient {
         if (session == null) throw new IllegalStateException('Memory store owner is unavailable')
         session.handleMemoryStore(params)
         JsonRpcClient.NULL_RESULT
+    }
+
+    /**
+     * Answers {@code hostPolicy.preCheck} with the owning session's pre-check closure. While a
+     * create/resume of the session is in flight, a request for the revision it declares goes to the
+     * closure registered for it. Without an owner the answer is JSON-RPC error -32600.
+     */
+    private Map<String, Object> handleHostPolicyPreCheck(Map<String, Object> params) throws Exception {
+        Object sessionId = params.sessionId
+        CopilotSession session = sessionFor(sessionId)
+        PendingHostPolicyPreCheck pending = sessionId instanceof String ? pendingHostPolicyPreChecks.get((String) sessionId) : null
+        boolean resident = session != null && session.hasHostPolicyPreCheck()
+        Object revision = params.policyRevision
+        if (pending != null && (!resident || (revision instanceof Number && ((Number) revision).longValue() == pending.policyRevision))) {
+            return CopilotSession.runHostPolicyPreCheck(pending.handler, params)
+        }
+        if (!resident) throw new JsonRpcClient.ResponseError(-32600, 'Host policy pre-check owner is unavailable')
+        session.handleHostPolicyPreCheck(params)
+    }
+
+    /** A host policy pre-check registered while its session's create/resume is in flight. */
+    private static final class PendingHostPolicyPreCheck {
+        public final Closure handler
+        public final long policyRevision
+
+        PendingHostPolicyPreCheck(Closure handler, long policyRevision) {
+            this.handler = handler
+            this.policyRevision = policyRevision
+        }
     }
 
     /** Serves the configured network callbacks. Tokens and passwords are never logged. */
@@ -1610,53 +1807,6 @@ class CopilotClient {
     }
 
     @SuppressWarnings('unchecked')
-    private Map<String, Object> handleToolCallRequest(Map<String, Object> params) throws Exception {
-        String sessionId = (String) params.sessionId
-        String toolCallId = (String) params.toolCallId
-        String toolName = (String) params.toolName
-        Object arguments = params.arguments
-
-        CopilotSession session = sessions.get(sessionId)
-        if (!session) throw new RuntimeException("Unknown session ${sessionId}")
-
-        Closure handler = session.getToolHandler(toolName)
-        if (!handler) {
-            return [result: [
-                textResultForLlm: "Tool '${toolName}' is not supported by this client instance.",
-                resultType      : 'failure',
-                error           : "tool '${toolName}' not supported",
-                toolTelemetry   : [:]
-            ]] as Map<String, Object>
-        }
-
-        try {
-            ToolInvocation invocation = new ToolInvocation(sessionId, toolCallId, toolName, arguments)
-            Object result = handler.call(arguments, invocation)
-            [result: normalizeToolResult(result)] as Map<String, Object>
-        } catch (Exception e) {
-            [result: [
-                textResultForLlm: 'Invoking this tool produced an error. Detailed information is not available.',
-                resultType      : 'failure',
-                error           : e.message,
-                toolTelemetry   : [:]
-            ]] as Map<String, Object>
-        }
-    }
-
-    private Map<String, Object> handlePermissionRequest(Map<String, Object> params) throws Exception {
-        String sessionId = (String) params.sessionId
-        CopilotSession session = sessions.get(sessionId)
-        if (!session) throw new RuntimeException("Unknown session ${sessionId}")
-
-        try {
-            PermissionRequestResult result = session.handlePermissionRequest(params.permissionRequest)
-            [result: [kind: result.kind]] as Map<String, Object>
-        } catch (Exception e) {
-            [result: [kind: 'denied-no-approval-rule-and-could-not-request-from-user']] as Map<String, Object>
-        }
-    }
-
-    @SuppressWarnings('unchecked')
     private Map<String, Object> handleUserInputRequest(Map<String, Object> params) throws Exception {
         String sessionId = (String) params.sessionId
         CopilotSession session = sessions.get(sessionId)
@@ -1664,19 +1814,6 @@ class CopilotClient {
 
         UserInputResponse result = session.handleUserInputRequest(params)
         result.toMap()
-    }
-
-    private Object normalizeToolResult(Object result) {
-        if (result == null) {
-            return [textResultForLlm: 'Tool returned no result', resultType: 'failure',
-                    error: 'tool returned no result', toolTelemetry: [:]]
-        }
-        if (result instanceof Map) {
-            Map<?, ?> map = (Map<?, ?>) result
-            if (map.containsKey('textResultForLlm')) return result
-        }
-        String text = result instanceof String ? (String) result : result.toString()
-        [textResultForLlm: text, resultType: 'success', toolTelemetry: [:]]
     }
 
     private void dispatchLifecycleEvent(Map<String, Object> params) {

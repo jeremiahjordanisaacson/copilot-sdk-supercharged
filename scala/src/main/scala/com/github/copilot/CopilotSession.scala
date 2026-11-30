@@ -42,12 +42,13 @@ import scala.util.{Failure, Success, Try}
  *
  * @param sessionId     The unique session identifier
  * @param connection    The JSON-RPC client for server communication
- * @param workspacePath Path to the workspace directory (when infinite sessions enabled)
+ * @param workspacePath Path to the workspace directory (when infinite sessions enabled); set by the
+ *                      SDK when the session opens
  */
 class CopilotSession(
   val sessionId: String,
   private val connection: JsonRpcClient,
-  val workspacePath: Option[String] = None
+  @volatile var workspacePath: Option[String] = None
 )(using ec: ExecutionContext):
 
   // Event handlers
@@ -56,8 +57,12 @@ class CopilotSession(
   )
   private val typedEventHandlers = new ConcurrentHashMap[String, mutable.Set[SessionEvent => Unit]]()
 
-  // Tool handlers
+  // Tool and slash command handlers
   private val toolHandlers = new ConcurrentHashMap[String, ToolHandler]()
+  private val commandHandlers = new ConcurrentHashMap[String, CommandHandler]()
+
+  /** Set once the session is destroyed or its client stops; broadcast requests are then ignored. */
+  @volatile private var disconnected = false
 
   // Permission, user input, and hooks handlers
   @volatile private var permissionHandler: Option[PermissionHandler] = None
@@ -66,6 +71,9 @@ class CopilotSession(
   @volatile private var exitPlanModeHandler: Option[ExitPlanModeHandler] = None
   @volatile private var shellAuthenticationHandler: Option[ShellAuthenticationHandler] = None
   @volatile private var memoryStoreHandler: Option[MemoryStoreHandler] = None
+  @volatile private var elicitationHandler: Option[ElicitationHandler] = None
+  @volatile private var mcpAuthHandler: Option[McpAuthHandler] = None
+  @volatile private var hostPolicyPreCheckHandler: Option[HostPolicyPreCheckHandler] = None
   @volatile private var onDestroyed: Option[() => Unit] = None
 
   /** In-flight shell authentication answers keyed by request ID, completed early by `shellAuthentication.cancel`. */
@@ -245,22 +253,34 @@ class CopilotSession(
       if result.hcursor.get[Boolean]("success").toOption.contains(false) then
         val error = result.hcursor.get[String]("error").getOrElse("Unknown error")
         throw new RuntimeException(s"Failed to disconnect session $sessionId: $error")
-      cancelPendingShellAuthentications()
-      pendingExternalTools.forEach((_, token) => { token.trySuccess(()); () })
-      pendingExternalTools.clear()
+      markDisconnected()
       eventHandlers.clear()
       typedEventHandlers.clear()
       toolHandlers.clear()
+      commandHandlers.clear()
       permissionHandler = None
       userInputHandler = None
       hooks = None
       exitPlanModeHandler = None
       shellAuthenticationHandler = None
       memoryStoreHandler = None
+      elicitationHandler = None
+      mcpAuthHandler = None
       val callback = onDestroyed
       onDestroyed = None
       callback.foreach(f => f())
     }
+
+  /**
+   * Marks the session disconnected: pending broadcast requests are released, tool progress
+   * reporters stop sending, and later broadcast requests are ignored.
+   */
+  private[copilot] def markDisconnected(): Unit =
+    disconnected = true
+    cancelPendingShellAuthentications()
+    pendingExternalTools.forEach((_, token) => { token.trySuccess(()); () })
+    pendingExternalTools.clear()
+    hostPolicyPreCheckHandler = None
 
   /**
    * Aborts the currently processing message.
@@ -311,6 +331,33 @@ class CopilotSession(
       )
     }
 
+  /**
+   * Reads the session's permission capabilities (`session.permissions.getCapabilities`,
+   * experimental), including whether the runtime supports the host policy pre-check.
+   */
+  def getPermissionCapabilities(): Future[PermissionsCapabilities] =
+    connection.sendRequest("session.permissions.getCapabilities", Json.obj("sessionId" -> sessionId.asJson))
+      .map(PermissionsCapabilities.fromJson)
+
+  /**
+   * Patches the session's permission policy (`session.permissions.configure`, experimental). Only
+   * the set fields are sent; omitted fields stay unchanged.
+   *
+   * @return Whether the runtime applied the patch (`success`)
+   */
+  def configurePermissions(params: PermissionsConfigureParams): Future[Boolean] =
+    configurePermissions(params.toJson)
+
+  /**
+   * Patches the session's permission policy with raw `PermissionsConfigureParams` members
+   * (`session.permissions.configure`, experimental). `sessionId` is added by the SDK.
+   *
+   * @return Whether the runtime applied the patch (`success`)
+   */
+  def configurePermissions(params: Json): Future[Boolean] =
+    connection.sendRequest("session.permissions.configure", params.deepMerge(Json.obj("sessionId" -> sessionId.asJson)))
+      .map(_.hcursor.get[Boolean]("success").getOrElse(false))
+
   // -------------------------------------------------------------------------
   // Tool Registration (internal)
   // -------------------------------------------------------------------------
@@ -351,6 +398,44 @@ class CopilotSession(
   /** Registers the memory store callback. */
   private[copilot] def registerMemoryStore(handler: MemoryStoreHandler): Unit =
     memoryStoreHandler = Some(handler)
+
+  /** Registers slash command handlers, keyed by command name. */
+  private[copilot] def registerCommands(commands: Option[List[CommandDefinition]]): Unit =
+    commandHandlers.clear()
+    commands.getOrElse(Nil).foreach(command => commandHandlers.put(command.name, command.handler))
+
+  /** Registers the elicitation handler served through `elicitation.requested` events. */
+  private[copilot] def registerElicitationHandler(handler: ElicitationHandler): Unit =
+    elicitationHandler = Some(handler)
+
+  /** Registers the MCP OAuth handler served through `mcp.oauth_required` events. */
+  private[copilot] def registerMcpAuthHandler(handler: McpAuthHandler): Unit =
+    mcpAuthHandler = Some(handler)
+
+  /** Registers the host policy pre-check callback (`hostPolicy.preCheck`). */
+  private[copilot] def registerHostPolicyPreCheck(handler: HostPolicyPreCheckHandler): Unit =
+    hostPolicyPreCheckHandler = Some(handler)
+
+  /**
+   * Answers a `hostPolicy.preCheck` request with the registered callback. A session without a
+   * callback fails with JSON-RPC error -32600; a failing callback fails the request.
+   */
+  private[copilot] def handleHostPolicyPreCheck(params: Json): Future[Json] =
+    hostPolicyPreCheckHandler match
+      case Some(handler) if !disconnected =>
+        val c = params.hcursor
+        val request = HostPolicyPreCheckRequest(
+          sessionId = c.get[String]("sessionId").getOrElse(sessionId),
+          requestId = c.get[String]("requestId").getOrElse(""),
+          permissionRequest = c.get[Json]("permissionRequest").getOrElse(Json.Null),
+          promptRequest = c.get[Json]("promptRequest").getOrElse(Json.Null),
+          agentMode = c.get[String]("agentMode").toOption,
+          policyRevision = c.get[Long]("policyRevision").getOrElse(0L)
+        )
+        Future.delegate(handler(request)).map { result =>
+          Json.obj("decision" -> result.decision.asJson, "policyRevision" -> result.policyRevision.asJson)
+        }
+      case _ => Future.failed(hostPolicyPreCheckUnavailable())
 
   /**
    * Answers a `shellAuthentication.request`. A `shellAuthentication.cancel` completes the answer
@@ -433,97 +518,228 @@ class CopilotSession(
     }
 
   /**
-   * Services the protocol 4 broadcast requests: `external_tool.requested` runs the registered tool
-   * handler and answers via `session.tools.handlePendingToolCall` (`external_tool.completed`
-   * cancels the answer), and `permission.requested` runs the permission handler and answers via
-   * `session.permissions.handlePendingPermissionRequest`.
+   * Services the protocol 4 broadcast requests. Each handler runs on the execution context (never
+   * on the transport's reader thread) and is answered with the matching session RPC:
+   * `external_tool.requested` with `session.tools.handlePendingToolCall` (`external_tool.completed`
+   * releases an unclaimed call without an answer), `permission.requested` with
+   * `session.permissions.handlePendingPermissionRequest`, `elicitation.requested` with
+   * `session.ui.handlePendingElicitation`, `command.execute` with
+   * `session.commands.handlePendingCommand`, and `mcp.oauth_required` with
+   * `session.mcp.oauth.handlePendingRequest`. A `{ "success": false }` answer (another client
+   * answered first) is not an error.
    */
   private def handleBroadcastEvent(event: SessionEvent): Unit =
-    val c = event.data.hcursor
-    event.`type` match
-      case "external_tool.requested" =>
-        for
-          requestId <- c.get[String]("requestId").toOption
-          toolName <- c.get[String]("toolName").toOption
-          if !c.get[Boolean]("hasHandler").toOption.contains(false)
-          handler <- Option(toolHandlers.get(toolName))
-        do
-          val token = Promise[Unit]()
-          if pendingExternalTools.putIfAbsent(requestId, token) == null then
-            val toolCallId = c.get[String]("toolCallId").getOrElse("")
-            val arguments = c.get[Json]("arguments").getOrElse(Json.obj())
-            runExternalTool(requestId, toolCallId, toolName, arguments, handler, token)
-      case "external_tool.completed" =>
-        c.get[String]("requestId").toOption.foreach { requestId =>
-          Option(pendingExternalTools.remove(requestId)).foreach(_.trySuccess(()))
-        }
-      case "permission.requested" =>
-        for
-          requestId <- c.get[String]("requestId").toOption
-          if !c.get[Boolean]("resolvedByHook").toOption.contains(true)
-          if permissionHandler.isDefined
-        do respondToPermissionRequest(requestId, c.get[Json]("permissionRequest").getOrElse(Json.obj()))
-      case _ => ()
+    if !disconnected then
+      val c = event.data.hcursor
+      event.`type` match
+        case "external_tool.requested" =>
+          for
+            requestId <- c.get[String]("requestId").toOption
+            toolName <- c.get[String]("toolName").toOption
+            // Never answer for a tool this session does not own: another connection may own it.
+            if !c.get[Boolean]("hasHandler").toOption.contains(false)
+            handler <- Option(toolHandlers.get(toolName))
+          do
+            val token = Promise[Unit]()
+            if pendingExternalTools.putIfAbsent(requestId, token) == null then
+              val invocation = ToolInvocation(
+                sessionId = sessionId,
+                toolCallId = c.get[String]("toolCallId").getOrElse(""),
+                toolName = toolName,
+                arguments = c.get[Json]("arguments").getOrElse(Json.obj()),
+                requestId = Some(requestId),
+                agentId = event.agentId.filter(_.nonEmpty),
+                traceparent = c.get[String]("traceparent").toOption,
+                tracestate = c.get[String]("tracestate").toOption
+              )
+              runExternalTool(requestId, invocation, handler, token)
+        case "external_tool.completed" =>
+          c.get[String]("requestId").toOption.foreach { requestId =>
+            Option(pendingExternalTools.remove(requestId)).foreach(_.trySuccess(()))
+          }
+        case "permission.requested" =>
+          for
+            requestId <- c.get[String]("requestId").toOption
+            if !c.get[Boolean]("resolvedByHook").toOption.contains(true)
+            handler <- permissionHandler
+          do
+            val invocation = PermissionInvocation(
+              sessionId = sessionId,
+              requestId = Some(requestId),
+              promptRequest = c.get[Json]("promptRequest").toOption.filterNot(_.isNull),
+              agentMode = c.get[String]("agentMode").toOption,
+              permissionMode = c.get[String]("permissionMode").toOption,
+              ownerSessionId = c.get[String]("ownerSessionId").toOption,
+              assistedApprovalAssessment = c.get[Json]("assistedApprovalAssessment").toOption.filterNot(_.isNull),
+              programToolCallId = c.get[String]("programToolCallId").toOption
+            )
+            val raw = c.get[Json]("permissionRequest").getOrElse(Json.obj())
+            val request = raw.as[PermissionRequest].getOrElse(PermissionRequest(kind = "", extra = raw))
+            respondToPermissionRequest(requestId, request, invocation, handler)
+        case "elicitation.requested" =>
+          for
+            handler <- elicitationHandler
+            requestId <- c.get[String]("requestId").toOption
+          do
+            val context = ElicitationContext(
+              sessionId = sessionId,
+              message = c.get[String]("message").getOrElse(""),
+              requestedSchema = c.get[Map[String, Json]]("requestedSchema").toOption,
+              mode = c.get[String]("mode").toOption,
+              elicitationSource = c.get[String]("elicitationSource").toOption,
+              url = c.get[String]("url").toOption,
+              requestId = Some(requestId),
+              meta = c.downField("_meta").focus.filter(_.isObject)
+            )
+            respondToElicitation(requestId, context, handler)
+        case "command.execute" =>
+          c.get[String]("requestId").toOption.foreach { requestId =>
+            respondToCommand(requestId, CommandContext(
+              sessionId = sessionId,
+              command = c.get[String]("command").getOrElse(""),
+              commandName = c.get[String]("commandName").getOrElse(""),
+              args = c.get[String]("args").getOrElse("")
+            ))
+          }
+        case "mcp.oauth_required" =>
+          for
+            requestId <- c.get[String]("requestId").toOption
+            handler <- mcpAuthHandler
+          do respondToMcpAuth(requestId, handler)
+        case _ => ()
 
   private def runExternalTool(
     requestId: String,
-    toolCallId: String,
-    toolName: String,
-    arguments: Json,
+    invocation: ToolInvocation,
     handler: ToolHandler,
     token: Promise[Unit]
   ): Unit =
-    val invocation = ToolInvocation(sessionId, toolCallId, toolName, arguments)
-    Future.delegate(handler(arguments, invocation)).transformWith { outcome =>
-      // Claim the request; it fails once the call was cancelled or completed elsewhere.
-      if token.isCompleted || !pendingExternalTools.remove(requestId, token) then Future.unit
+    invocation.progressReporter = Some(message => reportToolProgress(requestId, message))
+    Future.delegate(handler(invocation.arguments, invocation)).transformWith { outcome =>
+      // A handler can retain its invocation; reports after it finishes do nothing.
+      invocation.progressReporter = None
+      // Claim the request before answering: `external_tool.completed` can arrive before the
+      // answer's response and must not cancel this call's own answer.
+      if token.isCompleted || !pendingExternalTools.remove(requestId, token) || disconnected then Future.unit
       else
-        val answer = outcome match
-          case Success(result) => Json.obj("result" -> result.asJson.dropNullValues)
-          case Failure(ex)     => Json.obj("error" -> Option(ex.getMessage).getOrElse(ex.toString).asJson)
-        val body = Json.obj("sessionId" -> sessionId.asJson, "requestId" -> requestId.asJson).deepMerge(answer)
-        connection.sendRequest("session.tools.handlePendingToolCall", body).map(_ => ())
-    }.recover { case _ => () } // Connection lost or RPC error: nothing more to report.
+        val answer = outcome.flatMap(result => Try(Json.obj("result" -> result.asJson.dropNullValues))) match
+          case Success(json) => json
+          case Failure(ex)   => Json.obj("error" -> errorMessage(ex).asJson)
+        sendQuietly(
+          "session.tools.handlePendingToolCall",
+          Json.obj("sessionId" -> sessionId.asJson, "requestId" -> requestId.asJson).deepMerge(answer)
+        )
+    }
     ()
 
-  private def respondToPermissionRequest(requestId: String, permissionRequest: Json): Unit =
-    handlePermissionRequest(permissionRequest)
-      .recover { case _ => PermissionRequestResult(kind = "user-not-available") }
-      .flatMap { result =>
-        if result.kind == "no-result" then Future.unit
-        else
-          val decision = Json.obj("kind" -> result.kind.asJson)
-            .deepMerge(result.rules.fold(Json.obj())(rules => Json.obj("rules" -> rules.asJson)))
-          val body = Json.obj("sessionId" -> sessionId.asJson, "requestId" -> requestId.asJson, "result" -> decision)
-            .deepMerge(result.decisionContext.fold(Json.obj())(ctx => Json.obj("decisionContext" -> ctx.asJson)))
-          connection.sendRequest("session.permissions.handlePendingPermissionRequest", body).map(_ => ())
-      }
-      .recover { case _ => () } // Connection lost or RPC error: nothing more to report.
+  /** Sends a tool progress report; best-effort, so the Future always succeeds. */
+  private def reportToolProgress(requestId: String, message: String): Future[Unit] =
+    if disconnected then Future.unit
+    else sendQuietly("session.tools.reportProgress", Json.obj(
+      "sessionId" -> sessionId.asJson,
+      "requestId" -> requestId.asJson,
+      "message" -> message.asJson
+    ))
+
+  private def respondToPermissionRequest(
+    requestId: String,
+    request: PermissionRequest,
+    invocation: PermissionInvocation,
+    handler: PermissionHandler
+  ): Unit =
+    Future.delegate(handler(request, invocation)).transform {
+      case Success(result) if result != null => Success(Some(result))
+      case _                                 => Success(None)
+    }.flatMap { outcome =>
+      if outcome.exists(_.kind == PermissionRequestResult.NoResult) || disconnected then Future.unit
+      else
+        val decision = outcome match
+          case Some(result) =>
+            Json.obj(
+              "kind" -> toProtocolPermissionKind(result.kind).asJson,
+              "feedback" -> result.feedback.asJson,
+              "approval" -> result.approval.asJson,
+              "domain" -> result.domain.asJson,
+              "locationKey" -> result.locationKey.asJson
+            ).dropNullValues
+          case None => Json.obj("kind" -> PermissionRequestResult.UserNotAvailable.asJson)
+        val context = outcome.flatMap(_.decisionContext).fold(Json.obj())(ctx => Json.obj("decisionContext" -> ctx.asJson))
+        sendQuietly(
+          "session.permissions.handlePendingPermissionRequest",
+          Json.obj("sessionId" -> sessionId.asJson, "requestId" -> requestId.asJson, "result" -> decision).deepMerge(context)
+        )
+    }
     ()
+
+  private def respondToElicitation(requestId: String, context: ElicitationContext, handler: ElicitationHandler): Unit =
+    Future.delegate(handler(context)).transform {
+      case Success(result) if result != null => Success(Some(result))
+      case _                                 => Success(None)
+    }.flatMap { outcome =>
+      if disconnected then Future.unit
+      else
+        val answer = outcome match
+          case Some(result) =>
+            Json.obj(
+              "action" -> result.action.asJson,
+              "content" -> result.content.asJson,
+              "_meta" -> result.meta.asJson
+            ).dropNullValues
+          case None => Json.obj("action" -> "cancel".asJson)
+        sendQuietly("session.ui.handlePendingElicitation", Json.obj(
+          "sessionId" -> sessionId.asJson,
+          "requestId" -> requestId.asJson,
+          "result" -> answer
+        ))
+    }
+    ()
+
+  private def respondToCommand(requestId: String, context: CommandContext): Unit =
+    val outcome: Future[Option[String]] = Option(commandHandlers.get(context.commandName)) match
+      case None => Future.successful(Some(s"Unknown command: ${context.commandName}"))
+      case Some(handler) =>
+        Future.delegate(handler(context)).transform {
+          case Success(_)  => Success(None)
+          case Failure(ex) => Success(Some(errorMessage(ex)))
+        }
+    outcome.flatMap { error =>
+      if disconnected then Future.unit
+      else sendQuietly("session.commands.handlePendingCommand", Json.obj(
+        "sessionId" -> sessionId.asJson,
+        "requestId" -> requestId.asJson,
+        "error" -> error.asJson
+      ).dropNullValues)
+    }
+    ()
+
+  private def respondToMcpAuth(requestId: String, handler: McpAuthHandler): Unit =
+    Future.delegate(handler(ProviderTokenArgs(sessionId))).transform {
+      case Success(token) if token != null && token.nonEmpty =>
+        Success(Json.obj("kind" -> "token".asJson, "accessToken" -> token.asJson))
+      case _ => Success(Json.obj("kind" -> "cancelled".asJson))
+    }.flatMap { result =>
+      if disconnected then Future.unit
+      else sendQuietly("session.mcp.oauth.handlePendingRequest", Json.obj(
+        "sessionId" -> sessionId.asJson,
+        "requestId" -> requestId.asJson,
+        "result" -> result
+      ))
+    }
+    ()
+
+  /**
+   * Sends a session RPC whose failure there is nobody to report to: a lost connection, an RPC
+   * error, or a `{ "success": false }` answer (another client answered first) is ignored.
+   */
+  private def sendQuietly(method: String, params: Json): Future[Unit] =
+    Future.delegate(connection.sendRequest(method, params)).map(_ => ()).recover { case _ => () }
+
+  private def errorMessage(error: Throwable): String =
+    Option(error.getMessage).filter(_.nonEmpty).getOrElse(error.toString)
 
   // -------------------------------------------------------------------------
   // Request Handlers (internal, called by CopilotClient)
   // -------------------------------------------------------------------------
-
-  /** Handles a permission request from the server. */
-  private[copilot] def handlePermissionRequest(requestJson: Json): Future[PermissionRequestResult] =
-    permissionHandler match
-      case None =>
-        Future.successful(PermissionRequestResult(
-          kind = PermissionRequestResult.DeniedNoApprovalRule
-        ))
-      case Some(handler) =>
-        requestJson.as[PermissionRequest] match
-          case Left(_) =>
-            Future.successful(PermissionRequestResult(
-              kind = PermissionRequestResult.DeniedNoApprovalRule
-            ))
-          case Right(request) =>
-            handler(request, PermissionInvocation(sessionId)).recover {
-              case _ => PermissionRequestResult(
-                kind = PermissionRequestResult.DeniedNoApprovalRule
-              )
-            }
 
   /** Handles a user input request from the server. */
   private[copilot] def handleUserInputRequest(request: UserInputRequest): Future[Json] =
@@ -629,3 +845,7 @@ class CopilotSession(
       case None => Future.successful(ExitPlanModeResponse(approved = true))
       case Some(handler) =>
         handler(request).recover { case _ => ExitPlanModeResponse(approved = true) }
+
+/** The JSON-RPC error answered for a `hostPolicy.preCheck` that no session callback can serve. */
+private[copilot] def hostPolicyPreCheckUnavailable(): JsonRpcException =
+  new JsonRpcException(JsonRpcError(-32600, "Host policy pre-check owner is unavailable"))

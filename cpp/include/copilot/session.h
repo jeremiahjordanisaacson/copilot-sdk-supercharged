@@ -4,9 +4,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -23,8 +25,15 @@ namespace copilot {
 /// Sessions are created via CopilotClient::createSession() or resumed via
 /// CopilotClient::resumeSession().
 ///
+/// Custom tools, permission requests, elicitations, slash commands and MCP OAuth
+/// requests arrive as broadcast session events (`external_tool.requested`,
+/// `permission.requested`, `elicitation.requested`, `command.execute`,
+/// `mcp.oauth_required`). The session runs the registered handler on a separate
+/// thread and answers with the matching session RPC, so handlers may block and may
+/// call back into the SDK.
+///
 /// Thread-safe: all public methods can be called from any thread.
-class CopilotSession {
+class CopilotSession : public std::enable_shared_from_this<CopilotSession> {
 public:
     /// The unique identifier for this session.
     const std::string sessionId;
@@ -71,6 +80,18 @@ public:
     /// PermissionModeRefusalReason::ManagedPolicy.
     PermissionModeResult setPermissionMode(const std::string& mode);
 
+    /// Returns the session's permission capabilities (`session.permissions.getCapabilities`).
+    /// Experimental.
+    PermissionsCapabilities getPermissionCapabilities();
+
+    /// Applies a permission policy patch (`session.permissions.configure`, experimental).
+    /// `params` is a PermissionsConfigureParams object; every member is optional, for
+    /// example {"hostPolicyPreCheck": {"enabled": true, "policyRevision": 1}},
+    /// approveAllToolPermissionRequests, approveAllReadPermissionRequests,
+    /// assistedApprovalInstructions or hostPolicyPermissionHandler. The session id is
+    /// added by the SDK. Returns the runtime's result ({"success": bool}).
+    nlohmann::json configurePermissions(const nlohmann::json& params);
+
     /// Subscribe to all events from this session.
     /// @return An ID that can be passed to off() to unsubscribe.
     uint64_t on(SessionEventHandler handler);
@@ -98,7 +119,8 @@ public:
 
     // -- Internal methods called by CopilotClient --
 
-    /// @internal Dispatch an event to all registered handlers.
+    /// @internal Dispatch an event to all registered handlers. Broadcast request events
+    /// (`external_tool.requested`, `permission.requested`, ...) are answered first.
     void dispatchEvent(const SessionEvent& event);
 
     /// @internal Register tools for this session.
@@ -110,7 +132,8 @@ public:
     /// @internal Register a permission handler.
     void registerPermissionHandler(PermissionHandler handler);
 
-    /// @internal Handle a permission request from the CLI.
+    /// @internal Runs the permission handler and returns its raw result (the SDK answers
+    /// `permission.requested` events itself; this helper is kept for compatibility).
     PermissionRequestResult handlePermissionRequest(const PermissionRequest& request);
 
     /// @internal Register a user input handler.
@@ -144,13 +167,51 @@ public:
     /// @internal Hand a stored memory to the callback; returns false when none is registered.
     bool handleMemoryStore(const StoredMemory& memory);
 
+    /// @internal Register the elicitation handler (`elicitation.requested`).
+    void registerElicitationHandler(ElicitationHandler handler);
+
+    /// @internal Register slash command handlers (`command.execute`).
+    void registerCommands(const std::vector<CommandDefinition>& commands);
+
+    /// @internal Register the MCP OAuth handler (`mcp.oauth_required`).
+    void registerMcpAuthHandler(McpAuthHandler handler);
+
+    /// @internal Register the host policy pre-check handler (`hostPolicy.preCheck`).
+    void registerHostPolicyPreCheckHandler(HostPolicyPreCheckHandler handler);
+
+    /// @internal The host policy pre-check handler, or nullptr when none is registered.
+    HostPolicyPreCheckHandler getHostPolicyPreCheckHandler() const;
+
 private:
     friend class CopilotClient;
 
-    CopilotSession(const std::string& sessionId, JsonRpcClient* client, const std::string& workspacePath);
+    // Tracks one in-flight external tool request (see handleBroadcastEvent()).
+    struct PendingExternalTool {
+        std::atomic<bool> cancelled{false};
+    };
 
-    JsonRpcClient* client_;
+    CopilotSession(const std::string& sessionId, std::shared_ptr<JsonRpcClient> client,
+                   const std::string& workspacePath);
+
+    // Answers broadcast request events (tools, permissions, elicitation, commands,
+    // MCP OAuth) on handler threads; called first by dispatchEvent().
+    void handleBroadcastEvent(const SessionEvent& event);
+    void executeToolAndRespond(ToolHandler handler, ToolInvocation invocation,
+                               std::shared_ptr<PendingExternalTool> pending);
+    bool claimExternalTool(const std::string& requestId, const std::shared_ptr<PendingExternalTool>& pending);
+    void forgetExternalTool(const std::string& requestId, const std::shared_ptr<PendingExternalTool>& pending);
+    void executePermissionAndRespond(PermissionHandler handler, std::string requestId, PermissionRequest request);
+    void executeElicitationAndRespond(ElicitationHandler handler, ElicitationContext context);
+    void executeCommandAndRespond(std::string requestId, CommandContext context);
+    void executeMcpAuthAndRespond(McpAuthHandler handler, std::string requestId);
+    void sendToolProgress(const std::string& requestId, const std::string& message);
+    // Marks the session disconnected: broadcast events are ignored and late answers dropped.
+    void markDisconnected();
+    bool isDisconnected() const { return disconnected_.load(); }
+
+    std::shared_ptr<JsonRpcClient> client_;
     std::string workspacePath_;
+    std::atomic<bool> disconnected_{false};
 
     // Event handlers
     struct HandlerEntry {
@@ -189,6 +250,17 @@ private:
     // Memory store callback
     mutable std::mutex memoryStoreMutex_;
     MemoryStoreHandler memoryStoreHandler_;
+
+    // In-flight external tool requests keyed by requestId
+    std::mutex pendingToolsMutex_;
+    std::map<std::string, std::shared_ptr<PendingExternalTool>> pendingExternalTools_;
+
+    // Elicitation, slash command, MCP OAuth and host policy pre-check handlers
+    mutable std::mutex interactionMutex_;
+    ElicitationHandler elicitationHandler_;
+    std::map<std::string, CommandHandler> commandHandlers_;
+    McpAuthHandler mcpAuthHandler_;
+    HostPolicyPreCheckHandler hostPolicyPreCheckHandler_;
 
     // Invoked once after a successful destroy() (e.g. to drop a GitHub token
     // provider registration). Guarded by handlerMutex_.

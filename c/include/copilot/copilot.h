@@ -100,12 +100,16 @@ typedef enum {
 
 /**
  * Tool invocation context passed to tool handlers.
+ * The invocation and its strings are owned by the SDK and valid only until the
+ * handler returns.
  */
 typedef struct {
     const char *session_id;
     const char *tool_call_id;
     const char *tool_name;
     const char *arguments_json;  /**< JSON string of the arguments */
+    const char *request_id;      /**< The runtime's pending request id for this call (requestId) */
+    copilot_session_t *session;  /**< The session running the call (used by copilot_tool_invocation_report_progress()) */
 } copilot_tool_invocation_t;
 
 /**
@@ -121,7 +125,9 @@ typedef struct {
 } copilot_tool_result_t;
 
 /**
- * Tool handler function pointer.
+ * Tool handler function pointer. Handlers run on an SDK thread (not the transport
+ * reader), so they may block and may call other SDK functions. Returning an error code
+ * answers the call with an error (the result's error text, when set).
  *
  * @param invocation  The tool invocation context.
  * @param user_data   User-provided context pointer from copilot_tool_t.
@@ -146,6 +152,21 @@ typedef struct {
     void *user_data;                 /**< Passed to handler on invocation */
     bool idempotent;                 /**< Safe to retry: repeated calls with the same arguments have no extra effect (idempotent) */
 } copilot_tool_t;
+
+/**
+ * Reports progress for a running tool call (session.tools.reportProgress). Experimental.
+ * The runtime publishes each message verbatim as a "tool.execution_progress" event
+ * (data.toolCallId, data.progressMessage).
+ *
+ * Best-effort: it returns without waiting for the runtime, every failure (including
+ * runtimes without the method) is ignored and never fails the tool call, and it does
+ * nothing once the handler has returned, after the session or client disconnects, or
+ * for an invocation the SDK did not create. Call it from the handler (or from a thread
+ * the handler waits for): like every callback argument, the invocation is valid only
+ * until the handler returns.
+ */
+void copilot_tool_invocation_report_progress(const copilot_tool_invocation_t *invocation,
+                                             const char *message);
 
 /* ============================================================================
  * Session event types
@@ -180,6 +201,11 @@ typedef struct {
     const char *tool_name;         /**< For tool.executing/tool.executed: tool name */
     const char *tool_call_id;      /**< For tool events: tool call ID */
     const copilot_shell_output_data_t *shell_output; /**< For tool.shell_output: parsed data, else NULL */
+    /** When the event originally happened (occurredAt, ISO 8601), or NULL. For copies
+     *  recorded later, such as a sub-agent event forwarded to its parent, the envelope
+     *  timestamp is when the copy was recorded and occurred_at when the event happened. */
+    const char *occurred_at;
+    const char *agent_id;          /**< Sub-agent that produced the event (agentId), or NULL for the main agent */
 } copilot_session_event_t;
 
 /**
@@ -198,25 +224,42 @@ typedef void (*copilot_session_event_handler_fn)(
  * ============================================================================ */
 
 typedef struct {
-    const char *kind;          /**< "shell", "write", "mcp", "read", "url" */
+    const char *kind;          /**< "custom-tool", "shell", "write", "mcp", "read", "url", ... */
     const char *tool_call_id;  /**< Optional */
     const char *raw_json;      /**< Full permission request JSON */
+    const char *request_id;    /**< Pending request id from permission.requested (answered by the SDK), or NULL */
+    const char *prompt_request_json; /**< The user-facing gate (promptRequest) as JSON, or NULL */
 } copilot_permission_request_t;
 
+/**
+ * Permission decisions. Protocol 4 answers permission.requested with APPROVE_ONCE,
+ * APPROVE_FOR_SESSION, APPROVE_FOR_LOCATION, REJECT or USER_NOT_AVAILABLE; NO_RESULT
+ * leaves the request unanswered. The legacy values stay accepted as aliases:
+ * APPROVED is sent as "approve-once" and every DENIED_* value as "reject".
+ */
 typedef enum {
-    COPILOT_PERMISSION_APPROVED = 0,
-    COPILOT_PERMISSION_DENIED_BY_RULES,
-    COPILOT_PERMISSION_DENIED_NO_RULE,
-    COPILOT_PERMISSION_DENIED_BY_USER,
+    COPILOT_PERMISSION_APPROVED = 0,          /**< Legacy alias of COPILOT_PERMISSION_APPROVE_ONCE */
+    COPILOT_PERMISSION_DENIED_BY_RULES,       /**< Legacy alias of COPILOT_PERMISSION_REJECT */
+    COPILOT_PERMISSION_DENIED_NO_RULE,        /**< Legacy alias of COPILOT_PERMISSION_REJECT */
+    COPILOT_PERMISSION_DENIED_BY_USER,        /**< Legacy alias of COPILOT_PERMISSION_REJECT */
+    COPILOT_PERMISSION_APPROVE_ONCE,          /**< "approve-once" */
+    COPILOT_PERMISSION_APPROVE_FOR_SESSION,   /**< "approve-for-session" */
+    COPILOT_PERMISSION_APPROVE_FOR_LOCATION,  /**< "approve-for-location" */
+    COPILOT_PERMISSION_REJECT,                /**< "reject" (optionally with feedback) */
+    COPILOT_PERMISSION_USER_NOT_AVAILABLE,    /**< "user-not-available" */
+    COPILOT_PERMISSION_NO_RESULT,             /**< Do not answer (another client owns the decision) */
 } copilot_permission_kind_t;
 
 typedef struct {
     copilot_permission_kind_t kind;
     const char *decision_context_json; /**< Opaque decision context (decisionContext) echoed on the reply as JSON, or NULL */
+    const char *feedback;              /**< Feedback sent with a reject decision, or NULL */
 } copilot_permission_result_t;
 
 /**
- * Permission handler callback.
+ * Permission handler callback. Runs on an SDK thread (not the transport reader), so it
+ * may block and may call other SDK functions. Returning an error code answers
+ * "user-not-available".
  */
 typedef copilot_error_t (*copilot_permission_handler_fn)(
     const copilot_permission_request_t *request,
@@ -436,8 +479,8 @@ typedef struct {
 } copilot_provider_token_args_t;
 
 /**
- * Handler invoked when an MCP server requests an OAuth host token.
- * Returns a newly-allocated token string (caller frees), or NULL.
+ * Handler invoked when an MCP server requests an OAuth host token (mcp.oauth_required).
+ * Returns a newly-allocated token string (the SDK frees it), or NULL to cancel.
  */
 typedef char * (*copilot_mcp_auth_handler_fn)(
     const copilot_provider_token_args_t *args,
@@ -527,6 +570,13 @@ typedef struct {
     const char *url;               /**< Server URL (NULL for stdio) */
     const char **headers_keys;     /**< NULL-terminated array of header keys, or NULL */
     const char **headers_values;   /**< Parallel array of header values, or NULL */
+
+    /** Whether this server's tools may be deferred behind tool search (deferTools):
+     *  COPILOT_TOOL_DEFER_AUTO lets the runtime defer them, COPILOT_TOOL_DEFER_NEVER keeps
+     *  them in the model's initial tool list even when tool search is enabled, NULL uses
+     *  the runtime default. */
+    const char *defer_tools;
+    const char *name;              /**< Server name (key under mcp.servers); required in copilot_session_config_t.mcp_servers */
 } copilot_mcp_server_config_t;
 
 /* ============================================================================
@@ -595,7 +645,8 @@ typedef struct {
     const char *args;           /**< Raw argument string after the command name */
 } copilot_command_context_t;
 
-/** Handler invoked when a registered slash-command is executed. */
+/** Handler invoked when a registered slash-command is executed (command.execute). Runs on
+ *  an SDK thread; the SDK then answers session.commands.handlePendingCommand. */
 typedef void (*copilot_command_handler_fn)(
     const copilot_command_context_t *context,
     void *user_data
@@ -621,15 +672,21 @@ typedef struct {
     const char *mode;               /**< Elicitation mode, or NULL */
     const char *elicitation_source;  /**< Source that initiated the request, or NULL */
     const char *url;                /**< Optional URL for context, or NULL */
+    const char *request_id;         /**< Pending request id from elicitation.requested (answered by the SDK) */
+    const char *meta_json;          /**< The request's opaque _meta object as JSON, or NULL */
 } copilot_elicitation_context_t;
 
-/** Result returned from an elicitation handler. */
+/** Result returned from an elicitation handler. The strings must stay valid until the
+ *  handler returns to the SDK (static strings are fine). A NULL or empty action answers
+ *  "cancel". */
 typedef struct {
     const char *action;     /**< "accept", "decline", or "cancel" */
     const char *content_json;  /**< JSON string of form values (NULL when not accept) */
+    const char *meta_json;  /**< Opaque _meta object returned to the runtime as JSON, or NULL */
 } copilot_elicitation_result_t;
 
-/** Handler for elicitation requests from the server. */
+/** Handler for elicitation requests (elicitation.requested). Runs on an SDK thread, not
+ *  the transport reader, so it may block while asking the user. */
 typedef copilot_elicitation_result_t (*copilot_elicitation_handler_fn)(
     const copilot_elicitation_context_t *context,
     void *user_data
@@ -1013,11 +1070,90 @@ typedef struct {
 } copilot_permissions_extension_approvals_revoke_result_t;
 
 /* ============================================================================
+ * v3.2.0 feature types (parity with @github/copilot-sdk 2.0.3-preview.5)
+ * ============================================================================ */
+
+/** Extension discovery sources (extensionSources). Only the members whose has_* flag is
+ *  set are sent; for example plugins = false excludes plugin extension processes. */
+typedef struct {
+    bool user;
+    bool has_user;
+    bool project;
+    bool has_project;
+    bool plugins;
+    bool has_plugins;
+} copilot_extension_sources_t;
+
+/** Host policy pre-check decisions. */
+typedef enum {
+    COPILOT_HOST_POLICY_DEFER = 0,   /**< "defer": hand the request to the normal Assisted Permissions flow */
+    COPILOT_HOST_POLICY_APPROVE,     /**< "approve": the request proceeds without prompting */
+} copilot_host_policy_decision_t;
+
+/** A non-prompting host policy decision requested by the runtime (hostPolicy.preCheck).
+ *  Strings are owned by the SDK and valid only during the callback. */
+typedef struct {
+    const char *session_id;
+    const char *request_id;
+    const char *permission_request_json;  /**< Same shape as permission.requested permissionRequest */
+    const char *prompt_request_json;      /**< Same shape as permission.requested promptRequest */
+    const char *agent_mode;               /**< Agent mode of the request, or NULL */
+    int64_t policy_revision;              /**< Live revision whose decision the runtime accepts */
+} copilot_host_policy_pre_check_request_t;
+
+/** Host policy decision and the policy revision used to make it. */
+typedef struct {
+    copilot_host_policy_decision_t decision;
+    int64_t policy_revision;
+} copilot_host_policy_pre_check_result_t;
+
+/**
+ * Decides a host policy pre-check. It runs on the transport reader thread and must decide
+ * without prompting or side effects (do not call SDK functions from it). The result is
+ * prefilled with COPILOT_HOST_POLICY_DEFER and the request's revision. Returning an error
+ * code answers the runtime with a JSON-RPC error.
+ */
+typedef copilot_error_t (*copilot_host_policy_pre_check_fn)(
+    const copilot_host_policy_pre_check_request_t *request,
+    void *user_data,
+    copilot_host_policy_pre_check_result_t *out_result
+);
+
+/**
+ * Client-side host policy pre-check option (experimental). Never sent in the
+ * session.create / session.resume payload: after the session is created or resumed the
+ * SDK checks session.permissions.getCapabilities and, only when the runtime reports
+ * hostPolicyPreCheck = true, declares it with session.permissions.configure. Re-supply it
+ * on resume; unsupported and remote runtimes ignore it.
+ */
+typedef struct {
+    int64_t policy_revision;                   /**< Host policy revision (0 to 2^53-1) */
+    copilot_host_policy_pre_check_fn on_request; /**< Called for each hostPolicy.preCheck of the session */
+    void *user_data;                           /**< Passed to on_request */
+} copilot_host_policy_pre_check_options_t;
+
+/** Permission capabilities of a session (session.permissions.getCapabilities). */
+typedef struct {
+    bool assisted_approval;
+    bool bypass_permissions;
+    bool host_policy_pre_check;      /**< Whether the session supports hostPolicy.preCheck */
+    bool has_host_policy_pre_check;  /**< Whether the runtime reported host_policy_pre_check */
+} copilot_permissions_capabilities_t;
+
+/** Options of the runtime command catalog (commands.list, RuntimeCommandCatalogRequest). */
+typedef struct {
+    bool include_unavailable;        /**< Include commands unavailable before session creation (includeUnavailable) */
+    bool has_include_unavailable;
+    bool forge_agent_enabled;        /**< Show Forge chronicle choices (forgeAgentEnabled, metadata only) */
+    bool has_forge_agent_enabled;
+} copilot_runtime_command_catalog_request_t;
+
+/* ============================================================================
  * Client options
  * ============================================================================ */
 
 typedef struct {
-    const char *cli_path;      /**< Path to CLI executable (NULL = use "copilot") */
+    const char *cli_path;      /**< Path to CLI executable (NULL = $COPILOT_CLI_PATH when set, else "copilot") */
     const char *cwd;           /**< Working directory for CLI process (NULL = inherit) */
     const char *log_level;     /**< "none","error","warning","info","debug","all" (default: "info") */
     bool use_stdio;            /**< Use stdio transport (default: true) */
@@ -1190,6 +1326,17 @@ typedef struct {
     void *shell_authentication_user_data;   /**< User data passed to on_shell_authentication_request */
     copilot_memory_store_handler_fn on_memory_store; /**< Memory store callback (memoryStore.store), or NULL */
     void *memory_store_user_data;           /**< User data passed to on_memory_store */
+
+    /* --- v3.2.0 session options (parity with @github/copilot-sdk 2.0.3-preview.5) --- */
+    const copilot_mcp_server_config_t *mcp_servers; /**< MCP servers (mcp.servers), each keyed by its name field, or NULL */
+    size_t mcp_servers_count;               /**< Number of entries in mcp_servers */
+    const copilot_extension_sources_t *extension_sources; /**< Extension discovery sources (extensionSources), or NULL */
+    /** Standalone extension.mjs/.cjs/.js modules trusted by the host (extensionPaths),
+     *  NULL-terminated. Sent whenever non-NULL, including an empty list ({NULL}), which on
+     *  resume removes previously supplied entries. Relative paths resolve against the
+     *  session working directory. */
+    const char **extension_paths;
+    const copilot_host_policy_pre_check_options_t *host_policy_pre_check; /**< Host policy pre-check (experimental), or NULL */
 } copilot_session_config_t;
 
 /**
@@ -1390,7 +1537,8 @@ copilot_error_t copilot_client_list_sessions(
 );
 
 /**
- * Deletes a session from the server.
+ * Deletes a session from the server. A local session with that ID stops receiving events
+ * and its running handlers no longer answer; free its handle with copilot_session_free().
  *
  * @param client      The client.
  * @param session_id  The session ID to delete.
@@ -1799,8 +1947,9 @@ void copilot_session_off(copilot_session_t *session, int handler_id);
 copilot_error_t copilot_session_destroy(copilot_session_t *session);
 
 /**
- * Frees all memory associated with a session handle.
- * Call copilot_session_destroy() first to release server-side resources.
+ * Frees a session handle. Call copilot_session_destroy() first to release server-side
+ * resources. Handlers still running on SDK threads keep the memory alive until they
+ * return; their late answers are dropped.
  */
 void copilot_session_free(copilot_session_t *session);
 
@@ -1883,6 +2032,68 @@ copilot_error_t copilot_session_set_permission_mode(
  * Frees the strings owned by a permission mode result and zeroes it.
  */
 void copilot_permission_mode_result_free(copilot_permission_mode_result_t *result);
+
+/* ============================================================================
+ * v3.2.0 API (experimental; parity with @github/copilot-sdk 2.0.3-preview.5)
+ * ============================================================================ */
+
+/**
+ * Returns the session's permission capabilities (session.permissions.getCapabilities).
+ *
+ * @param session  The session.
+ * @param out      Output: the capabilities.
+ * @return COPILOT_OK on success.
+ */
+copilot_error_t copilot_session_get_permission_capabilities(
+    copilot_session_t *session,
+    copilot_permissions_capabilities_t *out
+);
+
+/**
+ * Applies a permission policy patch (session.permissions.configure). params_json is a
+ * PermissionsConfigureParams object whose members are all optional, for example
+ * {"hostPolicyPreCheck":{"enabled":true,"policyRevision":1}},
+ * approveAllToolPermissionRequests, approveAllReadPermissionRequests,
+ * assistedApprovalInstructions or hostPolicyPermissionHandler. The SDK adds sessionId.
+ *
+ * @param session      The session.
+ * @param params_json  The patch as a JSON object (NULL or "{}" for none).
+ * @param out_json     Output: the result ({"success": bool}) (caller must free), or NULL to ignore.
+ * @return COPILOT_OK on success, COPILOT_ERROR_JSON_PARSE when params_json is not an object.
+ */
+copilot_error_t copilot_session_configure_permissions(
+    copilot_session_t *session,
+    const char *params_json,
+    char **out_json
+);
+
+/**
+ * Lists the runtime command catalog (commands.list). Not the session-scoped
+ * session.commands.list.
+ *
+ * @param client    The client.
+ * @param request   Catalog options (includeUnavailable, forgeAgentEnabled), or NULL for none.
+ * @param out_json  Output: the CommandList {"commands":[SlashCommandInfo, ...]} (caller must free).
+ * @return COPILOT_OK on success.
+ */
+copilot_error_t copilot_client_list_commands(
+    copilot_client_t *client,
+    const copilot_runtime_command_catalog_request_t *request,
+    char **out_json
+);
+
+/**
+ * Returns the runtime-owned instructions for an agent that consolidates a session context
+ * board (contextBoard.getConsolidationPrompt).
+ *
+ * @param client      The client.
+ * @param out_prompt  Output: the prompt (caller must free).
+ * @return COPILOT_OK on success.
+ */
+copilot_error_t copilot_client_get_context_board_consolidation_prompt(
+    copilot_client_t *client,
+    char **out_prompt
+);
 
 #ifdef __cplusplus
 }

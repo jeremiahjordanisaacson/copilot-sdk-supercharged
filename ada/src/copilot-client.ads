@@ -179,6 +179,21 @@ package Copilot.Client is
    function Last_Policy_Helper_Failure
      (Self : Copilot_Client) return Policy_Helper_Failure;
 
+   --  Runtime command catalog (commands.list, experimental): the runtime's
+   --  built-in, skill-backed and client-owned slash commands.  Set
+   --  Options.Include_Unavailable to Yes to also list commands that are not
+   --  available now.  Not the session-scoped session.commands.list.
+   function List_Commands
+     (Self    : in out Copilot_Client;
+      Options : Command_Catalog_Options := (others => Unset))
+      return Slash_Command_List;
+
+   --  The runtime-owned instructions for an agent that consolidates a
+   --  session context board (contextBoard.getConsolidationPrompt,
+   --  experimental).
+   function Get_Context_Board_Consolidation_Prompt
+     (Self : in out Copilot_Client) return String;
+
 private
 
    type Copilot_Client is tagged record

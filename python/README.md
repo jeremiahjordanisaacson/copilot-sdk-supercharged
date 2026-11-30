@@ -1961,6 +1961,108 @@ record; it rejects torn tails.
 
 To let a specific custom tool bypass the permission prompt entirely, set `skip_permission=True` on the tool definition. See [Skipping Permission Prompts](#skipping-permission-prompts) under Tools.
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Long-running tools can report progress, MCP servers can stay out of tool-search deferral, and hosts can choose where a session discovers extensions. Older runtimes reject the new RPCs in this section as unknown methods and may ignore the new session options.
+
+### Tool Progress (experimental)
+
+A tool handler can report progress for the running call with `await invocation.report_progress(message)`. The runtime emits a `tool.execution_progress` session event with the call's `tool_call_id` and the message verbatim. Reporting is best-effort: a delivery failure never fails the tool call, and calls after the handler finishes do nothing.
+
+```python
+from pydantic import BaseModel
+from copilot import ToolInvocation, define_tool
+from copilot.session_events import ToolExecutionProgressData
+
+
+class BuildParams(BaseModel):
+    target: str
+
+
+@define_tool(description="Build the project and report each stage")
+async def build_project(params: BuildParams, invocation: ToolInvocation) -> str:
+    await invocation.report_progress(f"Restoring packages for {params.target}")
+    await restore_packages(params.target)
+    await invocation.report_progress("Compiling")
+    return await compile_target(params.target)
+
+
+def on_event(event):
+    match event.data:
+        case ToolExecutionProgressData() as data:
+            print(f"[{data.tool_call_id}] {data.progress_message}")
+
+
+session.on(on_event)
+```
+
+Synchronous handlers run on the client's event loop, so their reports cannot be sent until they return: make a handler that reports progress `async` and offload blocking work, for example with `asyncio.to_thread`. Hosts that resolve declaration-only tools themselves can call `session.rpc.tools.report_progress(ToolsReportProgressRequest(request_id=..., message=...))` (from `copilot.rpc`) with the `request_id` of the `external_tool.requested` event.
+
+### MCP Tool Deferral
+
+Set `defer_tools` on a local/stdio or remote http/sse MCP server config; the SDK sends it as `deferTools`. `"never"` keeps the server's tools in the model's initial tool list even when tool search is enabled; `"auto"` lets the runtime defer them behind tool search. Leave it unset to use the runtime default.
+
+```python
+session = await client.create_session(
+    model="gpt-5",
+    tools={"search": {"enabled": True}},
+    mcp={
+        "servers": {
+            "github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/", "defer_tools": "never"},
+            "docs": {"command": "node", "args": ["docs-server.js"], "defer_tools": "auto"},
+        }
+    },
+)
+```
+
+### Extension Sources and Paths
+
+`create_session` and `resume_session` accept `extension_sources` and `extension_paths`. Neither enables extensions or grants trust, so keep your existing extension enablement. Both require a supporting runtime: pin one before relying on an exclusion.
+
+```python
+from copilot import ExtensionSources
+
+sources: ExtensionSources = {"plugins": False}
+paths = ["./extensions/audit/extension.mjs"]
+session = await client.create_session(model="gpt-5", extension_sources=sources, extension_paths=paths)
+# Re-supply both options on resume.
+await client.resume_session(session.session_id, extension_sources=sources, extension_paths=paths)
+```
+
+- `extension_sources` takes optional `user`, `project`, and `plugins` booleans. `False` excludes a source: `"plugins": False` excludes plugin extension processes without disabling independently eligible plugin servers, hooks, skills, agents, or instructions. Omission or `{}` preserves the existing source behavior. A warm resume cannot change source overrides (omitting them counts as a change); on a cold resume, omission restores the defaults.
+- `extension_paths` lists standalone `extension.mjs`, `extension.cjs`, or `extension.js` modules supplied and trusted by the host. Relative entries resolve against the session working directory. The SDK sends the list whenever it is not `None`; on resume, omission or `[]` removes the previous explicit entries.
+
+### Command Catalog and Context Board Prompt (experimental)
+
+These server-scoped RPCs need no session. `commands.list` returns the runtime's built-in slash commands, and `include_unavailable=True` adds the commands that need session state, authentication, or a synced session, with their argument grammar. `context_board.get_consolidation_prompt` returns the runtime-owned instructions for an agent that consolidates a session context board, so hosts don't copy runtime instructions.
+
+```python
+from copilot.rpc import RuntimeCommandCatalogRequest
+
+catalog = await client.rpc.commands.list(RuntimeCommandCatalogRequest(include_unavailable=True))
+for command in catalog.commands:
+    print(f"/{command.name} [{command.kind.value}] {command.description}")
+
+# Give this prompt to the consolidation agent your host launches.
+board = await client.rpc.context_board.get_consolidation_prompt()
+print(board.prompt)
+```
+
+Each `SlashCommandInfo` has `name`, `description`, `kind` (`SlashCommandKind.BUILTIN`, `SKILL`, or `CLIENT`), and `allow_during_agent_execution`, plus optional fields such as `aliases`, `input`, and `display_name`. `RuntimeCommandCatalogRequest(forge_agent_enabled=True)` shows Forge chronicle choices and affects metadata only; presentation flags never grant execution permissions. Call `list()` without a request for the default catalog.
+
+### Event `occurred_at`
+
+`SessionEvent.occurred_at` is an optional `datetime` parsed from the envelope's `occurredAt`. It appears on copies of events recorded later, such as a sub-agent's event forwarded to its parent: `timestamp` is when the copy was recorded and `occurred_at` is when the event happened.
+
+```python
+def log_event_time(event):
+    happened_at = event.occurred_at or event.timestamp
+    print(f"{event.type.value} happened at {happened_at.isoformat()}")
+
+
+session.on(log_event_time)
+```
+
 ## MCP Secret Store and Plugin Extension Approvals
 
 Hosts that manage MCP credentials or plugin extensions can call these server-scoped RPCs on the client. They are experimental and need Copilot CLI 1.0.116 or newer; older runtimes reject them as unknown methods.
@@ -2393,12 +2495,12 @@ Install [uv](https://docs.astral.sh/uv/) and a supported [Node.js version](../no
 
 ```bash
 cd nodejs
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash
 cd test/harness
-npm ci
+npm install --ignore-scripts
 ```
 
 ```bash

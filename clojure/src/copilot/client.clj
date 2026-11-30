@@ -100,51 +100,34 @@
     (.start pb)))
 
 ;; ============================================================================
-;; Tool result normalisation
-;; ============================================================================
-
-(defn- tool-result-object?
-  "Check if a value looks like a ToolResultObject (duck-type check)."
-  [v]
-  (and (map? v)
-       (contains? v :textResultForLlm)
-       (string? (:textResultForLlm v))
-       (contains? v :resultType)))
-
-(defn- normalize-tool-result
-  "Normalize any value to a ToolResultObject map."
-  [result]
-  (cond
-    (nil? result)
-    {:textResultForLlm "Tool returned no result"
-     :resultType       "failure"
-     :error            "tool returned no result"
-     :toolTelemetry    {}}
-
-    (tool-result-object? result)
-    result
-
-    (string? result)
-    {:textResultForLlm result
-     :resultType       "success"
-     :toolTelemetry    {}}
-
-    :else
-    {:textResultForLlm (pr-str result)
-     :resultType       "success"
-     :toolTelemetry    {}}))
-
-;; ============================================================================
 ;; CopilotClient
 ;; ============================================================================
 
 (defn- tool-definition
-  "Wire definition of a tool map (the handler stays local)."
+  "Wire definition of a tool map (the handler stays local).  hasHandler tells
+  the runtime whether this client answers the tool's external_tool.requested
+  events."
   [t]
   (cond-> {:name        (:name t)
            :description (:description t)
-           :parameters  (:parameters t)}
+           :parameters  (:parameters t)
+           :hasHandler  (some? (:handler t))}
     (some? (:idempotent t)) (assoc :idempotent (:idempotent t))))
+
+(defn- command-definition
+  "Wire definition of a slash command map (the handler stays local)."
+  [c]
+  {:name (:name c) :description (or (:description c) "")})
+
+(defn- extension-sources-wire
+  "The extensionSources object: only the :user, :project, and :plugins
+  flags that are set."
+  [sources]
+  (reduce (fn [m k]
+            (let [v (get sources k)]
+              (if (some? v) (assoc m k (boolean v)) m)))
+          {}
+          [:user :project :plugins]))
 
 (defn- capi-options
   "The flat `capi` object (grouped as github.capi): the :capi session option
@@ -183,7 +166,9 @@
                 auth-client-id-metadata-url agent-directories hook-directories
                 trust-working-directory allow-transcript-recovery
                 image-generation autopilot providers models default-provider
-                capi on-shell-authentication-request store-memory]} config
+                capi on-shell-authentication-request store-memory
+                commands on-elicitation-request extension-sources
+                extension-paths]} config
         capi-wire (capi-options capi enable-web-socket-responses)]
     (cond-> {}
       model               (assoc :model model)
@@ -196,6 +181,8 @@
       provider            (assoc :provider provider)
       on-permission-request   (assoc :requestPermission true)
       on-user-input-request   (assoc :requestUserInput true)
+      on-elicitation-request  (assoc :requestElicitation true)
+      (seq commands)          (assoc :commands (mapv command-definition commands))
       (and hooks (some some? (vals hooks))) (assoc :hooks true)
       working-directory   (assoc :workingDirectory working-directory)
       (some? streaming)   (assoc :streaming streaming)
@@ -244,7 +231,10 @@
       ;; An explicit nil is kept so that resume can clear the default provider.
       (contains? config :default-provider) (assoc :defaultProvider default-provider)
       on-shell-authentication-request (assoc :requestShellAuthentication true)
-      store-memory             (assoc :hasMemoryStore true))))
+      store-memory             (assoc :hasMemoryStore true)
+      ;; Root-level keys; an explicitly empty :extension-paths is sent.
+      (some? extension-sources) (assoc :extensionSources (extension-sources-wire extension-sources))
+      (some? extension-paths)   (assoc :extensionPaths (vec extension-paths)))))
 
 ;; ============================================================================
 ;; SDK protocol 4: grouped session payloads
@@ -558,7 +548,10 @@
              ;; registration-id -> :github-token-provider fn
              :token-providers (atom {})
              ;; [session-id request-id] -> promise of the shell auth reply
-             :shell-auth-requests (atom {})}))))
+             :shell-auth-requests (atom {})
+             ;; session-id -> {:handler f :policy-revision n} of a
+             ;; :host-policy-pre-check registered while its create/resume runs
+             :pending-host-policy-pre-checks (atom {})}))))
 
 ;; ============================================================================
 ;; Connection management
@@ -587,50 +580,9 @@
          ;; Unknown notification - ignore
          nil))))
 
-  ;; Tool call requests from server
-  (rpc/set-request-handler!
-   rpc-client "tool.call"
-   (fn [params]
-     (let [session-id  (:sessionId params)
-           tool-name   (:toolName params)
-           tool-call-id (:toolCallId params)
-           arguments   (:arguments params)
-           state       @client-atom
-           session-atom (get-in state [:sessions session-id])]
-       (if-not session-atom
-         {:result {:textResultForLlm (str "Unknown session " session-id)
-                   :resultType       "failure"
-                   :toolTelemetry    {}}}
-         (let [handler (session/get-tool-handler session-atom tool-name)]
-           (if-not handler
-             {:result {:textResultForLlm (str "Tool '" tool-name "' is not supported by this client instance.")
-                       :resultType       "failure"
-                       :error            (str "tool '" tool-name "' not supported")
-                       :toolTelemetry    {}}}
-             (try
-               (let [invocation (types/tool-invocation session-id tool-call-id tool-name arguments)
-                     result     (handler arguments invocation)]
-                 {:result (normalize-tool-result result)})
-               (catch Exception e
-                 {:result {:textResultForLlm "Invoking this tool produced an error. Detailed information is not available."
-                           :resultType       "failure"
-                           :error            (.getMessage e)
-                           :toolTelemetry    {}}}))))))))
-
-  ;; Permission requests from server
-  (rpc/set-request-handler!
-   rpc-client "permission.request"
-   (fn [params]
-     (let [session-id (:sessionId params)
-           state      @client-atom
-           session-atom (get-in state [:sessions session-id])]
-       (if-not session-atom
-         {:result {:kind "denied-no-approval-rule-and-could-not-request-from-user"}}
-         (try
-           (let [result (session/handle-permission-request! session-atom (:permissionRequest params))]
-             {:result result})
-           (catch Exception _
-             {:result {:kind "denied-no-approval-rule-and-could-not-request-from-user"}}))))))
+  ;; Custom tools, permission prompts, elicitation, slash commands, and MCP
+  ;; OAuth arrive as session.event broadcasts (see copilot.session), never as
+  ;; server-to-client requests.
 
   ;; User input requests from server
   (rpc/set-request-handler!
@@ -666,7 +618,7 @@
          (let [output (session/handle-hooks-invoke! session-atom hook-type input)]
            {:output output})))))
 
-  ;; Exit plan mode requests from server
+  ;; Exit plan mode requests from server (answered with ExitPlanModeResult)
   (rpc/set-request-handler!
    rpc-client "exitPlanMode.request"
    (fn [params]
@@ -674,11 +626,40 @@
            state      @client-atom
            session-atom (get-in state [:sessions session-id])]
        (if-not session-atom
-         {:result {:approved true}}
+         {:approved true}
          (try
-           {:result (session/handle-exit-plan-mode! session-atom params)}
+           (session/handle-exit-plan-mode! session-atom params)
            (catch Exception _
-             {:result {:approved true}}))))))
+             {:approved true}))))))
+
+  ;; Host policy pre-check requests (session option :host-policy-pre-check).
+  ;; A request for a session still being created or resumed is routed to
+  ;; the handler registered before session.create / session.resume.
+  (rpc/set-request-handler!
+   rpc-client "hostPolicy.preCheck"
+   (fn [params]
+     (let [session-id   (:sessionId params)
+           session-atom (get-in @client-atom [:sessions session-id])
+           resident     (some-> session-atom deref :host-policy-pre-check)
+           pending      (some-> (:pending-host-policy-pre-checks @client-atom)
+                                deref
+                                (get session-id))
+           ;; Until a resume settles, only requests for the revision it
+           ;; declares go to the resuming handler.
+           pending?     (and pending
+                             (or (nil? resident)
+                                 (= (:policyRevision params) (:policy-revision pending))))]
+       (cond
+         pending?
+         (types/host-policy-pre-check-result
+          ((:handler pending) (types/host-policy-pre-check-request params))
+          (:policyRevision params))
+
+         resident
+         (session/run-host-policy-pre-check! session-atom resident params)
+
+         :else
+         (throw (rpc/rpc-error -32600 "Host policy pre-check owner is unavailable"))))))
 
   ;; Session filesystem requests from server
   (doseq [[method-name fs-key args-fn]
@@ -817,11 +798,17 @@
     (rpc/start! client)
     (swap! client-atom assoc :rpc-client client :socket socket)))
 
+(def ^:private startup-timeout-ms
+  "Limit for the startup handshake (connect, ping).  On its first start the
+  CLI extracts its runtime package before it answers, which can take more
+  than the default 30 second request limit on slow disks."
+  120000)
+
 (defn- verify-protocol-version!
   "Verify that the server's protocol version matches the SDK's expected version."
   [client-atom]
   (let [rpc-client (:rpc-client @client-atom)
-        result     (rpc/request! rpc-client "ping" {:message "version-check"})
+        result     (rpc/request! rpc-client "ping" {:message "version-check"} startup-timeout-ms)
         server-version (:protocolVersion result)
         expected   (proto/get-sdk-protocol-version)]
     (when (nil? server-version)
@@ -857,7 +844,7 @@
   [client-atom]
   (when-let [info (client-info-wire (:client-info (:options @client-atom)))]
     (try
-      (rpc/request! (:rpc-client @client-atom) "connect" {:clientInfo info})
+      (rpc/request! (:rpc-client @client-atom) "connect" {:clientInfo info} startup-timeout-ms)
       (catch clojure.lang.ExceptionInfo e
         (let [{:keys [code message]} (ex-data e)]
           (when-not (or (= -32601 code)
@@ -924,10 +911,11 @@
           (throw e))))))
 
 (defn- release-client-callbacks!
-  "Forget registered token providers and cancel pending shell authentication
-  requests."
+  "Forget registered token providers and pending host policy pre-checks,
+  and cancel pending shell authentication requests."
   [state]
   (some-> (:token-providers state) (reset! {}))
+  (some-> (:pending-host-policy-pre-checks state) (reset! {}))
   (doseq [reply (some-> (:shell-auth-requests state) deref vals)]
     (deliver reply {:action "cancel"}))
   (some-> (:shell-auth-requests state) (reset! {})))
@@ -980,6 +968,8 @@
 (defn force-stop!
   "Forcefully stop the CLI server without graceful cleanup."
   [client-atom]
+  (doseq [session-atom (vals (:sessions @client-atom))]
+    (session/mark-disconnected! session-atom))
   (swap! client-atom assoc :sessions {})
   (release-client-callbacks! @client-atom)
   (when-let [rpc (:rpc-client @client-atom)]
@@ -1014,7 +1004,14 @@
   (when (and (= :empty (:mode @client-atom)) (nil? (:available-tools config)))
     (throw (ex-info (str "Client mode \"empty\" requires :available-tools on every "
                          "create-session! and resume-session! call")
-                    {:mode "empty"}))))
+                    {:mode "empty"})))
+  (when-let [{:keys [on-request policy-revision]} (:host-policy-pre-check config)]
+    (when-not (ifn? on-request)
+      (throw (ex-info ":host-policy-pre-check requires an :on-request fn"
+                      {:key :host-policy-pre-check})))
+    (when-not (and (integer? policy-revision) (<= 0 policy-revision 9007199254740991))
+      (throw (ex-info ":host-policy-pre-check :policy-revision must be an integer from 0 to 2^53-1"
+                      {:key :host-policy-pre-check :policy-revision policy-revision})))))
 
 (defn- register-token-provider!
   "Register the session's :github-token-provider and return its registration
@@ -1061,9 +1058,18 @@
         (throw e)))))
 
 (defn- register-session-callbacks!
-  "Install the v3 session callbacks (shell authentication, memory store) and
-  the cleanup that releases the token provider and the client's reference."
+  "Install the session callbacks (slash commands, elicitation, MCP OAuth,
+  host policy pre-check, shell authentication, memory store) and the cleanup
+  that releases the token provider and the client's reference."
   [client-atom sess session-id config registration-id]
+  (when-let [commands (seq (:commands config))]
+    (session/register-commands! sess commands))
+  (when-let [h (:on-elicitation-request config)]
+    (session/register-elicitation-handler! sess h))
+  (when-let [h (:on-mcp-auth-request config)]
+    (session/register-mcp-auth-handler! sess h))
+  (when-let [h (:on-request (:host-policy-pre-check config))]
+    (session/register-host-policy-pre-check! sess h))
   (when-let [h (:on-shell-authentication-request config)]
     (session/register-shell-authentication-handler! sess h))
   (when-let [f (:store-memory config)]
@@ -1078,6 +1084,53 @@
                 (dissoc sessions session-id)
                 sessions))))))
 
+(defn- register-pending-pre-check!
+  "Route hostPolicy.preCheck requests for `session-id` to the
+  :host-policy-pre-check handler while session.create / session.resume is in
+  flight.  Returns the registration (for `release-pending-pre-check!`), or
+  nil when there is no handler or the session id is not known yet."
+  [client-atom session-id config]
+  (let [{:keys [on-request policy-revision]} (:host-policy-pre-check config)]
+    (when (and session-id on-request)
+      (let [entry {:handler on-request :policy-revision policy-revision}]
+        (swap! (:pending-host-policy-pre-checks @client-atom) assoc session-id entry)
+        entry))))
+
+(defn- release-pending-pre-check!
+  [client-atom session-id entry]
+  (when entry
+    (swap! (:pending-host-policy-pre-checks @client-atom)
+           (fn [pending]
+             (if (identical? entry (get pending session-id))
+               (dissoc pending session-id)
+               pending)))))
+
+(defn- configure-host-policy-pre-check!
+  "Enable the host policy pre-check after create/resume when the option was
+  supplied: session.permissions.getCapabilities, then, only when it reports
+  hostPolicyPreCheck true, session.permissions.configure."
+  [sess config]
+  (when-let [{:keys [policy-revision]} (:host-policy-pre-check config)]
+    (when (true? (:hostPolicyPreCheck (session/get-permission-capabilities! sess)))
+      (session/configure-permissions! sess {:hostPolicyPreCheck {:enabled        true
+                                                                 :policyRevision policy-revision}}))))
+
+(defn- finish-session-open!
+  "Steps that follow a successful create/resume: the host policy pre-check
+  configuration and, with :on-mcp-auth-request, the interest in
+  mcp.oauth_required events (without it the runtime does not delegate MCP
+  OAuth to the client).  On failure the session is released locally and the
+  error propagates."
+  [client-atom sess config]
+  (try
+    (configure-host-policy-pre-check! sess config)
+    (when (:on-mcp-auth-request config)
+      (rpc/request! (:rpc-client @client-atom) "session.eventLog.registerInterest"
+                    {:sessionId (session/session-id sess) :eventType "mcp.oauth_required"}))
+    (catch Throwable e
+      (session/mark-disconnected! sess)
+      (throw e))))
+
 (defn create-session!
   "Create a new conversation session with the Copilot CLI.
 
@@ -1090,36 +1143,42 @@
     (validate-session-config! client-atom config)
     (let [rpc-client      (:rpc-client @client-atom)
           registration-id (register-token-provider! client-atom config)
-          response   (open-session! client-atom "session.create"
-                                    (make-session-create-params config)
-                                    false registration-id)
-          session-id (or (:sessionId response) (:session-id config))
-          workspace  (:workspacePath response)
-          sess       (session/create-session session-id rpc-client workspace)]
-      ;; Register tools
-      (when-let [tools (:tools config)]
-        (session/register-tools! sess tools))
-      ;; Register permission handler
-      (when-let [h (:on-permission-request config)]
-        (session/register-permission-handler! sess h))
-      ;; Register user input handler
-      (when-let [h (:on-user-input-request config)]
-        (session/register-user-input-handler! sess h))
-      ;; Register hooks
-      (when-let [h (:hooks config)]
-        (session/register-hooks! sess h))
-      ;; Register session filesystem handler if client has sessionFs configured
-      (when-let [fs-config (:session-fs (:options @client-atom))]
-        (when-let [create-handler (:create-session-fs-handler config)]
-          (session/register-session-fs-handler! sess (create-handler))))
-      ;; Register trace context provider
-      (when-let [p (:on-get-trace-context (:options @client-atom))]
-        (session/register-trace-context-provider! sess p))
-      ;; Shell authentication, memory store, and close-time cleanup
-      (register-session-callbacks! client-atom sess session-id config registration-id)
-      ;; Store session in client
-      (swap! client-atom assoc-in [:sessions session-id] sess)
-      sess)))
+          pre-check       (register-pending-pre-check! client-atom (:session-id config) config)]
+      (try
+        (let [response   (open-session! client-atom "session.create"
+                                        (make-session-create-params config)
+                                        false registration-id)
+              session-id (or (:sessionId response) (:session-id config))
+              workspace  (:workspacePath response)
+              sess       (session/create-session session-id rpc-client workspace)]
+          ;; Register tools
+          (when-let [tools (:tools config)]
+            (session/register-tools! sess tools))
+          ;; Register permission handler
+          (when-let [h (:on-permission-request config)]
+            (session/register-permission-handler! sess h))
+          ;; Register user input handler
+          (when-let [h (:on-user-input-request config)]
+            (session/register-user-input-handler! sess h))
+          ;; Register hooks
+          (when-let [h (:hooks config)]
+            (session/register-hooks! sess h))
+          ;; Register session filesystem handler if client has sessionFs configured
+          (when-let [fs-config (:session-fs (:options @client-atom))]
+            (when-let [create-handler (:create-session-fs-handler config)]
+              (session/register-session-fs-handler! sess (create-handler))))
+          ;; Register trace context provider
+          (when-let [p (:on-get-trace-context (:options @client-atom))]
+            (session/register-trace-context-provider! sess p))
+          ;; Commands, elicitation, MCP OAuth, host policy pre-check, shell
+          ;; authentication, memory store, and close-time cleanup
+          (register-session-callbacks! client-atom sess session-id config registration-id)
+          ;; Store session in client
+          (swap! client-atom assoc-in [:sessions session-id] sess)
+          (finish-session-open! client-atom sess config)
+          sess)
+        (finally
+          (release-pending-pre-check! client-atom (:session-id config) pre-check))))))
 
 (defn resume-session!
   "Resume an existing conversation session.
@@ -1134,32 +1193,38 @@
     (validate-session-config! client-atom config)
     (let [rpc-client      (:rpc-client @client-atom)
           registration-id (register-token-provider! client-atom config)
-          response   (open-session! client-atom "session.resume"
-                                    (-> (make-session-create-params config)
-                                        (assoc :sessionId session-id))
-                                    true registration-id)
-          resumed-id (or (:sessionId response) session-id)
-          workspace  (:workspacePath response)
-          sess       (session/create-session resumed-id rpc-client workspace)]
-      (when-let [tools (:tools config)]
-        (session/register-tools! sess tools))
-      (when-let [h (:on-permission-request config)]
-        (session/register-permission-handler! sess h))
-      (when-let [h (:on-user-input-request config)]
-        (session/register-user-input-handler! sess h))
-      (when-let [h (:hooks config)]
-        (session/register-hooks! sess h))
-      ;; Register session filesystem handler if client has sessionFs configured
-      (when-let [fs-config (:session-fs (:options @client-atom))]
-        (when-let [create-handler (:create-session-fs-handler config)]
-          (session/register-session-fs-handler! sess (create-handler))))
-      ;; Register trace context provider
-      (when-let [p (:on-get-trace-context (:options @client-atom))]
-        (session/register-trace-context-provider! sess p))
-      ;; Shell authentication, memory store, and close-time cleanup
-      (register-session-callbacks! client-atom sess resumed-id config registration-id)
-      (swap! client-atom assoc-in [:sessions resumed-id] sess)
-      sess)))
+          pre-check       (register-pending-pre-check! client-atom session-id config)]
+      (try
+        (let [response   (open-session! client-atom "session.resume"
+                                        (-> (make-session-create-params config)
+                                            (assoc :sessionId session-id))
+                                        true registration-id)
+              resumed-id (or (:sessionId response) session-id)
+              workspace  (:workspacePath response)
+              sess       (session/create-session resumed-id rpc-client workspace)]
+          (when-let [tools (:tools config)]
+            (session/register-tools! sess tools))
+          (when-let [h (:on-permission-request config)]
+            (session/register-permission-handler! sess h))
+          (when-let [h (:on-user-input-request config)]
+            (session/register-user-input-handler! sess h))
+          (when-let [h (:hooks config)]
+            (session/register-hooks! sess h))
+          ;; Register session filesystem handler if client has sessionFs configured
+          (when-let [fs-config (:session-fs (:options @client-atom))]
+            (when-let [create-handler (:create-session-fs-handler config)]
+              (session/register-session-fs-handler! sess (create-handler))))
+          ;; Register trace context provider
+          (when-let [p (:on-get-trace-context (:options @client-atom))]
+            (session/register-trace-context-provider! sess p))
+          ;; Commands, elicitation, MCP OAuth, host policy pre-check, shell
+          ;; authentication, memory store, and close-time cleanup
+          (register-session-callbacks! client-atom sess resumed-id config registration-id)
+          (swap! client-atom assoc-in [:sessions resumed-id] sess)
+          (finish-session-open! client-atom sess config)
+          sess)
+        (finally
+          (release-pending-pre-check! client-atom session-id pre-check))))))
 
 (defn clear-managed-settings-cache!
   "Clear the runtime's cached managed (enterprise) settings
@@ -1241,6 +1306,30 @@
                  (cond-> {:extensionName   extension-name
                           :installationKey installation-key}
                    session-id (assoc :sessionId session-id)))))
+
+(defn list-commands!
+  "List the runtime's slash command catalog (`commands.list`, experimental;
+  server scoped, not the session's `session.commands.list`).  Options:
+  :include-unavailable (also list commands that are unavailable before
+  session creation) and :forge-agent-enabled; each is sent only when set.  Returns the raw result
+  {:commands [{:name :description :kind :allowDuringAgentExecution ...}]}
+  (see `copilot.types/slash-command-info`).  Runtimes without the catalog
+  answer method-not-found."
+  [client-atom & {:keys [include-unavailable forge-agent-enabled]}]
+  (ensure-connected! client-atom)
+  (rpc/request! (:rpc-client @client-atom) "commands.list"
+                (cond-> {}
+                  (some? include-unavailable) (assoc :includeUnavailable (boolean include-unavailable))
+                  (some? forge-agent-enabled) (assoc :forgeAgentEnabled (boolean forge-agent-enabled)))))
+
+(defn get-context-board-consolidation-prompt!
+  "Get the runtime-owned instructions for an agent that consolidates a
+  session context board (`contextBoard.getConsolidationPrompt`,
+  experimental).  Returns the prompt string.  Runtimes without the method
+  answer method-not-found."
+  [client-atom]
+  (ensure-connected! client-atom)
+  (:prompt (rpc/request! (:rpc-client @client-atom) "contextBoard.getConsolidationPrompt" {})))
 
 (defn get-mode
   "Get the client mode: \"coding-agent\" or \"empty\"."

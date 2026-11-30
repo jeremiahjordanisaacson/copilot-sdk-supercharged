@@ -43,10 +43,10 @@ let () =
        { (Types.default_session_config ()) with
          model = Some model_id
        ; reasoning_effort = Some High
+       ; on_permission_request = Some Tools.approve_all
        }
      in
      let* session = Client.create_session ~config client in
-     Session.register_permission_handler session Tools.approve_all;
 
      Session.on session (fun event ->
        (match event.event_type with
@@ -63,6 +63,6 @@ let () =
      let msg = Types.make_message "What model are you running on?" in
      let* _response = Session.send_and_wait session msg in
 
-     let* () = Session.destroy session in
+     let* () = Client.disconnect_session client session in
      let* () = Client.stop client in
      Lwt.return_unit)

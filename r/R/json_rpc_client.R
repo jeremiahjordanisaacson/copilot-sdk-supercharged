@@ -54,6 +54,8 @@ JsonRpcClient <- R6::R6Class(
     initialize = function(process) {
       self$process <- process
       private$pending_requests <- new.env(parent = emptyenv())
+      private$responses <- new.env(parent = emptyenv())
+      private$no_wait_ids <- new.env(parent = emptyenv())
       private$notification_handler <- NULL
       private$request_handlers <- list()
       private$running <- FALSE
@@ -91,15 +93,31 @@ JsonRpcClient <- R6::R6Class(
 
       private$send_message(message)
 
-      # Blocking wait: poll stdout until we get the response for this request_id
+      # Blocking wait: poll stdout until we get the response for this request_id. Messages
+      # that arrive meanwhile are dispatched; a handler they run may issue its own request(),
+      # whose loop stashes any response it reads for another request (including this one).
+      key <- as.character(request_id)
       start_time <- proc.time()[["elapsed"]]
-      result <- NULL
-      error <- NULL
-      got_response <- FALSE
 
-      while (!got_response) {
+      repeat {
+        if (exists(key, envir = private$responses, inherits = FALSE)) {
+          msg <- get(key, envir = private$responses, inherits = FALSE)
+          rm(list = key, envir = private$responses)
+          if (!is.null(msg$error)) {
+            err <- msg$error
+            stop(json_rpc_error(
+              code = err$code %||% -1L,
+              message = err$message %||% "Unknown error",
+              data = err$data
+            ))
+          }
+          return(msg$result)
+        }
+
         elapsed <- proc.time()[["elapsed"]] - start_time
         if (elapsed > timeout) {
+          # Drop the response if it still arrives.
+          assign(key, TRUE, envir = private$no_wait_ids)
           stop(paste0("JSON-RPC request timed out after ", timeout, "s for method: ", method))
         }
 
@@ -112,25 +130,10 @@ JsonRpcClient <- R6::R6Class(
           next
         }
 
-        # Check if this is the response we're waiting for
-        if (!is.null(msg$id) && identical(msg$id, request_id)) {
-          if (!is.null(msg$error)) {
-            err <- msg$error
-            stop(json_rpc_error(
-              code = err$code %||% -1L,
-              message = err$message %||% "Unknown error",
-              data = err$data
-            ))
-          }
-          result <- msg$result
-          got_response <- TRUE
-        } else {
-          # It's a notification or request from server -- handle it
-          private$handle_incoming(msg)
-        }
+        # Responses (including this request's) are stashed; requests and notifications
+        # from the server are handled here.
+        private$handle_incoming(msg)
       }
-
-      result
     },
 
     #' @description Send a JSON-RPC notification (no response expected).
@@ -154,6 +157,7 @@ JsonRpcClient <- R6::R6Class(
     #' @return The request ID (invisibly).
     request_no_wait = function(method, params = list()) {
       request_id <- private$new_id()
+      assign(as.character(request_id), TRUE, envir = private$no_wait_ids)
       private$send_message(list(
         jsonrpc = "2.0",
         id = request_id,
@@ -195,6 +199,8 @@ JsonRpcClient <- R6::R6Class(
 
   private = list(
     pending_requests = NULL,
+    responses = NULL,
+    no_wait_ids = NULL,
     notification_handler = NULL,
     request_handlers = NULL,
     running = FALSE,
@@ -335,9 +341,16 @@ JsonRpcClient <- R6::R6Class(
         return(invisible(NULL))
       }
 
-      # Otherwise it might be a response to a pending request handled
-      # in the request() blocking loop -- this case should not normally
-      # reach here, but we'll ignore it gracefully.
+      # A response: drop it when nobody waits for it (request_no_wait), otherwise stash it for
+      # the request() loop that waits for it (possibly an outer one).
+      if (!is.null(msg$id)) {
+        key <- as.character(msg$id)
+        if (exists(key, envir = private$no_wait_ids, inherits = FALSE)) {
+          rm(list = key, envir = private$no_wait_ids)
+        } else {
+          assign(key, msg, envir = private$responses)
+        }
+      }
       invisible(NULL)
     },
 

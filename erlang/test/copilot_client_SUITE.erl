@@ -14,6 +14,10 @@
 -include_lib("common_test/include/ct.hrl").
 
 -define(PENDING_PERMISSION, <<"session.permissions.handlePendingPermissionRequest">>).
+-define(PENDING_TOOL_CALL, <<"session.tools.handlePendingToolCall">>).
+-define(PENDING_ELICITATION, <<"session.ui.handlePendingElicitation">>).
+-define(PENDING_COMMAND, <<"session.commands.handlePendingCommand">>).
+-define(PENDING_MCP_OAUTH, <<"session.mcp.oauth.handlePendingRequest">>).
 
 %% CT callbacks
 -export([
@@ -60,8 +64,22 @@
     test_permission_and_exit_plan_mode_wiring/1,
     test_permission_requested_event/1,
     test_permission_handler_outcomes/1,
+    test_permission_legacy_kinds/1,
+    test_external_tool_requested/1,
+    test_external_tool_errors_and_ownership/1,
+    test_external_tool_completed/1,
+    test_tool_progress/1,
+    test_elicitation_requested/1,
+    test_command_execute/1,
+    test_mcp_oauth_required/1,
+    test_event_envelope_occurred_at/1,
+    test_permission_wrappers/1,
+    test_session_params_v3_2/1,
+    test_host_policy_pre_check/1,
+    test_client_commands_list_and_context_board/1,
     test_jsonrpc_frame_parsing/1,
     test_jsonrpc_stdio_roundtrip/1,
+    test_jsonrpc_error_code/1,
     test_jsonrpc_cli_exit/1
 ]).
 
@@ -70,7 +88,8 @@
 %% ---------------------------------------------------------------------------
 
 all() ->
-    [{group, types}, {group, tools}, {group, client}, {group, session}, {group, jsonrpc}].
+    [{group, types}, {group, tools}, {group, client}, {group, session}, {group, events},
+     {group, jsonrpc}].
 
 groups() ->
     [
@@ -106,18 +125,34 @@ groups() ->
             test_client_state_disconnected,
             test_user_input_request_wiring,
             test_cli_launch,
-            test_permission_and_exit_plan_mode_wiring
+            test_permission_and_exit_plan_mode_wiring,
+            test_session_params_v3_2,
+            test_host_policy_pre_check,
+            test_client_commands_list_and_context_board
         ]},
         {session, [sequence], [
             test_session_subscribe_unsubscribe,
             test_session_elicitation_meta_passthrough,
             test_permission_requested_event,
-            test_permission_handler_outcomes
+            test_permission_handler_outcomes,
+            test_permission_legacy_kinds
+        ]},
+        {events, [sequence], [
+            test_external_tool_requested,
+            test_external_tool_errors_and_ownership,
+            test_external_tool_completed,
+            test_tool_progress,
+            test_elicitation_requested,
+            test_command_execute,
+            test_mcp_oauth_required,
+            test_event_envelope_occurred_at,
+            test_permission_wrappers
         ]},
         {jsonrpc, [sequence], [
             test_jsonrpc_content_length_framing,
             test_jsonrpc_frame_parsing,
             test_jsonrpc_stdio_roundtrip,
+            test_jsonrpc_error_code,
             test_jsonrpc_cli_exit
         ]}
     ].
@@ -193,6 +228,24 @@ test_permission_result(_Config) ->
                                                     feedback        => <<"ok">>,
                                                     approved        => false}),
     3 = map_size(Plan),
+    %% The protocol 4 decision sent on the wire: legacy kinds are mapped, and a
+    %% decision context moves next to the result.
+    {#{<<"kind">> := <<"approve-once">>} = Once, Context} =
+        copilot_types:permission_decision(copilot_types:permission_result(approved, Context)),
+    1 = map_size(Once),
+    {#{<<"kind">> := <<"reject">>}, undefined} = copilot_types:permission_decision(denied),
+    {#{<<"kind">> := <<"approve-once">>}, undefined} =
+        copilot_types:permission_decision(#{<<"kind">> => <<"approved">>, <<"rules">> => []}),
+    lists:foreach(fun(Legacy) ->
+        {#{<<"kind">> := <<"reject">>} = Rejected, undefined} =
+            copilot_types:permission_decision(#{<<"kind">> => Legacy}),
+        1 = map_size(Rejected)
+    end, [<<"denied-interactively-by-user">>, <<"denied-by-rules">>,
+          <<"denied-no-approval-rule-and-could-not-request-from-user">>]),
+    {#{<<"kind">> := <<"approve-for-location">>, <<"locationKey">> := <<"/repo">>}, undefined} =
+        copilot_types:permission_decision(#{<<"kind">> => <<"approve-for-location">>,
+                                            <<"approval">> => #{}, <<"locationKey">> => <<"/repo">>}),
+    no_result = copilot_types:permission_decision(no_result),
     ok.
 
 test_user_input_response(_Config) ->
@@ -349,10 +402,12 @@ test_v3_wire_helpers(_Config) ->
     #{<<"action">> := <<"accept">>, <<"value">> := <<"pw">>} =
         copilot_types:shell_authentication_response({accept, <<"pw">>}),
     #{<<"action">> := <<"cancel">>} = copilot_types:shell_authentication_response(cancel),
-    #{<<"name">> := <<"t">>, <<"idempotent">> := true} = Definition =
+    #{<<"name">> := <<"t">>, <<"idempotent">> := true, <<"hasHandler">> := true} = Definition =
         copilot_types:tool_definition(copilot_tools:define_tool(
             <<"t">>, <<"d">>, undefined, fun(_Args, _Inv) -> ok end, #{idempotent => true})),
     false = maps:is_key(<<"handler">>, Definition),
+    #{<<"name">> := <<"declared">>, <<"hasHandler">> := false} =
+        copilot_types:tool_definition(#{name => <<"declared">>, description => <<"d">>}),
     #{<<"scope">> := <<"runtime">>, <<"resolveProxy">> := #{}} =
         copilot_types:network_set_provider_params(#{scope => runtime,
                                                     resolve_proxy => fun(_) -> undefined end}),
@@ -730,8 +785,9 @@ test_session_elicitation_meta_passthrough(_Config) ->
         ct:fail("Elicitation handler did not receive request_id and meta")
     end,
     receive
-        {'$gen_call', From, {request, <<"ui.handlePendingElicitation">>,
-                             #{<<"requestId">> := <<"req-1">>,
+        {'$gen_call', From, {request, ?PENDING_ELICITATION,
+                             #{<<"sessionId">> := <<"test-session">>,
+                               <<"requestId">> := <<"req-1">>,
                                <<"result">> := #{<<"_meta">> := Meta}}}} ->
             gen_server:reply(From, {ok, #{}})
     after 1000 ->
@@ -867,6 +923,521 @@ answer_permission(RequestId, Reply) ->
         ct:fail({permission_not_answered, RequestId})
     end.
 
+%% Legacy decision kinds would make the runtime fail the tool call
+%% (`unknown variant`), so they are mapped to protocol 4 kinds on the wire.
+test_permission_legacy_kinds(_Config) ->
+    Handler = fun(_Request, #{request_id := RequestId}) ->
+        case RequestId of
+            <<"approved">> -> #{<<"kind">> => <<"approved">>, <<"rules">> => []};
+            <<"denied">>   -> #{<<"kind">> => <<"denied-interactively-by-user">>};
+            <<"rules">>    -> #{<<"kind">> => <<"denied-by-rules">>};
+            <<"no-rule">>  -> #{<<"kind">> =>
+                                    <<"denied-no-approval-rule-and-could-not-request-from-user">>};
+            <<"once">>     -> approve_once
+        end
+    end,
+    {ok, Session} = copilot_session:start_link(<<"perm-session">>, self(), <<>>,
+                                               #{on_permission_request => Handler}),
+    lists:foreach(fun({RequestId, Expected}) ->
+        copilot_session:handle_event(Session, <<"permission.requested">>, #{
+            <<"requestId">>         => RequestId,
+            <<"permissionRequest">> => #{<<"kind">> => <<"custom-tool">>}
+        }),
+        Expected = answer_permission(RequestId, {ok, #{<<"success">> => true}})
+    end, [
+        {<<"approved">>, #{<<"kind">> => <<"approve-once">>}},
+        {<<"denied">>,   #{<<"kind">> => <<"reject">>}},
+        {<<"rules">>,    #{<<"kind">> => <<"reject">>}},
+        {<<"no-rule">>,  #{<<"kind">> => <<"reject">>}},
+        {<<"once">>,     #{<<"kind">> => <<"approve-once">>}}
+    ]),
+    %% `success => false` (another client answered first) is not an error.
+    refute_request(),
+    copilot_session:stop(Session),
+    ok.
+
+%% ---------------------------------------------------------------------------
+%% Broadcast request events (SDK protocol 4). This process stands in for the
+%% JSON-RPC client: the session sends each request as a gen_server call to it.
+%% ---------------------------------------------------------------------------
+
+answer_request(Method, Reply) ->
+    receive
+        {'$gen_call', From, {request, Method, Params}} ->
+            gen_server:reply(From, Reply),
+            Params;
+        {'$gen_call', _From, {request, Other, Params}} ->
+            ct:fail({unexpected_request, Other, Params, expected, Method})
+    after 5000 ->
+        ct:fail({no_request, Method})
+    end.
+
+refute_request() ->
+    receive
+        {'$gen_call', _From, {request, Method, Params}} ->
+            ct:fail({unexpected_request, Method, Params})
+    after 300 ->
+        ok
+    end.
+
+%% Delivers an event and returns once the session handled it.
+deliver(Session, Type, Data) ->
+    copilot_session:handle_event(Session, Type, Data),
+    _ = copilot_session:session_id(Session),
+    ok.
+
+tool_request(RequestId, Extra) ->
+    maps:merge(#{
+        <<"requestId">>  => RequestId,
+        <<"sessionId">>  => <<"s1">>,
+        <<"toolCallId">> => <<"tc-", RequestId/binary>>,
+        <<"toolName">>   => <<"encrypt_string">>,
+        <<"arguments">>  => #{<<"input">> => <<"Hello">>}
+    }, Extra).
+
+encrypt_tool(Fun) ->
+    copilot_tools:define_tool(<<"encrypt_string">>, <<"Encrypts a string">>,
+                              #{<<"type">> => <<"object">>}, Fun).
+
+%% A raw fun/1 tool handler that reports its worker and waits for `release`.
+blocking_tool(Test) ->
+    #{<<"name">> => <<"encrypt_string">>,
+      <<"handler">> => fun(_Invocation) ->
+          Test ! {tool_started, self()},
+          receive release -> <<"HELLO">> end
+      end}.
+
+tool_worker() ->
+    receive
+        {tool_started, Worker} -> Worker
+    after 5000 ->
+        ct:fail("tool handler did not start")
+    end.
+
+test_external_tool_requested(_Config) ->
+    Self = self(),
+    Tool = encrypt_tool(fun(#{<<"input">> := Input}, Invocation) ->
+        Self ! {tool_called, Invocation},
+        string:uppercase(Input)
+    end),
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>, #{tools => [Tool]}),
+    deliver(Session, <<"external_tool.requested">>,
+            tool_request(<<"r1">>, #{<<"traceparent">> => <<"00-abc-01">>})),
+    receive
+        {tool_called, #{<<"sessionId">>  := <<"s1">>,
+                        <<"toolCallId">> := <<"tc-r1">>,
+                        <<"toolName">>   := <<"encrypt_string">>,
+                        <<"requestId">>  := <<"r1">>,
+                        <<"traceparent">> := <<"00-abc-01">>,
+                        <<"arguments">>  := #{<<"input">> := <<"Hello">>}}} -> ok
+    after 5000 ->
+        ct:fail("tool handler was not called")
+    end,
+    Params = answer_request(?PENDING_TOOL_CALL, {ok, #{<<"success">> => true}}),
+    #{<<"sessionId">> := <<"s1">>, <<"requestId">> := <<"r1">>,
+      <<"result">> := #{<<"textResultForLlm">> := <<"HELLO">>,
+                        <<"resultType">> := <<"success">>}} = Params,
+    false = maps:is_key(<<"error">>, Params),
+    refute_request(),
+    copilot_session:stop(Session),
+    ok.
+
+test_external_tool_errors_and_ownership(_Config) ->
+    Crash = #{<<"name">> => <<"crash_tool">>,
+              <<"handler">> => fun(_Invocation) -> error(encryption_failed) end},
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>,
+                                               #{tools => [Crash, blocking_tool(self())]}),
+    %% A crashing handler answers with a non-empty error.
+    deliver(Session, <<"external_tool.requested">>,
+            tool_request(<<"r1">>, #{<<"toolName">> => <<"crash_tool">>})),
+    Crashed = answer_request(?PENDING_TOOL_CALL, {ok, #{<<"success">> => true}}),
+    #{<<"requestId">> := <<"r1">>, <<"error">> := <<"encryption_failed">>} = Crashed,
+    false = maps:is_key(<<"result">>, Crashed),
+    %% A tool this client does not run, and hasHandler false: never answered.
+    deliver(Session, <<"external_tool.requested">>,
+            tool_request(<<"r2">>, #{<<"toolName">> => <<"other_tool">>})),
+    deliver(Session, <<"external_tool.requested">>,
+            tool_request(<<"r3">>, #{<<"hasHandler">> => false})),
+    refute_request(),
+    receive
+        {tool_started, _} -> ct:fail("a handler ran for hasHandler false")
+    after 0 ->
+        ok
+    end,
+    %% A duplicate request id runs the handler once; success false is not an error.
+    deliver(Session, <<"external_tool.requested">>, tool_request(<<"r4">>, #{})),
+    deliver(Session, <<"external_tool.requested">>, tool_request(<<"r4">>, #{})),
+    Worker = tool_worker(),
+    receive
+        {tool_started, _} -> ct:fail("the duplicate request ran the handler again")
+    after 200 ->
+        ok
+    end,
+    Worker ! release,
+    #{<<"requestId">> := <<"r4">>, <<"result">> := _} =
+        answer_request(?PENDING_TOOL_CALL, {ok, #{<<"success">> => false}}),
+    refute_request(),
+    copilot_session:stop(Session),
+    ok.
+
+test_external_tool_completed(_Config) ->
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>,
+                                               #{tools => [blocking_tool(self())]}),
+    %% The answer is in flight when the runtime reports the call completed:
+    %% the claimed answer is not treated as cancelled.
+    deliver(Session, <<"external_tool.requested">>, tool_request(<<"r1">>, #{})),
+    tool_worker() ! release,
+    From = receive
+        {'$gen_call', F, {request, ?PENDING_TOOL_CALL, #{<<"requestId">> := <<"r1">>}}} -> F
+    after 5000 ->
+        ct:fail("tool call was not answered")
+    end,
+    deliver(Session, <<"external_tool.completed">>, #{<<"requestId">> => <<"r1">>}),
+    gen_server:reply(From, {ok, #{<<"success">> => true}}),
+    refute_request(),
+    %% Settled before the handler returned: the result is not sent.
+    deliver(Session, <<"external_tool.requested">>, tool_request(<<"r2">>, #{})),
+    Worker = tool_worker(),
+    deliver(Session, <<"external_tool.completed">>, #{<<"requestId">> => <<"r2">>}),
+    Worker ! release,
+    refute_request(),
+    %% A failed delivery is answered once more with the error.
+    deliver(Session, <<"external_tool.requested">>, tool_request(<<"r3">>, #{})),
+    tool_worker() ! release,
+    #{<<"result">> := _} = answer_request(?PENDING_TOOL_CALL,
+                                          {error, #{<<"code">> => -32602,
+                                                    <<"message">> => <<"invalid result">>}}),
+    #{<<"sessionId">> := <<"s1">>, <<"requestId">> := <<"r3">>,
+      <<"error">> := <<"invalid result">>} = answer_request(?PENDING_TOOL_CALL, {ok, #{}}),
+    refute_request(),
+    copilot_session:stop(Session),
+    ok.
+
+test_tool_progress(_Config) ->
+    Self = self(),
+    Tool = encrypt_tool(fun(#{<<"input">> := Input}, Invocation) ->
+        ok = copilot_tools:report_progress(Invocation, <<"encrypting">>),
+        Self ! {invocation, Invocation},
+        string:uppercase(Input)
+    end),
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>, #{tools => [Tool]}),
+    deliver(Session, <<"external_tool.requested">>, tool_request(<<"r1">>, #{})),
+    %% A runtime without the method (CLI 1.0.113) does not fail the tool call.
+    #{<<"sessionId">> := <<"s1">>, <<"requestId">> := <<"r1">>,
+      <<"message">> := <<"encrypting">>} = Progress =
+        answer_request(<<"session.tools.reportProgress">>,
+                       {error, #{<<"code">> => -32601,
+                                 <<"message">> => <<"Unhandled method session.tools.reportProgress">>}}),
+    3 = map_size(Progress),
+    #{<<"result">> := #{<<"textResultForLlm">> := <<"HELLO">>,
+                        <<"resultType">> := <<"success">>}} =
+        answer_request(?PENDING_TOOL_CALL, {ok, #{<<"success">> => true}}),
+    %% A retained invocation reports nothing once the handler has returned.
+    Invocation = receive
+        {invocation, I} -> I
+    after 5000 ->
+        ct:fail("tool handler did not run")
+    end,
+    ok = copilot_tools:report_progress(Invocation, <<"late">>),
+    refute_request(),
+    ok = copilot_tools:report_progress(#{}, <<"no reporter">>),
+    copilot_session:stop(Session),
+    ok.
+
+test_elicitation_requested(_Config) ->
+    Handler = fun(#{request_id := RequestId}) ->
+        case RequestId of
+            <<"crash">> -> error(no_form);
+            <<"error">> -> {error, unavailable};
+            <<"context">> ->
+                (copilot_types:elicitation_result(<<"accept">>, #{<<"a">> => 1}))#{
+                    <<"decisionContext">> => #{<<"source">> => <<"human_response">>}}
+        end
+    end,
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>,
+                                               #{on_elicitation_request => Handler}),
+    lists:foreach(fun(RequestId) ->
+        deliver(Session, <<"elicitation.requested">>,
+                #{<<"requestId">> => RequestId, <<"message">> => <<"m">>}),
+        #{<<"sessionId">> := <<"s1">>, <<"requestId">> := RequestId,
+          <<"result">> := #{<<"action">> := <<"cancel">>}} =
+            answer_request(?PENDING_ELICITATION, {ok, #{<<"success">> => true}})
+    end, [<<"crash">>, <<"error">>]),
+    %% A decision context is sent next to the result.
+    deliver(Session, <<"elicitation.requested">>,
+            #{<<"requestId">> => <<"context">>, <<"message">> => <<"m">>}),
+    #{<<"result">> := #{<<"action">> := <<"accept">>, <<"content">> := #{<<"a">> := 1}} = Result,
+      <<"decisionContext">> := #{<<"source">> := <<"human_response">>}} =
+        answer_request(?PENDING_ELICITATION, {ok, #{<<"success">> => true}}),
+    false = maps:is_key(<<"decisionContext">>, Result),
+    copilot_session:stop(Session),
+    %% Without a handler nothing is answered.
+    {ok, Bare} = copilot_session:start_link(<<"s1">>, self(), <<>>, #{}),
+    deliver(Bare, <<"elicitation.requested">>, #{<<"requestId">> => <<"e1">>}),
+    refute_request(),
+    copilot_session:stop(Bare),
+    ok.
+
+test_command_execute(_Config) ->
+    Self = self(),
+    Commands = [
+        #{name => <<"deploy">>, description => <<"Deploy the app">>,
+          handler => fun(Context) -> Self ! {command, Context}, ok end},
+        #{name => <<"fail">>, handler => fun(_) -> {error, <<"deploy target missing">>} end},
+        #{name => <<"crash">>, handler => fun(_) -> error(crashed) end}
+    ],
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>, #{commands => Commands}),
+    deliver(Session, <<"command.execute">>, #{
+        <<"requestId">>   => <<"c1">>,
+        <<"command">>     => <<"/deploy prod">>,
+        <<"commandName">> => <<"deploy">>,
+        <<"args">>        => <<"prod">>
+    }),
+    #{<<"sessionId">> := <<"s1">>, <<"requestId">> := <<"c1">>} = Done =
+        answer_request(?PENDING_COMMAND, {ok, #{<<"success">> => true}}),
+    false = maps:is_key(<<"error">>, Done),
+    receive
+        {command, #{session_id := <<"s1">>, command := <<"/deploy prod">>,
+                    command_name := <<"deploy">>, args := <<"prod">>}} -> ok
+    after 5000 ->
+        ct:fail("command handler was not called")
+    end,
+    lists:foreach(fun({Name, Error}) ->
+        deliver(Session, <<"command.execute">>,
+                #{<<"requestId">> => Name, <<"commandName">> => Name, <<"command">> => Name}),
+        #{<<"sessionId">> := <<"s1">>, <<"requestId">> := Name, <<"error">> := Error} =
+            answer_request(?PENDING_COMMAND, {ok, #{<<"success">> => true}})
+    end, [{<<"fail">>, <<"deploy target missing">>},
+          {<<"crash">>, <<"crashed">>},
+          {<<"unknown">>, <<"Unknown command: unknown">>}]),
+    copilot_session:stop(Session),
+    ok.
+
+test_mcp_oauth_required(_Config) ->
+    Handler = fun(#{<<"requestId">> := RequestId}) ->
+        case RequestId of
+            <<"token">>   -> <<"secret-token">>;
+            <<"map">>     -> #{access_token => <<"t2">>, token_type => <<"bearer">>,
+                               expires_in => 60};
+            <<"refresh">> -> runtime_refresh;
+            <<"crash">>   -> error(no_token)
+        end
+    end,
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>,
+                                               #{on_mcp_auth_request => Handler}),
+    lists:foreach(fun({RequestId, Extra, Expected}) ->
+        deliver(Session, <<"mcp.oauth_required">>,
+                maps:merge(#{<<"requestId">> => RequestId, <<"serverName">> => <<"srv">>,
+                             <<"serverUrl">> => <<"https://mcp.example.com">>}, Extra)),
+        #{<<"sessionId">> := <<"s1">>, <<"requestId">> := RequestId,
+          <<"result">> := Expected} =
+            answer_request(?PENDING_MCP_OAUTH, {ok, #{<<"success">> => true}})
+    end, [
+        {<<"token">>, #{}, #{<<"kind">> => <<"token">>, <<"accessToken">> => <<"secret-token">>}},
+        {<<"map">>, #{}, #{<<"kind">> => <<"token">>, <<"accessToken">> => <<"t2">>,
+                           <<"tokenType">> => <<"bearer">>, <<"expiresIn">> => 60}},
+        {<<"refresh">>, #{<<"runtimeRefreshSupported">> => true},
+         #{<<"kind">> => <<"runtimeRefresh">>}},
+        {<<"refresh">>, #{}, #{<<"kind">> => <<"cancelled">>}},
+        {<<"crash">>, #{}, #{<<"kind">> => <<"cancelled">>}}
+    ]),
+    copilot_session:stop(Session),
+    ok.
+
+test_event_envelope_occurred_at(_Config) ->
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>, #{}),
+    _ = copilot_session:subscribe(Session, self()),
+    copilot_session:handle_event(Session, #{
+        <<"type">>       => <<"assistant.message">>,
+        <<"id">>         => <<"e1">>,
+        <<"timestamp">>  => <<"2026-11-25T10:00:05.000Z">>,
+        <<"occurredAt">> => <<"2026-11-25T10:00:00.000Z">>,
+        <<"agentId">>    => <<"agent-1">>,
+        <<"data">>       => #{<<"content">> => <<"hi">>}
+    }),
+    receive
+        {copilot_session_event, <<"s1">>,
+         #{type := <<"assistant.message">>, data := #{<<"content">> := <<"hi">>},
+           id := <<"e1">>, timestamp := <<"2026-11-25T10:00:05.000Z">>,
+           agent_id := <<"agent-1">>} = Event} ->
+            <<"2026-11-25T10:00:00.000Z">> = copilot_types:event_occurred_at(Event)
+    after 5000 ->
+        ct:fail("event was not delivered")
+    end,
+    <<"t0">> = copilot_types:event_occurred_at(#{<<"occurredAt">> => <<"t0">>}),
+    undefined = copilot_types:event_occurred_at(#{type => <<"session.idle">>}),
+    copilot_session:stop(Session),
+    ok.
+
+test_permission_wrappers(_Config) ->
+    Self = self(),
+    {ok, Session} = copilot_session:start_link(<<"s1">>, self(), <<>>, #{}),
+    spawn_link(fun() -> Self ! {caps, copilot_session:get_permission_capabilities(Session)} end),
+    #{<<"sessionId">> := <<"s1">>} =
+        answer_request(<<"session.permissions.getCapabilities">>,
+                       {ok, #{<<"assistedApproval">> => true, <<"bypassPermissions">> => false,
+                              <<"hostPolicyPreCheck">> => true}}),
+    receive
+        {caps, Caps} ->
+            {ok, #{assisted_approval := true, bypass_permissions := false,
+                   host_policy_pre_check := true}} = Caps
+    after 5000 ->
+        ct:fail("no capabilities")
+    end,
+    spawn_link(fun() ->
+        Self ! {configured, copilot_session:configure_permissions(
+                                Session, #{<<"approveAllReadPermissionRequests">> => true})}
+    end),
+    #{<<"sessionId">> := <<"s1">>, <<"approveAllReadPermissionRequests">> := true} =
+        answer_request(<<"session.permissions.configure">>, {ok, #{<<"success">> => true}}),
+    receive
+        {configured, Configured} -> {ok, #{<<"success">> := true}} = Configured
+    after 5000 ->
+        ct:fail("no configure result")
+    end,
+    copilot_session:stop(Session),
+    ok.
+
+test_session_params_v3_2(_Config) ->
+    Tool = encrypt_tool(fun(_Args, _Inv) -> <<"HELLO">> end),
+    Declared = #{name => <<"declared_only">>, description => <<"Answered elsewhere">>},
+    PreCheck = #{policy_revision => 1, on_request => fun(_) -> {approve, 1} end},
+    lists:foreach(fun(Mode) ->
+        Flat = copilot_client:build_session_params(Mode, #{
+            tools                 => [Tool, Declared],
+            on_permission_request => fun(_Request) -> approve_once end,
+            extension_sources     => #{plugins => false},
+            extension_paths       => [],
+            mcp_servers           => #{
+                <<"local">>  => #{command => <<"node">>, defer_tools => never},
+                <<"remote">> => #{<<"type">> => <<"http">>, <<"url">> => <<"https://mcp">>,
+                                  <<"deferTools">> => <<"auto">>}
+            },
+            host_policy_pre_check => PreCheck
+        }, undefined),
+        Grouped = copilot_client:group_session_params(Flat, Mode),
+        #{<<"permissions">>      := #{<<"request">> := true},
+          <<"tools">>            := #{<<"definitions">> := [Def1, Def2]},
+          <<"extensionSources">> := Sources,
+          <<"extensionPaths">>   := [],
+          <<"mcp">>              := #{<<"servers">> := Servers}} = Grouped,
+        Sources = #{<<"plugins">> => false},
+        #{<<"name">> := <<"encrypt_string">>, <<"description">> := <<"Encrypts a string">>,
+          <<"parameters">> := #{<<"type">> := <<"object">>}, <<"hasHandler">> := true} = Def1,
+        #{<<"name">> := <<"declared_only">>, <<"hasHandler">> := false} = Def2,
+        #{<<"local">>  := #{command := <<"node">>, <<"deferTools">> := <<"never">>} = Local,
+          <<"remote">> := #{<<"deferTools">> := <<"auto">>}} = Servers,
+        false = maps:is_key(defer_tools, Local),
+        %% The pre-check option is never sent.
+        nomatch = binary:match(jsx:encode(Grouped), <<"hostPolicy">>),
+        %% Unset (or empty) extension options are not sent.
+        Plain = copilot_client:group_session_params(
+                    copilot_client:build_session_params(Mode, #{extension_sources => #{}},
+                                                        undefined), Mode),
+        false = maps:is_key(<<"extensionSources">>, Plain),
+        false = maps:is_key(<<"extensionPaths">>, Plain)
+    end, [create, resume]),
+    ok.
+
+test_host_policy_pre_check(_Config) ->
+    Self = self(),
+    PreCheck = #{policy_revision => 7, on_request => fun(Request) ->
+        Self ! {pre_check, Request},
+        copilot_types:host_policy_pre_check_result(approve, maps:get(<<"policyRevision">>, Request))
+    end},
+    Callbacks = ets:new(session_callbacks, [set]),
+    ok = copilot_client:put_session_callbacks(Callbacks, <<"s1">>,
+                                              #{host_policy_pre_check => PreCheck}),
+    ok = copilot_client:put_session_callbacks(Callbacks, <<"s2">>, #{}),
+    Handlers = copilot_client:client_request_handlers(
+                   ets:new(token_providers, [set]), Callbacks, ets:new(shell_auth, [set]), #{}),
+    false = lists:keymember(<<"tool.call">>, 1, Handlers),
+    {_, PreCheckHandler} = lists:keyfind(<<"hostPolicy.preCheck">>, 1, Handlers),
+    Request = #{<<"sessionId">> => <<"s1">>, <<"requestId">> => <<"p1">>,
+                <<"permissionRequest">> => #{<<"kind">> => <<"shell">>},
+                <<"promptRequest">> => #{}, <<"policyRevision">> => 7},
+    #{<<"decision">> := <<"approve">>, <<"policyRevision">> := 7} = PreCheckHandler(Request),
+    receive
+        {pre_check, Request} -> ok
+    after 0 ->
+        ct:fail("pre-check handler was not called")
+    end,
+    %% A session without a pre-check, or an unknown session: InvalidRequest.
+    Unavailable = {jsonrpc_error, -32600, <<"Host policy pre-check owner is unavailable">>},
+    {'EXIT', {Unavailable, _}} = (catch PreCheckHandler(Request#{<<"sessionId">> => <<"s2">>})),
+    {'EXIT', {Unavailable, _}} = (catch PreCheckHandler(Request#{<<"sessionId">> => <<"s3">>})),
+    %% getCapabilities, then configure only when the runtime supports it.
+    Config = #{host_policy_pre_check => PreCheck},
+    Configure = fun() ->
+        spawn_link(fun() ->
+            Self ! {configured, copilot_client:configure_host_policy(Self, <<"s1">>, Config)}
+        end)
+    end,
+    Configured = fun() ->
+        receive
+            {configured, Result} -> Result
+        after 5000 ->
+            ct:fail("configure_host_policy did not return")
+        end
+    end,
+    Configure(),
+    #{<<"sessionId">> := <<"s1">>} =
+        answer_request(<<"session.permissions.getCapabilities">>,
+                       {ok, #{<<"assistedApproval">> => false, <<"bypassPermissions">> => true,
+                              <<"hostPolicyPreCheck">> => true}}),
+    #{<<"sessionId">> := <<"s1">>,
+      <<"hostPolicyPreCheck">> := #{<<"enabled">> := true, <<"policyRevision">> := 7}} =
+        answer_request(<<"session.permissions.configure">>, {ok, #{<<"success">> => true}}),
+    ok = Configured(),
+    Configure(),
+    _ = answer_request(<<"session.permissions.getCapabilities">>,
+                       {ok, #{<<"assistedApproval">> => true, <<"bypassPermissions">> => true}}),
+    ok = Configured(),
+    refute_request(),
+    Configure(),
+    Error = #{<<"code">> => -32603, <<"message">> => <<"capabilities unavailable">>},
+    _ = answer_request(<<"session.permissions.getCapabilities">>, {error, Error}),
+    {error, Error} = Configured(),
+    %% Without the option nothing is sent.
+    ok = copilot_client:configure_host_policy(Self, <<"s1">>, #{}),
+    refute_request(),
+    ok.
+
+test_client_commands_list_and_context_board(_Config) ->
+    Self = self(),
+    {ok, Client} = copilot_client:start_link(#{auto_start => false}),
+    %% This process stands in for the client's JSON-RPC connection (the rpc
+    %% field of the client's state record, after options, cli_path, cli_url).
+    sys:replace_state(Client, fun(State) ->
+        undefined = element(5, State),
+        setelement(5, State, Self)
+    end),
+    Call = fun(Fun) -> spawn_link(fun() -> Self ! {result, Fun()} end) end,
+    Result = fun() ->
+        receive
+            {result, R} -> R
+        after 5000 ->
+            ct:fail("no result")
+        end
+    end,
+    Commands = [#{<<"name">> => <<"help">>, <<"description">> => <<"Show help">>,
+                  <<"kind">> => <<"runtime">>, <<"allowDuringAgentExecution">> => true}],
+    Call(fun() -> copilot_client:list_commands(Client, #{include_unavailable => true}) end),
+    #{<<"includeUnavailable">> := true} = Params =
+        answer_request(<<"commands.list">>, {ok, #{<<"commands">> => Commands}}),
+    1 = map_size(Params),
+    {ok, #{<<"commands">> := Commands}} = Result(),
+    Call(fun() -> copilot_client:list_commands(Client) end),
+    0 = map_size(answer_request(<<"commands.list">>, {ok, #{<<"commands">> => []}})),
+    {ok, #{<<"commands">> := []}} = Result(),
+    Call(fun() -> copilot_client:get_context_board_consolidation_prompt(Client) end),
+    0 = map_size(answer_request(<<"contextBoard.getConsolidationPrompt">>,
+                                {ok, #{<<"prompt">> => <<"Consolidate the board">>}})),
+    {ok, #{<<"prompt">> := <<"Consolidate the board">>}} = Result(),
+    sys:replace_state(Client, fun(State) -> setelement(5, State, undefined) end),
+    copilot_client:stop(Client),
+    ok.
+
 %% ---------------------------------------------------------------------------
 %% JSON-RPC framing tests
 %% ---------------------------------------------------------------------------
@@ -936,6 +1507,22 @@ test_jsonrpc_stdio_roundtrip(_Config) ->
             after 5000 ->
                 ct:fail("notification was not delivered to the owner")
             end,
+            ok = copilot_jsonrpc:stop(Rpc)
+    end.
+
+%% A handler failing with {jsonrpc_error, Code, Message} is answered with that
+%% error code (hostPolicy.preCheck answers -32600 without an owner).
+test_jsonrpc_error_code(_Config) ->
+    case os:find_executable("cat") of
+        false ->
+            {skip, "cat is not available"};
+        Cat ->
+            {ok, Rpc} = copilot_jsonrpc:start_link({spawn_executable, Cat, []}, self()),
+            Message = <<"Host policy pre-check owner is unavailable">>,
+            ok = copilot_jsonrpc:set_request_handler(Rpc, <<"hostPolicy.preCheck">>,
+                fun(_Params) -> error({jsonrpc_error, -32600, Message}) end),
+            {error, #{<<"code">> := -32600, <<"message">> := Message}} =
+                copilot_jsonrpc:request(Rpc, <<"hostPolicy.preCheck">>, #{<<"sessionId">> => <<"s1">>}),
             ok = copilot_jsonrpc:stop(Rpc)
     end.
 

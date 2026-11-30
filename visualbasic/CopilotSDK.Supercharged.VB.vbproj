@@ -22,6 +22,7 @@
     <Compile Remove="tests\**" />
     <Compile Remove="examples\**" />
     <Compile Remove="e2e\**" />
+    <Compile Remove="conformance\**" />
   </ItemGroup>
 
 </Project>

@@ -16,7 +16,7 @@ Namespace GitHub.Copilot.SDK
             "sessionId", "model", "name", "clientName", "workingDirectory", "configDirectory",
             "enableConfigDiscovery", "systemMessage", "diagnostics", "lifecycleDiagnostics", "cloud",
             "traceparent", "tracestate", "suppressResumeEvent", "continuePendingWork",
-            "allowTranscriptRecovery", "requestedEnvironmentVariables"
+            "allowTranscriptRecovery", "requestedEnvironmentVariables", "extensionSources", "extensionPaths"
         }
 
         ''' <summary>

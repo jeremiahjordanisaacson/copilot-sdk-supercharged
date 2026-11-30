@@ -148,6 +148,10 @@ typedef TraceContextProvider = Future<TraceContext> Function();
 // Tool Invocation
 // ---------------------------------------------------------------------------
 
+/// Delivers a progress message for a running tool call (see
+/// [ToolInvocation.reportProgress]).
+typedef ToolProgressReporter = Future<void> Function(String message);
+
 /// Context passed to a tool handler when a tool is called.
 class ToolInvocation {
   final String sessionId;
@@ -155,12 +159,50 @@ class ToolInvocation {
   final String toolName;
   final dynamic arguments;
 
+  /// The runtime's pending request ID for this call: the `requestId` of the
+  /// `external_tool.requested` event, answered with
+  /// `session.tools.handlePendingToolCall`. Null when unknown.
+  final String? requestId;
+
+  /// W3C Trace Context `traceparent` of the call, when the runtime sent it.
+  final String? traceparent;
+
+  /// W3C Trace Context `tracestate` of the call, when the runtime sent it.
+  final String? tracestate;
+
+  /// Sends [reportProgress] messages. The SDK sets it for every handler call;
+  /// tests can supply their own. When null, [reportProgress] does nothing.
+  final ToolProgressReporter? progressReporter;
+
   const ToolInvocation({
     required this.sessionId,
     required this.toolCallId,
     required this.toolName,
     this.arguments,
+    this.requestId,
+    this.traceparent,
+    this.tracestate,
+    this.progressReporter,
   });
+
+  /// Reports progress for this tool call while it runs (experimental).
+  ///
+  /// The SDK sends `session.tools.reportProgress` with the session ID, the
+  /// call's [requestId] and [message]; the runtime emits a
+  /// `tool.execution_progress` session event with this call's `toolCallId`
+  /// and [message] verbatim as `progressMessage`. Progress is best-effort:
+  /// failures (including runtimes without the method) are ignored and never
+  /// fail the tool call. After the handler returns or throws, or once the
+  /// session is released, calls do nothing.
+  Future<void> reportProgress(String message) async {
+    final reporter = progressReporter;
+    if (reporter == null) return;
+    try {
+      await reporter(message);
+    } catch (_) {
+      // Progress is best-effort and never fails the tool call.
+    }
+  }
 }
 
 /// Handler function signature for tool calls.
@@ -203,12 +245,15 @@ class Tool {
     this.idempotent,
   });
 
-  /// Serialize the tool definition for the JSON-RPC session.create call.
+  /// Serialize the tool definition for the JSON-RPC session.create call
+  /// (`tools.definitions[]`). `hasHandler: true` tells the runtime that this
+  /// client answers the tool's `external_tool.requested` events.
   Map<String, dynamic> toJson() => {
         'name': name,
         if (description != null) 'description': description,
         if (parameters != null) 'parameters': parameters,
         if (idempotent != null) 'idempotent': idempotent,
+        'hasHandler': true,
       };
 }
 
@@ -617,19 +662,61 @@ class PermissionRequest {
   }
 }
 
+/// Permission decision kinds for [PermissionRequestResult.kind] (SDK
+/// protocol 4).
+class PermissionResultKind {
+  /// Approve this request only.
+  static const String approveOnce = 'approve-once';
+
+  /// Approve and remember for the rest of the session.
+  static const String approveForSession = 'approve-for-session';
+
+  /// Approve and persist for a project location (send `approval` and
+  /// `locationKey` in [PermissionRequestResult.extra]).
+  static const String approveForLocation = 'approve-for-location';
+
+  /// Reject the request, optionally with [PermissionRequestResult.feedback].
+  static const String reject = 'reject';
+
+  /// No user is available to confirm the request.
+  static const String userNotAvailable = 'user-not-available';
+
+  /// Do not answer: leave the request to another client.
+  static const String noResult = 'no-result';
+}
+
 /// Result of a permission decision.
+///
+/// [kind] is one of [PermissionResultKind]: `approve-once`,
+/// `approve-for-session`, `approve-for-location`, `reject` (with optional
+/// [feedback]), `user-not-available`, or `no-result` to leave the request
+/// unanswered. The legacy kinds are still accepted as aliases and are sent
+/// in their protocol 4 form: `approved` as `approve-once`, and
+/// `denied-by-rules`, `denied-no-approval-rule-and-could-not-request-from-user`
+/// and `denied-interactively-by-user` (any `denied-*` kind) as `reject`.
 class PermissionRequestResult {
-  /// One of: approved, denied-by-rules,
-  /// denied-no-approval-rule-and-could-not-request-from-user,
-  /// denied-interactively-by-user
   final String kind;
   final List<dynamic>? rules;
 
-  const PermissionRequestResult({required this.kind, this.rules});
+  /// Explanation sent with a `reject` decision.
+  final String? feedback;
+
+  /// Additional kind-specific fields sent with the decision, for example
+  /// `approval` and `locationKey` for `approve-for-location`.
+  final Map<String, dynamic>? extra;
+
+  const PermissionRequestResult({
+    required this.kind,
+    this.rules,
+    this.feedback,
+    this.extra,
+  });
 
   Map<String, dynamic> toJson() => {
         'kind': kind,
         if (rules != null) 'rules': rules,
+        if (feedback != null) 'feedback': feedback,
+        ...?extra,
       };
 }
 
@@ -725,7 +812,12 @@ typedef UserInputHandler = Future<UserInputResponse> Function(
 /// Minimal context passed to permission, user-input and hook handlers.
 class SessionInvocationContext {
   final String sessionId;
-  const SessionInvocationContext({required this.sessionId});
+
+  /// ID of the pending runtime request being answered (permission and
+  /// MCP OAuth requests), or null.
+  final String? requestId;
+
+  const SessionInvocationContext({required this.sessionId, this.requestId});
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,7 +1314,18 @@ abstract class MCPServerConfig {
   /// Optional timeout in milliseconds for tool calls.
   final int? timeout;
 
-  const MCPServerConfig({required this.tools, this.type, this.timeout});
+  /// Tool search deferral for this server's tools, sent as `deferTools`:
+  /// [ToolDefer.never] keeps them in the model's initial tool list even when
+  /// tool search is enabled, [ToolDefer.auto] lets the runtime defer them
+  /// behind tool search, and null uses the runtime default.
+  final ToolDefer? deferTools;
+
+  const MCPServerConfig({
+    required this.tools,
+    this.type,
+    this.timeout,
+    this.deferTools,
+  });
 
   Map<String, dynamic> toJson();
 }
@@ -1238,6 +1341,7 @@ class MCPLocalServerConfig extends MCPServerConfig {
     required super.tools,
     super.type,
     super.timeout,
+    super.deferTools,
     required this.command,
     required this.args,
     this.env,
@@ -1249,6 +1353,7 @@ class MCPLocalServerConfig extends MCPServerConfig {
         'tools': tools,
         if (type != null) 'type': type,
         if (timeout != null) 'timeout': timeout,
+        if (deferTools != null) 'deferTools': deferTools!.value,
         'command': command,
         'args': args,
         if (env != null) 'env': env,
@@ -1265,6 +1370,7 @@ class MCPRemoteServerConfig extends MCPServerConfig {
     required super.tools,
     required String super.type,
     super.timeout,
+    super.deferTools,
     required this.url,
     this.headers,
   });
@@ -1274,6 +1380,7 @@ class MCPRemoteServerConfig extends MCPServerConfig {
         'tools': tools,
         'type': type,
         if (timeout != null) 'timeout': timeout,
+        if (deferTools != null) 'deferTools': deferTools!.value,
         'url': url,
         if (headers != null) 'headers': headers,
       };
@@ -2235,6 +2342,13 @@ class ElicitationContext {
   /// URL to open in the user's browser (url mode only).
   final String? url;
 
+  /// The runtime's pending request ID (answered with
+  /// `session.ui.handlePendingElicitation`), or null.
+  final String? requestId;
+
+  /// The request's opaque `_meta` object, when the runtime sent one.
+  final Map<String, dynamic>? meta;
+
   const ElicitationContext({
     required this.sessionId,
     required this.message,
@@ -2242,6 +2356,8 @@ class ElicitationContext {
     this.mode,
     this.elicitationSource,
     this.url,
+    this.requestId,
+    this.meta,
   });
 }
 
@@ -2253,9 +2369,13 @@ class ElicitationResult {
   /// Form values submitted by the user (present when action is "accept").
   final Map<String, dynamic>? content;
 
+  /// Opaque `_meta` object sent with the answer, or null.
+  final Map<String, dynamic>? meta;
+
   const ElicitationResult({
     required this.action,
     this.content,
+    this.meta,
   });
 }
 
@@ -2359,13 +2479,19 @@ class SessionConfig {
   /// GitHub token for authentication. When set on session config, overrides the client-level token for this session only.
   final String? gitHubToken;
 
-  /// Slash commands registered for this session.
+  /// Slash commands registered for this session (`interaction.commands`).
+  /// The client answers the runtime's `command.execute` events with
+  /// `session.commands.handlePendingCommand`.
   final List<CommandDefinition>? commands;
 
-  /// Handler for elicitation requests from the server.
+  /// Handler for elicitation requests (`elicitation.requested` events,
+  /// answered with `session.ui.handlePendingElicitation`). When set, the
+  /// client sends `interaction.requestElicitation`.
   final ElicitationHandler? onElicitationRequest;
 
-  /// Handler for exit-plan-mode requests from the agent.
+  /// Handler for exit-plan-mode requests from the agent
+  /// (`exitPlanMode.request`). When set, the client sends
+  /// `interaction.requestExitPlanMode`.
   final ExitPlanModeHandler? onExitPlanMode;
 
   /// When true, enables session-level telemetry collection.
@@ -2395,7 +2521,10 @@ class SessionConfig {
   /// Experiment assignment overrides.
   final Map<String, dynamic>? expAssignments;
 
-  /// Handler for MCP OAuth host token requests.
+  /// Handler for MCP OAuth host token requests (`mcp.oauth_required`
+  /// events). Return an access token, or null to cancel; the client answers
+  /// with `session.mcp.oauth.handlePendingRequest`. When set, the client
+  /// registers interest in `mcp.oauth_required` after the session starts.
   final McpAuthRequestHandler? onMcpAuthRequest;
 
   /// BYOK callback resolving a bearer token from [ProviderTokenArgs].
@@ -2496,6 +2625,25 @@ class SessionConfig {
   /// `state.hasMemoryStore` and answers `memoryStore.store` requests.
   final MemoryStoreHandler? onStoreMemory;
 
+  // --- v3.2.0 options ---
+
+  /// Extension discovery sources (root `extensionSources`); only the set
+  /// sources are sent. Does not enable extensions or grant trust; requires a
+  /// supporting runtime.
+  final ExtensionSources? extensionSources;
+
+  /// Standalone `extension.mjs` / `extension.cjs` / `extension.js` modules
+  /// supplied and trusted by the host (root `extensionPaths`). Sent whenever
+  /// set, including an empty list; relative paths resolve against the
+  /// session working directory. Does not enable extensions or grant trust;
+  /// requires a supporting runtime.
+  final List<String>? extensionPaths;
+
+  /// Non-prompting host-policy callback (experimental) consulted before the
+  /// Assisted Permissions judge (`hostPolicy.preCheck`). Never sent in the
+  /// create payload; see [HostPolicyPreCheckOptions].
+  final HostPolicyPreCheckOptions? hostPolicyPreCheck;
+
   const SessionConfig({
     this.sessionId,
     this.model,
@@ -2561,6 +2709,9 @@ class SessionConfig {
     this.capi,
     this.onShellAuthenticationRequest,
     this.onStoreMemory,
+    this.extensionSources,
+    this.extensionPaths,
+    this.hostPolicyPreCheck,
   });
 }
 
@@ -2598,13 +2749,17 @@ class ResumeSessionConfig {
   /// GitHub token for authentication. When set on session config, overrides the client-level token for this session only.
   final String? gitHubToken;
 
-  /// Slash commands registered for this session.
+  /// Slash commands registered for this session (`interaction.commands`),
+  /// answered through `command.execute` events.
   final List<CommandDefinition>? commands;
 
-  /// Handler for elicitation requests from the server.
+  /// Handler for elicitation requests (`elicitation.requested` events).
+  /// When set, the client sends `interaction.requestElicitation`.
   final ElicitationHandler? onElicitationRequest;
 
-  /// Handler for exit-plan-mode requests from the agent.
+  /// Handler for exit-plan-mode requests from the agent
+  /// (`exitPlanMode.request`). When set, the client sends
+  /// `interaction.requestExitPlanMode`.
   final ExitPlanModeHandler? onExitPlanMode;
 
   /// When true, enables session-level telemetry collection.
@@ -2682,6 +2837,20 @@ class ResumeSessionConfig {
   /// `memoryStore.store`).
   final MemoryStoreHandler? onStoreMemory;
 
+  // --- v3.2.0 options ---
+
+  /// Extension discovery sources (root `extensionSources`); only the set
+  /// sources are sent. Warm resumes cannot change source overrides.
+  final ExtensionSources? extensionSources;
+
+  /// Host-trusted standalone extension modules (root `extensionPaths`).
+  /// Sent whenever set: an empty list removes previously supplied entries.
+  final List<String>? extensionPaths;
+
+  /// Non-prompting host-policy callback (experimental); re-supply it on
+  /// resume. See [HostPolicyPreCheckOptions].
+  final HostPolicyPreCheckOptions? hostPolicyPreCheck;
+
   const ResumeSessionConfig({
     this.model,
     this.reasoningEffort,
@@ -2730,6 +2899,9 @@ class ResumeSessionConfig {
     this.capi,
     this.onShellAuthenticationRequest,
     this.onStoreMemory,
+    this.extensionSources,
+    this.extensionPaths,
+    this.hostPolicyPreCheck,
   });
 }
 
@@ -2829,7 +3001,8 @@ abstract class SessionFsProvider {
 
 /// Options for creating a [CopilotClient].
 class CopilotClientOptions {
-  /// Path to the CLI executable.
+  /// Path to the CLI executable. Defaults to the `COPILOT_CLI_PATH`
+  /// environment variable when set, otherwise `copilot` on the PATH.
   final String? cliPath;
 
   /// Extra arguments inserted before SDK-managed args.
@@ -3012,7 +3185,9 @@ class ProviderTokenArgs {
 /// Resolves a bearer token for BYOK providers (per-session scoping).
 typedef BearerTokenProvider = Future<String?> Function(ProviderTokenArgs args);
 
-/// Handler for MCP OAuth host token requests.
+/// Handler for MCP OAuth host token requests (`mcp.oauth_required` event
+/// data, with the event's `requestId` in [SessionInvocationContext.requestId]).
+/// Returns an access token, or null (or an empty string) to cancel.
 typedef McpAuthRequestHandler = Future<String?> Function(
   Map<String, dynamic> request,
   SessionInvocationContext context,
@@ -3574,6 +3749,10 @@ class SessionEventTypes {
   /// Removed upstream; still tolerated when received.
   static const String toolExecutionPartialResult =
       'tool.execution_partial_result';
+
+  /// Progress reported by a running tool (`tool.execution_progress`, see
+  /// [ToolExecutionProgressData]).
+  static const String toolExecutionProgress = 'tool.execution_progress';
 }
 
 /// Data of a `tool.shell_output` event.
@@ -3899,5 +4078,267 @@ class PermissionsExtensionApprovalsRevokeResult {
     return PermissionsExtensionApprovalsRevokeResult(
       revoked: json['revoked'] as bool? ?? false,
     );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v3.2.0 types (parity with the Microsoft Copilot SDK 2.0.3-preview.1 to
+// preview.5)
+// ---------------------------------------------------------------------------
+
+/// Extension discovery sources ([SessionConfig.extensionSources]). A source
+/// set to true is discovered, false excludes it (for example
+/// `plugins: false` excludes plugin extension processes), and null keeps the
+/// runtime's default. Only the set sources are sent.
+class ExtensionSources {
+  /// Personal (user) extensions.
+  final bool? user;
+
+  /// Project extensions.
+  final bool? project;
+
+  /// Plugin extension processes.
+  final bool? plugins;
+
+  const ExtensionSources({this.user, this.project, this.plugins});
+
+  Map<String, dynamic> toJson() => {
+        if (user != null) 'user': user,
+        if (project != null) 'project': project,
+        if (plugins != null) 'plugins': plugins,
+      };
+}
+
+/// Decisions for [HostPolicyPreCheckResult.decision].
+class HostPolicyPreCheckDecision {
+  /// Host policy settles the request as approved without prompting.
+  static const String approve = 'approve';
+
+  /// The runtime continues with its normal Assisted Permissions flow.
+  static const String defer = 'defer';
+}
+
+/// A `hostPolicy.preCheck` request (experimental): one non-prompting host
+/// policy decision requested before the runtime invokes the Assisted
+/// Permissions judge.
+class HostPolicyPreCheckRequest {
+  /// Session whose owning connection declared the pre-check.
+  final String sessionId;
+
+  /// Runtime correlation ID of the permission request.
+  final String requestId;
+
+  /// The permission request being evaluated (same shape as
+  /// `permission.requested` `data.permissionRequest`).
+  final dynamic permissionRequest;
+
+  /// The user-facing gate the host may settle without prompting (same shape
+  /// as `permission.requested` `data.promptRequest`).
+  final dynamic promptRequest;
+
+  /// Agent mode captured for the request, when available.
+  final String? agentMode;
+
+  /// Live host policy revision whose decision the runtime will accept.
+  final int policyRevision;
+
+  const HostPolicyPreCheckRequest({
+    required this.sessionId,
+    required this.requestId,
+    this.permissionRequest,
+    this.promptRequest,
+    this.agentMode,
+    required this.policyRevision,
+  });
+
+  factory HostPolicyPreCheckRequest.fromJson(Map<String, dynamic> json) {
+    return HostPolicyPreCheckRequest(
+      sessionId: json['sessionId'] as String? ?? '',
+      requestId: json['requestId'] as String? ?? '',
+      permissionRequest: json['permissionRequest'],
+      promptRequest: json['promptRequest'],
+      agentMode: json['agentMode'] as String?,
+      policyRevision: (json['policyRevision'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// Answer to a [HostPolicyPreCheckRequest]: a [HostPolicyPreCheckDecision]
+/// and the exact policy revision used to make it.
+class HostPolicyPreCheckResult {
+  /// [HostPolicyPreCheckDecision.approve] or [HostPolicyPreCheckDecision.defer].
+  final String decision;
+
+  /// Policy revision used for the decision.
+  final int policyRevision;
+
+  const HostPolicyPreCheckResult({
+    required this.decision,
+    required this.policyRevision,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'decision': decision,
+        'policyRevision': policyRevision,
+      };
+}
+
+/// Decides a [HostPolicyPreCheckRequest] without prompting or side effects.
+typedef HostPolicyPreCheckHandler = Future<HostPolicyPreCheckResult> Function(
+  HostPolicyPreCheckRequest request,
+);
+
+/// Host policy pre-check option of [SessionConfig.hostPolicyPreCheck]
+/// (experimental).
+///
+/// After `session.create` / `session.resume` succeeds the client reads
+/// `session.permissions.getCapabilities` and, only when the runtime reports
+/// `hostPolicyPreCheck: true`, declares the pre-check with
+/// `session.permissions.configure`. The runtime then calls [onRequest]
+/// (`hostPolicy.preCheck`) for eligible path, read and custom-tool requests
+/// before the Assisted Permissions judge: `approve` lets the request proceed
+/// and `defer` hands it to the normal Assisted Permissions flow. Re-supply
+/// the option on resume; unsupported and remote runtimes ignore it.
+class HostPolicyPreCheckOptions {
+  /// Host policy revision, from 0 through 2^53 - 1.
+  final int policyRevision;
+
+  /// Decides each request without prompting or side effects.
+  final HostPolicyPreCheckHandler onRequest;
+
+  const HostPolicyPreCheckOptions({
+    required this.policyRevision,
+    required this.onRequest,
+  });
+}
+
+/// Result of `session.permissions.getCapabilities` (experimental).
+class PermissionsCapabilities {
+  /// Whether LLM-assisted approval is enabled for this session.
+  final bool assistedApproval;
+
+  /// Whether managed policy currently permits unconditional approval.
+  final bool bypassPermissions;
+
+  /// Whether the session supports the `hostPolicy.preCheck` capability, or
+  /// null when the runtime does not report it.
+  final bool? hostPolicyPreCheck;
+
+  const PermissionsCapabilities({
+    required this.assistedApproval,
+    required this.bypassPermissions,
+    this.hostPolicyPreCheck,
+  });
+
+  factory PermissionsCapabilities.fromJson(Map<String, dynamic> json) {
+    final hostPolicyPreCheck = json['hostPolicyPreCheck'];
+    return PermissionsCapabilities(
+      assistedApproval: json['assistedApproval'] as bool? ?? false,
+      bypassPermissions: json['bypassPermissions'] as bool? ?? false,
+      hostPolicyPreCheck: hostPolicyPreCheck is bool ? hostPolicyPreCheck : null,
+    );
+  }
+}
+
+/// The `hostPolicyPreCheck` declaration of [PermissionsConfigureParams].
+class PermissionsHostPolicyPreCheck {
+  /// Whether this connection declares the host-policy pre-check.
+  final bool enabled;
+
+  /// Host policy revision, from 0 through 2^53 - 1.
+  final int policyRevision;
+
+  const PermissionsHostPolicyPreCheck({
+    required this.enabled,
+    required this.policyRevision,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'policyRevision': policyRevision,
+      };
+}
+
+/// Parameters of `session.permissions.configure` (experimental). Every field
+/// is optional and only the set fields are sent; an omitted field leaves the
+/// runtime's value unchanged.
+class PermissionsConfigureParams {
+  /// Auto-approve tool permission requests without prompting.
+  final bool? approveAllToolPermissionRequests;
+
+  /// Auto-approve path and URL read permission requests.
+  final bool? approveAllReadPermissionRequests;
+
+  /// Instructions appended to the assisted-approval judge's system prompt
+  /// (empty clears them).
+  final String? assistedApprovalInstructions;
+
+  /// Declares that this connection's permission handler applies host policy
+  /// to the tools and canvases it registered.
+  final bool? hostPolicyPermissionHandler;
+
+  /// Declares (or disables) the host-policy pre-check.
+  final PermissionsHostPolicyPreCheck? hostPolicyPreCheck;
+
+  /// Other `PermissionsConfigureParams` fields, sent as given.
+  final Map<String, dynamic>? extra;
+
+  const PermissionsConfigureParams({
+    this.approveAllToolPermissionRequests,
+    this.approveAllReadPermissionRequests,
+    this.assistedApprovalInstructions,
+    this.hostPolicyPermissionHandler,
+    this.hostPolicyPreCheck,
+    this.extra,
+  });
+
+  Map<String, dynamic> toJson() => {
+        ...?extra,
+        if (approveAllToolPermissionRequests != null)
+          'approveAllToolPermissionRequests': approveAllToolPermissionRequests,
+        if (approveAllReadPermissionRequests != null)
+          'approveAllReadPermissionRequests': approveAllReadPermissionRequests,
+        if (assistedApprovalInstructions != null)
+          'assistedApprovalInstructions': assistedApprovalInstructions,
+        if (hostPolicyPermissionHandler != null)
+          'hostPolicyPermissionHandler': hostPolicyPermissionHandler,
+        if (hostPolicyPreCheck != null)
+          'hostPolicyPreCheck': hostPolicyPreCheck!.toJson(),
+      };
+}
+
+/// Data of a `tool.execution_progress` event (see
+/// [ToolInvocation.reportProgress]).
+class ToolExecutionProgressData {
+  /// The tool call the progress belongs to.
+  final String toolCallId;
+
+  /// The reported message, verbatim.
+  final String progressMessage;
+
+  const ToolExecutionProgressData({
+    required this.toolCallId,
+    required this.progressMessage,
+  });
+
+  factory ToolExecutionProgressData.fromJson(Map<String, dynamic> json) {
+    return ToolExecutionProgressData(
+      toolCallId: json['toolCallId'] as String? ?? '',
+      progressMessage: json['progressMessage'] as String? ?? '',
+    );
+  }
+}
+
+/// Envelope accessors for the raw session event maps delivered by
+/// [CopilotSession.events] (`id`, `timestamp`, `parentId`, `type`, `data`,
+/// ...).
+extension SessionEventEnvelope on Map<String, dynamic> {
+  /// When the event originally happened (ISO 8601), or null when absent.
+  /// For copies recorded later, such as a sub-agent's event forwarded to its
+  /// parent, `timestamp` is when the copy was recorded and [occurredAt] is
+  /// when the event originally happened.
+  String? get occurredAt {
+    final value = this['occurredAt'];
+    return value is String ? value : null;
   }
 }

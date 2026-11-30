@@ -77,6 +77,188 @@ void main() async {
 }
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Long-running tools can report progress, MCP servers can stay out of
+tool-search deferral, and hosts can choose where a session discovers
+extensions. Older runtimes reject the new RPCs in this section as unknown
+methods (thrown as `JsonRpcError`) and may ignore the new session options.
+
+### Tool Progress (experimental)
+
+A tool handler can report progress for the running call with
+`invocation.reportProgress(message)`. The SDK sends
+`session.tools.reportProgress` with the call's `requestId`, and the runtime
+emits a `tool.execution_progress` session event with the call's `toolCallId`
+and the message verbatim as `progressMessage`. Reporting is best-effort: a
+failure (including Copilot CLI 1.0.113, which does not implement the method
+yet) never fails the tool call, and calls after the handler returns, or after
+the session is released, do nothing. `CopilotSession.toolProgress` streams the
+events as `ToolExecutionProgressData`.
+
+```dart
+final buildProject = defineTool(
+  'build_project',
+  description: 'Build the project and report each stage',
+  parameters: {
+    'type': 'object',
+    'properties': {
+      'target': {'type': 'string'},
+    },
+    'required': ['target'],
+  },
+  handler: (args, invocation) async {
+    final target = (args as Map)['target'] as String;
+    await invocation.reportProgress('Restoring packages for $target');
+    await restorePackages(target);
+    await invocation.reportProgress('Compiling');
+    return await compileTarget(target);
+  },
+);
+
+session.toolProgress.listen((progress) {
+  print('[${progress.toolCallId}] ${progress.progressMessage}');
+});
+```
+
+### MCP Tool Deferral
+
+Set `deferTools` on an `MCPLocalServerConfig` or `MCPRemoteServerConfig`
+(sent as `deferTools` only when set). `ToolDefer.never` keeps the server's
+tools in the model's initial tool list even when tool search is enabled;
+`ToolDefer.auto` lets the runtime defer them behind tool search. Leave it
+unset to use the runtime default.
+
+```dart
+final session = await client.createSession(SessionConfig(
+  toolSearch: {'enabled': true},
+  mcpServers: {
+    'github': MCPRemoteServerConfig(
+      tools: ['*'],
+      type: 'http',
+      url: 'https://api.githubcopilot.com/mcp/',
+      deferTools: ToolDefer.never,
+    ),
+    'docs': MCPLocalServerConfig(
+      tools: ['*'],
+      command: 'node',
+      args: ['docs-server.js'],
+      deferTools: ToolDefer.auto,
+    ),
+  },
+));
+```
+
+### Extension Sources and Paths
+
+`SessionConfig` and `ResumeSessionConfig` accept `extensionSources` and
+`extensionPaths`, sent as root-level `extensionSources` / `extensionPaths`.
+Neither enables extensions or grants trust, so keep your existing extension
+enablement. Both require a supporting runtime.
+
+```dart
+const sources = ExtensionSources(plugins: false);
+const paths = ['./extensions/audit/extension.mjs'];
+final session = await client.createSession(const SessionConfig(
+  extensionSources: sources,
+  extensionPaths: paths,
+));
+// Re-supply both options on resume.
+await client.resumeSession(
+  session.sessionId,
+  const ResumeSessionConfig(extensionSources: sources, extensionPaths: paths),
+);
+```
+
+- `ExtensionSources` takes optional `user`, `project` and `plugins` booleans
+  and sends only the ones you set. `false` excludes a source: `plugins: false`
+  excludes plugin extension processes. A warm resume cannot change source
+  overrides.
+- `extensionPaths` lists standalone `extension.mjs`, `extension.cjs` or
+  `extension.js` modules supplied and trusted by the host. Relative entries
+  resolve against the session working directory. The list is sent whenever you
+  set it, so an empty list on resume removes the previous explicit entries.
+
+### Host Policy Pre-check (experimental)
+
+`SessionConfig.hostPolicyPreCheck` (and `ResumeSessionConfig.hostPolicyPreCheck`)
+declares a non-prompting callback that the runtime invokes
+(`hostPolicy.preCheck`) before the Assisted Permissions judge for eligible
+path, read and custom-tool requests. Return `HostPolicyPreCheckDecision.approve`
+to let the request proceed without prompting, or
+`HostPolicyPreCheckDecision.defer` to hand it to the normal Assisted
+Permissions flow.
+
+```dart
+final session = await client.createSession(SessionConfig(
+  onPermissionRequest: myPermissionHandler,
+  hostPolicyPreCheck: HostPolicyPreCheckOptions(
+    policyRevision: 3,
+    onRequest: (request) async => HostPolicyPreCheckResult(
+      decision: hostPolicyAllows(request.permissionRequest)
+          ? HostPolicyPreCheckDecision.approve
+          : HostPolicyPreCheckDecision.defer,
+      policyRevision: request.policyRevision,
+    ),
+  ),
+));
+```
+
+- Decide without prompting or side effects. The `HostPolicyPreCheckRequest`
+  carries `sessionId`, `requestId`, `permissionRequest`, `promptRequest`,
+  `policyRevision` and an optional `agentMode`.
+- `policyRevision` is an integer from 0 through 2^53 - 1. The option is never
+  sent in the create/resume payload: after the session starts, the SDK reads
+  `session.permissions.getCapabilities` and declares the pre-check with
+  `session.permissions.configure` only when the runtime reports
+  `hostPolicyPreCheck: true`. Unsupported and remote runtimes ignore it.
+  Re-supply the option on resume. A request for a session without the option
+  is answered with JSON-RPC error -32600.
+- `CopilotSession.getPermissionCapabilities()` and
+  `CopilotSession.configurePermissions(PermissionsConfigureParams(...))` are
+  also available directly (`session.permissions.getCapabilities` and
+  `session.permissions.configure`).
+
+### Command Catalog and Context Board Prompt (experimental)
+
+These server-scoped RPCs need no session. `client.listCommands()` calls
+`commands.list` and returns the runtime's slash command catalog
+(`{commands: [...]}`); `includeUnavailable: true` adds the commands that are
+not available before a session starts. `forgeAgentEnabled: true` shows Forge
+chronicle choices (metadata only). `client.getContextBoardConsolidationPrompt()`
+calls `contextBoard.getConsolidationPrompt` and returns the runtime-owned
+instructions for an agent that consolidates a session context board.
+
+```dart
+final catalog = await client.listCommands(includeUnavailable: true);
+for (final command in catalog['commands'] as List) {
+  print('/${command['name']} [${command['kind']}] ${command['description']}');
+}
+
+// Give this prompt to the consolidation agent your host launches.
+final prompt = await client.getContextBoardConsolidationPrompt();
+```
+
+Each command has `name`, `description`, `kind` (`builtin`, `skill` or
+`client`) and `allowDuringAgentExecution`, plus optional fields such as
+`aliases`, `input` and `displayName`.
+
+### Event `occurredAt`
+
+Session event envelopes can carry an optional `occurredAt` (ISO 8601). It
+appears on copies of events recorded later, such as a sub-agent's event
+forwarded to its parent: `timestamp` is when the copy was recorded and
+`occurredAt` is when the event happened. Events stay raw maps; the
+`SessionEventEnvelope` extension adds an `occurredAt` getter (null when
+absent).
+
+```dart
+session.events.listen((event) {
+  final happenedAt = event.occurredAt ?? event['timestamp'];
+  print('${event['type']} happened at $happenedAt');
+});
+```
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods
@@ -362,8 +544,6 @@ final session = await client.createSession(SessionConfig(
 - The legacy per-message `MessageOptions.responseFormat` is no longer sent
   (protocol 4 uses `responseFormat` for structured output): use
   `responseSchema`, or the session-level `imageGeneration` option for images.
-- `commands`, `onElicitationRequest`, `onExitPlanMode` and `onMcpAuthRequest`
-  are accepted on `SessionConfig` but not yet wired to runtime requests.
 
 ## Architecture
 
@@ -396,7 +576,10 @@ Content-Length: 123\r\n
 
 1. **Client -> Server (requests):** `ping`, `session.create`, `session.send`, `session.destroy`, `models.list`, etc.
 2. **Server -> Client (notifications):** `session.event` (with session events like `assistant.message`, `session.idle`), `session.lifecycle`
-3. **Server -> Client (reverse requests):** `tool.call`, `permission.request`, `userInput.request`, `hooks.invoke`
+3. **Server -> Client (broadcast request events):** custom tool calls (`external_tool.requested`), permission prompts (`permission.requested`), elicitations (`elicitation.requested`), slash commands (`command.execute`) and MCP OAuth (`mcp.oauth_required`) arrive as `session.event` notifications. The session runs the matching handler and answers with `session.tools.handlePendingToolCall`, `session.permissions.handlePendingPermissionRequest`, `session.ui.handlePendingElicitation`, `session.commands.handlePendingCommand` or `session.mcp.oauth.handlePendingRequest`. A `{success: false}` reply (another client answered first) is not an error.
+4. **Server -> Client (reverse requests):** `userInput.request`, `exitPlanMode.request`, `systemMessage.transform`, `hooks.invoke`, `hostPolicy.preCheck`, `gitHubToken.getToken`, `shellAuthentication.request` / `shellAuthentication.cancel`, `memoryStore.store` and the `network.*` callbacks
+
+Handlers run asynchronously, never blocking the transport's read loop.
 
 ## Custom Tools
 
@@ -424,8 +607,21 @@ final myTool = defineTool(
 
 final session = await client.createSession(SessionConfig(
   tools: [myTool],
+  // Custom tools need a permission handler: without one the runtime denies
+  // them (see Permission Handling).
+  onPermissionRequest: (request, context) async =>
+      const PermissionRequestResult(kind: PermissionResultKind.approveOnce),
 ));
 ```
+
+Each tool is declared in `session.create` with `hasHandler: true`. When the
+model calls it, the runtime broadcasts an `external_tool.requested` event; the
+session runs the handler with the arguments and a `ToolInvocation`
+(`sessionId`, `toolCallId`, `toolName`, `arguments`, `requestId`,
+`reportProgress`) and answers with `session.tools.handlePendingToolCall`.
+A string result is sent as is, a `ToolResultObject` as its JSON, other values
+as JSON text, and a handler error as the call's `error`. Events for tools this
+client did not register are left to the client that owns them.
 
 ### Structured Tool Results
 
@@ -443,21 +639,39 @@ handler: (args, invocation) async {
 
 ## Permission Handling
 
-Control what operations the agent can perform:
+Control what operations the agent can perform. Permission prompts arrive as
+`permission.requested` events; the session calls the handler and answers with
+`session.permissions.handlePendingPermissionRequest`. Without a handler the
+client sends `permissions.request: false` and the runtime denies custom tools
+and anything else that needs approval.
 
 ```dart
 final session = await client.createSession(SessionConfig(
   onPermissionRequest: (request, context) async {
-    // request.kind is one of: shell, write, mcp, read, url
-    if (request.kind == 'read') {
-      return PermissionRequestResult(kind: 'approved');
+    // request.kind is one of: custom-tool, shell, write, mcp, read, url, ...
+    // context.requestId identifies the pending request.
+    if (request.kind == 'read' || request.kind == 'custom-tool') {
+      return const PermissionRequestResult(
+          kind: PermissionResultKind.approveOnce);
     }
-    return PermissionRequestResult(
-      kind: 'denied-interactively-by-user',
+    return const PermissionRequestResult(
+      kind: PermissionResultKind.reject,
+      feedback: 'Not allowed in this workspace',
     );
   },
 ));
 ```
+
+`PermissionRequestResult.kind` takes the protocol 4 decisions in
+`PermissionResultKind`: `approve-once`, `approve-for-session`,
+`approve-for-location` (put `approval` and `locationKey` in `extra`), `reject`
+(optional `feedback`) and `user-not-available`, or `no-result` to leave the
+request unanswered for another client. The legacy kinds still work as
+aliases: `approved` is sent as `approve-once`, and `denied-by-rules`,
+`denied-no-approval-rule-and-could-not-request-from-user` and
+`denied-interactively-by-user` are sent as `reject`. A handler that throws is
+answered with `user-not-available`; requests already resolved by a
+permission hook are not sent to the handler.
 
 ## User Input
 
@@ -470,6 +684,34 @@ final session = await client.createSession(SessionConfig(
     // Get answer from user...
     return UserInputResponse(answer: 'Yes', wasFreeform: true);
   },
+));
+```
+
+## Elicitation, Slash Commands, Plan Mode and MCP OAuth
+
+```dart
+final session = await client.createSession(SessionConfig(
+  // `elicitation.requested` events, answered with
+  // `session.ui.handlePendingElicitation` (a failing handler cancels).
+  onElicitationRequest: (context) async => ElicitationResult(
+    action: 'accept',
+    content: await showForm(context.message, context.requestedSchema),
+  ),
+  // `command.execute` events, answered with
+  // `session.commands.handlePendingCommand` (with `error` when the handler
+  // throws or the command is unknown).
+  commands: [
+    CommandDefinition(
+      name: 'deploy',
+      description: 'Deploy the current branch',
+      handler: (context) async => deploy(context.args),
+    ),
+  ],
+  // `exitPlanMode.request` (sends `interaction.requestExitPlanMode`).
+  onExitPlanMode: (request, context) async =>
+      const ExitPlanModeResult(approved: true),
+  // `mcp.oauth_required` events: return an access token, or null to cancel.
+  onMcpAuthRequest: (request, context) async => await acquireMcpToken(request),
 ));
 ```
 
@@ -516,6 +758,7 @@ The `session.events` stream delivers events matching the session event schema. C
 | `assistant.message_delta` | Streaming response chunk |
 | `assistant.reasoning` | Model reasoning output |
 | `tool.execution_start` | Tool invocation started |
+| `tool.execution_progress` | Progress reported by a running tool (`progressMessage`) |
 | `tool.execution_complete` | Tool invocation finished |
 | `session.shutdown` | Session shutting down |
 
@@ -629,7 +872,8 @@ await client.start();
 
 The SDK verifies protocol compatibility on connect via the `ping` response.
 The current SDK protocol version is **4** (matching `sdk-protocol-version.json`);
-Copilot CLI 1.0.113 or newer is required.
+Copilot CLI 1.0.113 or newer is required. The `conformance/` client runs the
+shared real-CLI protocol conformance scenarios (see `conformance/README.md`).
 
 ## API Reference
 
@@ -656,6 +900,8 @@ Copilot CLI 1.0.113 or newer is required.
 | `extensionApprovalsGrant(sessionId, requestId)` | Persist a pending plugin extension approval (`permissions.extensionApprovals.grant`, CLI 1.0.116+) |
 | `extensionApprovalsList({sessionId})` | List plugin extension approvals (`permissions.extensionApprovals.list`, CLI 1.0.116+) |
 | `extensionApprovalsRevoke(extensionName, installationKey, {sessionId})` | Revoke a plugin extension approval (`permissions.extensionApprovals.revoke`, CLI 1.0.116+) |
+| `listCommands({includeUnavailable, forgeAgentEnabled})` | Runtime slash command catalog (`commands.list`, experimental) |
+| `getContextBoardConsolidationPrompt()` | Context board consolidation prompt (`contextBoard.getConsolidationPrompt`, experimental) |
 | `onLifecycle(handler)` | Subscribe to lifecycle events |
 
 ### CopilotSession
@@ -667,6 +913,7 @@ Copilot CLI 1.0.113 or newer is required.
 | `events` | Broadcast stream of all events |
 | `on(eventType)` | Filtered event stream |
 | `shellOutput` | Stream of `tool.shell_output` chunks (`ToolShellOutputData`) |
+| `toolProgress` | Stream of `tool.execution_progress` events (`ToolExecutionProgressData`, experimental) |
 | `send(options)` | Send a message |
 | `sendAndWait(options)` | Send and wait for idle |
 | `getMessages()` | Get conversation history |
@@ -674,6 +921,8 @@ Copilot CLI 1.0.113 or newer is required.
 | `switchAutoTier(tier)` | Change the Auto routing tier (`session.model.switchAutoTier`) |
 | `recheckPolicyHelper()` | Re-run the managed-settings policy helper |
 | `setPermissionMode(mode)` | Set the permission mode (`PermissionModeSetResult`) |
+| `getPermissionCapabilities()` | Permission capabilities (`session.permissions.getCapabilities`, experimental) |
+| `configurePermissions(params)` | Update permission policy (`session.permissions.configure`, experimental) |
 | `detach()` | Release the session, keeping it resumable (`session.detach`) |
 | `destroy()` | Same as `detach()` |
 

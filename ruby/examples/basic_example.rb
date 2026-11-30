@@ -89,7 +89,7 @@ begin
     on_permission_request: ->(request, ctx) {
       puts "Permission requested: #{request.kind}"
       # Auto-approve for this example
-      Copilot::PermissionRequestResult.new(kind: Copilot::PermissionKind::APPROVED)
+      Copilot::PermissionRequestResult.new(kind: Copilot::PermissionKind::APPROVE_ONCE)
     },
     on_user_input_request: ->(request, ctx) {
       puts "Agent asks: #{request.question}"

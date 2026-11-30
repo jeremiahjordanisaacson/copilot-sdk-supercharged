@@ -12,11 +12,15 @@
     define_tool/3,
     define_tool/4,
     define_tool/5,
-    normalize_result/1
+    normalize_result/1,
+    report_progress/2
 ]).
 
 %% @doc Define a tool with a name, description, and handler function.
-%% The handler receives a map of parsed arguments and a tool invocation map.
+%% The handler receives a map of parsed arguments and a tool invocation map
+%% (<<"sessionId">>, <<"toolCallId">>, <<"toolName">>, <<"arguments">>,
+%% <<"requestId">>, and <<"traceparent">> / <<"tracestate">> when the runtime
+%% sends them). Pass the invocation to report_progress/2 to report progress.
 -spec define_tool(binary(), binary(), fun()) -> map().
 define_tool(Name, Description, Handler) ->
     define_tool(Name, Description, undefined, Handler).
@@ -84,3 +88,17 @@ normalize_result(Result) ->
         iolist_to_binary(io_lib:format("~p", [Result])),
         success
     ).
+
+%% @doc Report progress for the tool call of `Invocation` (experimental). The
+%% runtime turns each message into a `tool.execution_progress` session event
+%% (`toolCallId`, `progressMessage`) through `session.tools.reportProgress`.
+%% Best-effort: errors (including runtimes that do not support the method)
+%% are ignored, and calls do nothing once the handler has returned or crashed,
+%% or after the session or client has stopped. Always returns `ok`.
+-spec report_progress(map(), binary()) -> ok.
+report_progress(#{report_progress := Report}, Message)
+  when is_function(Report, 1), is_binary(Message) ->
+    _ = (catch Report(Message)),
+    ok;
+report_progress(_Invocation, _Message) ->
+    ok.

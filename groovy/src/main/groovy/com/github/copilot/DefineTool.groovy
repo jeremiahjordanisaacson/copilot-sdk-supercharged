@@ -65,7 +65,9 @@ class DefineTool {
 
     /**
      * Sets the handler closure.
-     * The closure receives (Object args, ToolInvocation invocation) and returns a result.
+     * The closure receives (Object args, ToolInvocation invocation) and returns a result. The
+     * invocation carries the pending {@code requestId} and {@code reportProgress(message)}
+     * (experimental, best-effort tool progress).
      */
     DefineTool handler(Closure handler) {
         this.handler = handler

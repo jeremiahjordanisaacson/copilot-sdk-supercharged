@@ -1,5 +1,6 @@
 ' Copyright (c) Microsoft Corporation. All rights reserved.
 
+Imports System.Text.Json
 Imports System.Text.Json.Serialization
 
 Namespace GitHub.Copilot.SDK
@@ -340,6 +341,24 @@ Namespace GitHub.Copilot.SDK
         ''' <summary>Persists agent memories (sends state.hasMemoryStore).</summary>
         Public Property OnStoreMemory As Func(Of StoredMemory, Task)
 
+        ' --- v3.2.0 session options ---
+
+        ''' <summary>
+        ''' Extension discovery sources (root-level <c>extensionSources</c>); only the members that are
+        ''' set are sent. For example <c>Plugins = False</c> excludes plugin extension processes.
+        ''' </summary>
+        Public Property ExtensionSources As ExtensionSources
+
+        ''' <summary>
+        ''' Standalone extension.mjs / extension.cjs / extension.js modules trusted by the host
+        ''' (root-level <c>extensionPaths</c>). Sent whenever set, including an empty list. Relative
+        ''' paths resolve against the session working directory.
+        ''' </summary>
+        Public Property ExtensionPaths As List(Of String)
+
+        ''' <summary>Host policy pre-check callback (experimental; never sent in the create payload).</summary>
+        Public Property HostPolicyPreCheck As HostPolicyPreCheckOptions
+
     End Class
 
     ''' <summary>
@@ -473,6 +492,23 @@ Namespace GitHub.Copilot.SDK
 
         ''' <summary>Persists agent memories (sends state.hasMemoryStore).</summary>
         Public Property OnStoreMemory As Func(Of StoredMemory, Task)
+
+        ' --- v3.2.0 session options ---
+
+        ''' <summary>
+        ''' Extension discovery sources (root-level <c>extensionSources</c>). Warm resumes cannot
+        ''' change source overrides.
+        ''' </summary>
+        Public Property ExtensionSources As ExtensionSources
+
+        ''' <summary>
+        ''' Host-trusted extension module paths (root-level <c>extensionPaths</c>). Sent whenever set;
+        ''' an empty list removes the entries supplied earlier.
+        ''' </summary>
+        Public Property ExtensionPaths As List(Of String)
+
+        ''' <summary>Host policy pre-check callback (experimental). Re-supply it on every resume.</summary>
+        Public Property HostPolicyPreCheck As HostPolicyPreCheckOptions
 
     End Class
 
@@ -645,35 +681,128 @@ Namespace GitHub.Copilot.SDK
     Public Delegate Function PermissionHandler(request As PermissionRequest) As Task(Of PermissionResponse)
 
     ''' <summary>
-    ''' A permission request from the assistant (e.g. to run a command).
+    ''' A permission request from the runtime, delivered by a <c>permission.requested</c> session
+    ''' event (for example to run a custom tool, read a file, or run a shell command).
     ''' </summary>
     Public Class PermissionRequest
 
+        ''' <summary>The permission kind (same value as <see cref="Kind"/>; kept for compatibility).</summary>
         <JsonPropertyName("type")>
         Public Property Type As String
 
+        ''' <summary>The tool name for tool permission kinds (same value as <see cref="ToolName"/>).</summary>
         <JsonPropertyName("tool")>
         Public Property Tool As String
 
+        ''' <summary>The tool description, or the runtime's stated intention for other kinds.</summary>
         <JsonPropertyName("description")>
         Public Property Description As String
 
+        ''' <summary>The tool arguments (<c>args</c>) as a <see cref="JsonElement"/>, when the request has them.</summary>
         <JsonPropertyName("input")>
         Public Property Input As Object
+
+        ''' <summary>
+        ''' The permission kind: "custom-tool", "read", "write", "shell", "url", "mcp", and so on.
+        ''' </summary>
+        <JsonPropertyName("kind")>
+        Public Property Kind As String
+
+        ''' <summary>The tool name for tool permission kinds.</summary>
+        <JsonPropertyName("toolName")>
+        Public Property ToolName As String
+
+        ''' <summary>The tool call that triggered the request, when the runtime sends one.</summary>
+        <JsonPropertyName("toolCallId")>
+        Public Property ToolCallId As String
+
+        ''' <summary>Id of the pending permission request (<c>requestId</c> of the event).</summary>
+        <JsonPropertyName("requestId")>
+        Public Property RequestId As String
+
+        ''' <summary>The session the request belongs to.</summary>
+        <JsonPropertyName("sessionId")>
+        Public Property SessionId As String
+
+        ''' <summary>The runtime's full permission request object (kind-specific fields included).</summary>
+        <JsonPropertyName("permissionRequest")>
+        Public Property PermissionRequestJson As JsonElement?
+
+        ''' <summary>The user-facing gate (<c>promptRequest</c>), when the runtime sends one.</summary>
+        <JsonPropertyName("promptRequest")>
+        Public Property PromptRequest As JsonElement?
+
+        ''' <summary>The agent mode captured for the request, when available.</summary>
+        <JsonPropertyName("agentMode")>
+        Public Property AgentMode As String
+
+        ''' <summary>The session's permission mode, when available.</summary>
+        <JsonPropertyName("permissionMode")>
+        Public Property PermissionMode As String
 
     End Class
 
     ''' <summary>
-    ''' Response to a permission request.
+    ''' Response to a permission request. Set <see cref="Kind"/> to a protocol 4 decision
+    ''' (<see cref="PermissionDecisionKind"/>), or use the legacy <see cref="Allowed"/> flag:
+    ''' True is sent as "approve-once" and False as "reject" (with <see cref="Reason"/> as feedback).
     ''' </summary>
     Public Class PermissionResponse
 
-        ''' <summary>Whether the action is allowed.</summary>
+        ''' <summary>Whether the action is allowed (legacy; used when <see cref="Kind"/> is not set).</summary>
         Public Property Allowed As Boolean
 
-        ''' <summary>Optional reason for denial.</summary>
+        ''' <summary>Optional reason for a denial, sent as the rejection's <c>feedback</c>.</summary>
         Public Property Reason As String
 
+        ''' <summary>
+        ''' Decision kind: "approve-once", "approve-for-session", "approve-for-location", "reject",
+        ''' "user-not-available", or "no-result" (do not answer). Legacy values are mapped:
+        ''' "approved" and "allow" to "approve-once"; "denied-*" and "deny" to "reject".
+        ''' </summary>
+        Public Property Kind As String
+
+    End Class
+
+    ''' <summary>
+    ''' Protocol 4 permission decision kinds for <see cref="PermissionResponse.Kind"/>.
+    ''' </summary>
+    Public NotInheritable Class PermissionDecisionKind
+        Private Sub New()
+        End Sub
+
+        ''' <summary>Approve this request only.</summary>
+        Public Const ApproveOnce As String = "approve-once"
+        ''' <summary>Approve and remember for the rest of the session.</summary>
+        Public Const ApproveForSession As String = "approve-for-session"
+        ''' <summary>Approve and remember for this location.</summary>
+        Public Const ApproveForLocation As String = "approve-for-location"
+        ''' <summary>Reject the request (optional feedback in <see cref="PermissionResponse.Reason"/>).</summary>
+        Public Const Reject As String = "reject"
+        ''' <summary>No user is available to decide.</summary>
+        Public Const UserNotAvailable As String = "user-not-available"
+        ''' <summary>Do not answer the request (another client decides).</summary>
+        Public Const NoResult As String = "no-result"
+
+        ''' <summary>
+        ''' Maps a response to the wire decision kind: protocol 4 kinds pass through, legacy
+        ''' approvals become "approve-once" and legacy denials become "reject".
+        ''' </summary>
+        Public Shared Function ToWireKind(response As PermissionResponse) As String
+            If response Is Nothing Then Return UserNotAvailable
+            Dim kind = response.Kind
+            If String.IsNullOrEmpty(kind) Then Return If(response.Allowed, ApproveOnce, Reject)
+            Select Case kind.ToLowerInvariant()
+                Case ApproveOnce, ApproveForSession, ApproveForLocation, Reject, UserNotAvailable, NoResult
+                    Return kind.ToLowerInvariant()
+                Case "approved", "allow", "allowed", "approve"
+                    Return ApproveOnce
+                Case "deny", "denied"
+                    Return Reject
+            End Select
+            If kind.StartsWith("denied", StringComparison.OrdinalIgnoreCase) Then Return Reject
+            Return kind
+        End Function
     End Class
 
     ''' <summary>
@@ -739,7 +868,7 @@ Namespace GitHub.Copilot.SDK
     End Class
 
     ''' <summary>
-    ''' Request from the assistant for structured elicitation.
+    ''' Request from the runtime for structured user input (<c>elicitation.requested</c>).
     ''' </summary>
     Public Class ElicitationRequest
 
@@ -749,11 +878,40 @@ Namespace GitHub.Copilot.SDK
         <JsonPropertyName("title")>
         Public Property Title As String
 
+        ''' <summary>Message describing what information is needed.</summary>
         <JsonPropertyName("message")>
         Public Property Message As String
 
         <JsonPropertyName("options")>
         Public Property Options As List(Of ElicitationOption)
+
+        ''' <summary>Id of the pending elicitation request.</summary>
+        <JsonPropertyName("requestId")>
+        Public Property RequestId As String
+
+        ''' <summary>The session the request belongs to.</summary>
+        <JsonPropertyName("sessionId")>
+        Public Property SessionId As String
+
+        ''' <summary>JSON Schema of the requested form fields (form mode), when sent.</summary>
+        <JsonPropertyName("requestedSchema")>
+        Public Property RequestedSchema As JsonElement?
+
+        ''' <summary>"form" (structured input) or "url" (browser redirect); Nothing means form.</summary>
+        <JsonPropertyName("mode")>
+        Public Property Mode As String
+
+        ''' <summary>The source that initiated the request (an MCP server name, or Nothing for the agent).</summary>
+        <JsonPropertyName("elicitationSource")>
+        Public Property ElicitationSource As String
+
+        ''' <summary>URL to open in the user's browser (url mode).</summary>
+        <JsonPropertyName("url")>
+        Public Property Url As String
+
+        ''' <summary>The request's opaque <c>_meta</c> object, when sent.</summary>
+        <JsonPropertyName("_meta")>
+        Public Property Meta As JsonElement?
 
     End Class
 
@@ -771,12 +929,22 @@ Namespace GitHub.Copilot.SDK
     End Class
 
     ''' <summary>
-    ''' Response to an elicitation request.
+    ''' Response to an elicitation request. Set <see cref="Action"/> ("accept", "decline" or
+    ''' "cancel") and, for accept, <see cref="Content"/>. The legacy <see cref="Result"/> is used as
+    ''' the action when <see cref="Action"/> is not set.
     ''' </summary>
     Public Class ElicitationResponse
 
         <JsonPropertyName("result")>
         Public Property Result As String
+
+        ''' <summary>"accept", "decline" or "cancel".</summary>
+        <JsonPropertyName("action")>
+        Public Property Action As String
+
+        ''' <summary>The submitted form values (accept only).</summary>
+        <JsonPropertyName("content")>
+        Public Property Content As Dictionary(Of String, Object)
 
     End Class
 
@@ -817,6 +985,27 @@ Namespace GitHub.Copilot.SDK
         Public Property Env As Dictionary(Of String, String)
         Public Property Cwd As String
 
+        ''' <summary>
+        ''' "never" keeps the server's tools in the model's initial tool list even when tool search is
+        ''' enabled; "auto" lets the runtime defer them behind tool search (see <see cref="McpDeferTools"/>).
+        ''' Nothing uses the runtime default. Sent as <c>deferTools</c> only when set.
+        ''' </summary>
+        Public Property DeferTools As String
+
+        ''' <summary>Builds the <c>mcp.servers</c> wire entry (camelCase keys, unset options omitted).</summary>
+        Public Function ToWire() As Dictionary(Of String, Object)
+            Dim d As New Dictionary(Of String, Object)
+            If Not String.IsNullOrEmpty(Type) Then d("type") = Type
+            d("command") = Command
+            If Args IsNot Nothing Then d("args") = Args
+            If Env IsNot Nothing Then d("env") = Env
+            If Not String.IsNullOrEmpty(Cwd) Then d("cwd") = Cwd
+            If Tools IsNot Nothing Then d("tools") = Tools
+            If Timeout.HasValue Then d("timeout") = Timeout.Value
+            If Not String.IsNullOrEmpty(DeferTools) Then d("deferTools") = DeferTools
+            Return d
+        End Function
+
     End Class
 
     ''' <summary>
@@ -830,6 +1019,38 @@ Namespace GitHub.Copilot.SDK
         Public Property Url As String
         Public Property Headers As Dictionary(Of String, String)
 
+        ''' <summary>
+        ''' "never" keeps the server's tools in the model's initial tool list even when tool search is
+        ''' enabled; "auto" lets the runtime defer them behind tool search (see <see cref="McpDeferTools"/>).
+        ''' Nothing uses the runtime default. Sent as <c>deferTools</c> only when set.
+        ''' </summary>
+        Public Property DeferTools As String
+
+        ''' <summary>Builds the <c>mcp.servers</c> wire entry (camelCase keys, unset options omitted).</summary>
+        Public Function ToWire() As Dictionary(Of String, Object)
+            Dim d As New Dictionary(Of String, Object)
+            If Not String.IsNullOrEmpty(Type) Then d("type") = Type
+            d("url") = Url
+            If Headers IsNot Nothing Then d("headers") = Headers
+            If Tools IsNot Nothing Then d("tools") = Tools
+            If Timeout.HasValue Then d("timeout") = Timeout.Value
+            If Not String.IsNullOrEmpty(DeferTools) Then d("deferTools") = DeferTools
+            Return d
+        End Function
+
+    End Class
+
+    ''' <summary>
+    ''' Values for an MCP server's <c>DeferTools</c>.
+    ''' </summary>
+    Public NotInheritable Class McpDeferTools
+        Private Sub New()
+        End Sub
+
+        ''' <summary>The runtime may defer the server's tools behind tool search.</summary>
+        Public Const Auto As String = "auto"
+        ''' <summary>The server's tools stay in the model's initial tool list.</summary>
+        Public Const Never As String = "never"
     End Class
 
     ' -----------------------------------------------------------------------
@@ -931,6 +1152,14 @@ Namespace GitHub.Copilot.SDK
 
         <JsonPropertyName("sessionId")>
         Public Property SessionId As String
+
+        ''' <summary>
+        ''' ISO 8601 time the event originally happened, when the runtime sends it. Set on copies of
+        ''' events recorded later, such as a sub-agent's event forwarded to its parent:
+        ''' <see cref="Timestamp"/> is when the copy was recorded and OccurredAt is when the event happened.
+        ''' </summary>
+        <JsonPropertyName("occurredAt")>
+        Public Property OccurredAt As String
 
     End Class
 
@@ -1108,6 +1337,33 @@ Namespace GitHub.Copilot.SDK
     End Class
 
     ''' <summary>
+    ''' Event "tool.execution_progress": a progress report for a running tool call (for example one
+    ''' sent with <see cref="ToolInvocation.ReportProgressAsync"/>).
+    ''' </summary>
+    Public Class ToolExecutionProgressEvent
+        Inherits SessionEvent
+
+        <JsonPropertyName("data")>
+        Public Property Data As ToolExecutionProgressData
+
+    End Class
+
+    ''' <summary>
+    ''' Payload of a <see cref="ToolExecutionProgressEvent"/>.
+    ''' </summary>
+    Public Class ToolExecutionProgressData
+
+        ''' <summary>Tool call the progress belongs to.</summary>
+        <JsonPropertyName("toolCallId")>
+        Public Property ToolCallId As String
+
+        ''' <summary>The progress message, verbatim.</summary>
+        <JsonPropertyName("progressMessage")>
+        Public Property ProgressMessage As String
+
+    End Class
+
+    ''' <summary>
     ''' Model information returned by ListModels.
     ''' </summary>
     Public Class ModelInfo
@@ -1208,7 +1464,7 @@ Namespace GitHub.Copilot.SDK
     End Class
 
     ''' <summary>
-    ''' Arguments passed to an MCP OAuth host-token handler.
+    ''' Arguments passed to an MCP OAuth host-token handler (<c>mcp.oauth_required</c>).
     ''' </summary>
     Public Class McpAuthRequest
 
@@ -1217,6 +1473,18 @@ Namespace GitHub.Copilot.SDK
 
         <JsonPropertyName("serverName")>
         Public Property ServerName As String
+
+        ''' <summary>Id of the pending OAuth request.</summary>
+        <JsonPropertyName("requestId")>
+        Public Property RequestId As String
+
+        ''' <summary>URL of the MCP server that requires OAuth.</summary>
+        <JsonPropertyName("serverUrl")>
+        Public Property ServerUrl As String
+
+        ''' <summary>Why the runtime asks for host-provided OAuth credentials.</summary>
+        <JsonPropertyName("reason")>
+        Public Property Reason As String
 
     End Class
 
@@ -2377,6 +2645,353 @@ Namespace GitHub.Copilot.SDK
         ''' <summary>Whether a matching approval was revoked.</summary>
         <JsonPropertyName("revoked")>
         Public Property Revoked As Boolean
+
+    End Class
+
+    ' -----------------------------------------------------------------------
+    '  v3.2.0: tool progress, extension sources, host policy pre-check,
+    '  permission capabilities, runtime command catalog
+    ' -----------------------------------------------------------------------
+
+    ''' <summary>
+    ''' Context passed to a <see cref="DefineTool.InvocationHandler"/> for one tool call.
+    ''' </summary>
+    Public Class ToolInvocation
+
+        Private ReadOnly _report As Func(Of String, Task)
+        Private _active As Boolean = True
+
+        ''' <summary>Creates an invocation that reports progress through <paramref name="report"/>.</summary>
+        Friend Sub New(report As Func(Of String, Task))
+            _report = report
+        End Sub
+
+        ''' <summary>The session the tool call belongs to.</summary>
+        Public Property SessionId As String
+
+        ''' <summary>The tool call id from the model.</summary>
+        Public Property ToolCallId As String
+
+        ''' <summary>The tool name.</summary>
+        Public Property ToolName As String
+
+        ''' <summary>The tool arguments.</summary>
+        Public Property Arguments As JsonElement
+
+        ''' <summary>
+        ''' The runtime's pending external tool request id (<c>requestId</c> of the
+        ''' <c>external_tool.requested</c> event).
+        ''' </summary>
+        Public Property RequestId As String
+
+        ''' <summary>
+        ''' Reports progress for this tool call (experimental). Sends <c>session.tools.reportProgress</c>;
+        ''' the runtime turns each report into a <c>tool.execution_progress</c> session event
+        ''' (<see cref="ToolExecutionProgressEvent"/>) carrying this call's ToolCallId and the message
+        ''' verbatim. Best-effort: failures (including runtimes without the method, such as CLI 1.0.113)
+        ''' are swallowed and never fail the tool call. Calls after the handler returned or failed, or
+        ''' after the session or client disconnected, do nothing.
+        ''' </summary>
+        Public Async Function ReportProgressAsync(message As String) As Task
+            If Not _active OrElse _report Is Nothing Then Return
+            Try
+                Await _report(message)
+            Catch
+                ' Progress is best-effort.
+            End Try
+        End Function
+
+        ''' <summary>Disables reporting once the handler finished (handlers may keep the invocation).</summary>
+        Friend Sub Disable()
+            _active = False
+        End Sub
+
+    End Class
+
+    ''' <summary>
+    ''' Extension discovery sources (session option <c>ExtensionSources</c>, wire <c>extensionSources</c>).
+    ''' Only the members that are set are sent. Selecting sources neither enables extensions nor grants trust.
+    ''' </summary>
+    Public Class ExtensionSources
+
+        ''' <summary>User-level extensions.</summary>
+        Public Property User As Boolean?
+
+        ''' <summary>Project-level extensions.</summary>
+        Public Property Project As Boolean?
+
+        ''' <summary>Extensions provided by installed plugins (False excludes plugin extension processes).</summary>
+        Public Property Plugins As Boolean?
+
+        ''' <summary>Builds the wire object with only the members that are set.</summary>
+        Public Function ToWire() As Dictionary(Of String, Object)
+            Dim d As New Dictionary(Of String, Object)
+            If User.HasValue Then d("user") = User.Value
+            If Project.HasValue Then d("project") = Project.Value
+            If Plugins.HasValue Then d("plugins") = Plugins.Value
+            Return d
+        End Function
+
+    End Class
+
+    ''' <summary>
+    ''' Decisions a host policy pre-check can return (<see cref="HostPolicyPreCheckResult.Decision"/>).
+    ''' </summary>
+    Public NotInheritable Class HostPolicyPreCheckDecision
+        Private Sub New()
+        End Sub
+
+        ''' <summary>The request proceeds without prompting.</summary>
+        Public Const Approve As String = "approve"
+        ''' <summary>The request goes to the normal Assisted Permissions flow.</summary>
+        Public Const Defer As String = "defer"
+    End Class
+
+    ''' <summary>
+    ''' A <c>hostPolicy.preCheck</c> request from the runtime (experimental).
+    ''' </summary>
+    Public Class HostPolicyPreCheckRequest
+
+        <JsonPropertyName("sessionId")>
+        Public Property SessionId As String
+
+        ''' <summary>Runtime-generated correlation id of the permission request.</summary>
+        <JsonPropertyName("requestId")>
+        Public Property RequestId As String
+
+        ''' <summary>The exact permission request (same shape as <c>permission.requested</c> data.permissionRequest).</summary>
+        <JsonPropertyName("permissionRequest")>
+        Public Property PermissionRequest As JsonElement
+
+        ''' <summary>The exact user-facing gate (same shape as <c>permission.requested</c> data.promptRequest).</summary>
+        <JsonPropertyName("promptRequest")>
+        Public Property PromptRequest As JsonElement
+
+        ''' <summary>Agent mode captured for the request, when available.</summary>
+        <JsonPropertyName("agentMode")>
+        Public Property AgentMode As String
+
+        ''' <summary>The live policy revision whose decision the runtime will accept.</summary>
+        <JsonPropertyName("policyRevision")>
+        Public Property PolicyRevision As Long
+
+    End Class
+
+    ''' <summary>
+    ''' The host's pre-check answer: <see cref="Decision"/> is <see cref="HostPolicyPreCheckDecision.Approve"/>
+    ''' or <see cref="HostPolicyPreCheckDecision.Defer"/>, made with policy revision <see cref="PolicyRevision"/>.
+    ''' </summary>
+    Public Class HostPolicyPreCheckResult
+
+        <JsonPropertyName("decision")>
+        Public Property Decision As String
+
+        <JsonPropertyName("policyRevision")>
+        Public Property PolicyRevision As Long
+
+    End Class
+
+    ''' <summary>
+    ''' Session option <c>HostPolicyPreCheck</c> (experimental): a non-prompting host policy callback the
+    ''' runtime may consult before the Assisted Permissions judge for eligible path, read and custom-tool
+    ''' requests. The callback must decide without prompting or side effects. Never sent in the
+    ''' create/resume payload; re-supply it on resume. Unsupported and remote runtimes ignore it.
+    ''' </summary>
+    Public Class HostPolicyPreCheckOptions
+
+        ''' <summary>Host policy revision, 0 through 2^53 - 1.</summary>
+        Public Property PolicyRevision As Long
+
+        ''' <summary>Answers <c>hostPolicy.preCheck</c> requests.</summary>
+        Public Property OnRequest As Func(Of HostPolicyPreCheckRequest, Task(Of HostPolicyPreCheckResult))
+
+    End Class
+
+    ''' <summary>
+    ''' Result of <c>session.permissions.getCapabilities</c> (<see cref="CopilotSession.GetPermissionCapabilitiesAsync"/>).
+    ''' </summary>
+    Public Class PermissionsCapabilities
+
+        ''' <summary>Whether LLM-assisted approval is enabled for the session.</summary>
+        <JsonPropertyName("assistedApproval")>
+        Public Property AssistedApproval As Boolean
+
+        ''' <summary>Whether managed policy currently permits unconditional approval.</summary>
+        <JsonPropertyName("bypassPermissions")>
+        Public Property BypassPermissions As Boolean
+
+        ''' <summary>Whether the session supports the <c>hostPolicy.preCheck</c> capability (Nothing when not reported).</summary>
+        <JsonPropertyName("hostPolicyPreCheck")>
+        Public Property HostPolicyPreCheck As Boolean?
+
+    End Class
+
+    ''' <summary>
+    ''' Host policy pre-check declaration sent with <c>session.permissions.configure</c>.
+    ''' </summary>
+    Public Class HostPolicyPreCheckDeclaration
+
+        ''' <summary>Whether this connection declares the host policy pre-check (False disables it).</summary>
+        Public Property Enabled As Boolean
+
+        ''' <summary>Host policy revision, 0 through 2^53 - 1.</summary>
+        Public Property PolicyRevision As Long
+
+    End Class
+
+    ''' <summary>
+    ''' Params of <c>session.permissions.configure</c>: a patch where every member is optional and only
+    ''' the members that are set are sent.
+    ''' </summary>
+    Public Class PermissionsConfigureParams
+
+        ''' <summary>Auto-approve tool permission requests without prompting.</summary>
+        Public Property ApproveAllToolPermissionRequests As Boolean?
+
+        ''' <summary>Auto-approve path/URL read permission requests.</summary>
+        Public Property ApproveAllReadPermissionRequests As Boolean?
+
+        ''' <summary>Instructions appended to the assisted-approval judge's system prompt ("" clears them).</summary>
+        Public Property AssistedApprovalInstructions As String
+
+        ''' <summary>Declares that this connection's permission handler applies non-human host policy.</summary>
+        Public Property HostPolicyPermissionHandler As Boolean?
+
+        ''' <summary>Declares (or disables) the host policy pre-check.</summary>
+        Public Property HostPolicyPreCheck As HostPolicyPreCheckDeclaration
+
+        ''' <summary>Builds the wire params (without sessionId) with only the members that are set.</summary>
+        Public Function ToWire() As Dictionary(Of String, Object)
+            Dim d As New Dictionary(Of String, Object)
+            If ApproveAllToolPermissionRequests.HasValue Then d("approveAllToolPermissionRequests") = ApproveAllToolPermissionRequests.Value
+            If ApproveAllReadPermissionRequests.HasValue Then d("approveAllReadPermissionRequests") = ApproveAllReadPermissionRequests.Value
+            If AssistedApprovalInstructions IsNot Nothing Then d("assistedApprovalInstructions") = AssistedApprovalInstructions
+            If HostPolicyPermissionHandler.HasValue Then d("hostPolicyPermissionHandler") = HostPolicyPermissionHandler.Value
+            If HostPolicyPreCheck IsNot Nothing Then
+                d("hostPolicyPreCheck") = New Dictionary(Of String, Object) From {
+                    {"enabled", HostPolicyPreCheck.Enabled},
+                    {"policyRevision", HostPolicyPreCheck.PolicyRevision}
+                }
+            End If
+            Return d
+        End Function
+
+    End Class
+
+    ''' <summary>
+    ''' A literal choice a slash command input accepts.
+    ''' </summary>
+    Public Class SlashCommandInputChoice
+
+        <JsonPropertyName("name")>
+        Public Property Name As String
+
+        <JsonPropertyName("description")>
+        Public Property Description As String
+
+    End Class
+
+    ''' <summary>
+    ''' Input hint of a slash command.
+    ''' </summary>
+    Public Class SlashCommandInput
+
+        ''' <summary>Hint shown when no input was provided.</summary>
+        <JsonPropertyName("hint")>
+        Public Property Hint As String
+
+        ''' <summary>Literal choices the input accepts, when offered.</summary>
+        <JsonPropertyName("choices")>
+        Public Property Choices As List(Of SlashCommandInputChoice)
+
+        ''' <summary>Whether the command requires non-empty input.</summary>
+        <JsonPropertyName("required")>
+        Public Property Required As Boolean?
+
+        ''' <summary>Completion hint, for example "directory".</summary>
+        <JsonPropertyName("completion")>
+        Public Property Completion As String
+
+        ''' <summary>Whether the full text after the command name is passed as a single argument.</summary>
+        <JsonPropertyName("preserveMultilineInput")>
+        Public Property PreserveMultilineInput As Boolean?
+
+    End Class
+
+    ''' <summary>
+    ''' A slash command in the runtime command catalog (<c>commands.list</c>).
+    ''' </summary>
+    Public Class SlashCommandInfo
+
+        ''' <summary>Canonical command name without a leading slash.</summary>
+        <JsonPropertyName("name")>
+        Public Property Name As String
+
+        ''' <summary>Human-readable description.</summary>
+        <JsonPropertyName("description")>
+        Public Property Description As String
+
+        ''' <summary>"builtin" (implemented by the runtime), "skill" or "client" (registered by an SDK client).</summary>
+        <JsonPropertyName("kind")>
+        Public Property Kind As String
+
+        ''' <summary>Whether the command may run while an agent turn is active.</summary>
+        <JsonPropertyName("allowDuringAgentExecution")>
+        Public Property AllowDuringAgentExecution As Boolean
+
+        ''' <summary>Display name, including the leading slash.</summary>
+        <JsonPropertyName("displayName")>
+        Public Property DisplayName As String
+
+        ''' <summary>Command source, such as runtime, skill, or protocol-client.</summary>
+        <JsonPropertyName("source")>
+        Public Property Source As String
+
+        ''' <summary>Canonical aliases without leading slashes.</summary>
+        <JsonPropertyName("aliases")>
+        Public Property Aliases As List(Of String)
+
+        ''' <summary>Optional input hint.</summary>
+        <JsonPropertyName("input")>
+        Public Property Input As SlashCommandInput
+
+        ''' <summary>Whether invoking it stops processing the queued commands.</summary>
+        <JsonPropertyName("stopsQueueProcessing")>
+        Public Property StopsQueueProcessing As Boolean?
+
+        ''' <summary>Whether the command can be the first message in a session.</summary>
+        <JsonPropertyName("availableAtSessionStart")>
+        Public Property AvailableAtSessionStart As Boolean?
+
+        ''' <summary>Nested terminal argument grammar (ArgsSpec JSON).</summary>
+        <JsonPropertyName("cliArgsJson")>
+        Public Property CliArgsJson As String
+
+        ''' <summary>Skill that provides the command.</summary>
+        <JsonPropertyName("skillName")>
+        Public Property SkillName As String
+
+        ''' <summary>Plugin that provides the command.</summary>
+        <JsonPropertyName("pluginName")>
+        Public Property PluginName As String
+
+        ''' <summary>Whether the command is experimental.</summary>
+        <JsonPropertyName("experimental")>
+        Public Property Experimental As Boolean?
+
+        ''' <summary>Whether the command may be the target of /every and /after schedules.</summary>
+        <JsonPropertyName("schedulable")>
+        Public Property Schedulable As Boolean?
+
+    End Class
+
+    ''' <summary>
+    ''' Result of <c>commands.list</c> (<see cref="CopilotClient.ListCommandsAsync"/>).
+    ''' </summary>
+    Public Class CommandList
+
+        <JsonPropertyName("commands")>
+        Public Property Commands As New List(Of SlashCommandInfo)
 
     End Class
 

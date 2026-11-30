@@ -61,7 +61,7 @@ waitFor main()
 
 ## Commands and UI Elicitation
 
-**Scenario:** Handle elicitation requests from the model.
+**Scenario:** Answer elicitation (form) requests from the agent and handle a slash command.
 
 ```nim
 import std/[asyncdispatch, json]
@@ -69,22 +69,25 @@ import copilot_sdk
 
 proc main() {.async.} =
   let client = newCopilotClient()
-
-  client.elicitationHandler = proc(req: ElicitationRequest): string =
-    echo "Model asks: ", req.message
-    for i, option in req.options:
-      echo "  ", i + 1, ") ", option
-    stdout.write("Your choice: ")
-    stdin.readLine()
-
   await client.start()
   defer: client.stop()
 
   let session = await client.createSession(newSessionConfig(
     systemPrompt = "You are a deployment assistant.",
+    # elicitation.requested events, answered with session.ui.handlePendingElicitation
+    onElicitationRequest = proc(ctx: ElicitationContext): ElicitationResult =
+      echo "Model asks: ", ctx.message
+      stdout.write("Confirm (y/n): ")
+      if stdin.readLine() == "y":
+        ElicitationResult(action: "accept", content: %*{"confirmed": true})
+      else:
+        ElicitationResult(action: "decline"),
+    # command.execute events, answered with session.commands.handlePendingCommand
+    commands = @[CommandDefinition(name: "deploy", description: "Deploy the current branch",
+      handler: proc(ctx: CommandContext) = echo "Deploying with args: ", ctx.args)],
   ))
 
-  let response = await session.sendAndWait(newMessageOptions("/deploy"))
+  let response = await session.sendAndWait(newMessageOptions("/deploy staging"))
   echo "Response: ", response.message
 
 waitFor main()

@@ -65,7 +65,15 @@
     extension_approval/1,
     extension_approvals_grant_result/1,
     extension_approvals_list_result/1,
-    extension_approvals_revoke_result/1
+    extension_approvals_revoke_result/1,
+    %% v3.2.0 helpers (MCP tool deferral, extension sources, host policy
+    %% pre-check, legacy permission kinds, event occurredAt)
+    mcp_server_config/1,
+    mcp_servers/1,
+    extension_sources/1,
+    host_policy_pre_check_result/2,
+    permission_decision/1,
+    event_occurred_at/1
 ]).
 
 %% ---------------------------------------------------------------------------
@@ -167,7 +175,14 @@
     refresh_custom_instructions :: boolean() | undefined,
     allow_transcript_recovery :: boolean() | undefined,
     image_generation         :: map() | undefined,
-    autopilot                :: map() | undefined
+    autopilot                :: map() | undefined,
+    %% v3.2.0 session options
+    %% Extension discovery sources #{user, project, plugins} (extensionSources)
+    extension_sources        :: map() | undefined,
+    %% Host-trusted standalone extension modules (extensionPaths; [] is sent too)
+    extension_paths          :: [binary()] | undefined,
+    %% Host policy pre-check #{policy_revision, on_request} (never sent)
+    host_policy_pre_check    :: map() | undefined
 }).
 
 -record(command_context, {
@@ -203,7 +218,9 @@
     timestamp :: binary() | undefined,
     parent_id :: binary() | undefined,
     agent_id :: binary() | undefined,
-    ephemeral :: boolean() | undefined
+    ephemeral :: boolean() | undefined,
+    %% When the event originally happened (`occurredAt`)
+    occurred_at :: binary() | undefined
 }).
 
 -record(tool_definition, {
@@ -224,7 +241,9 @@
     session_id   :: binary(),
     tool_call_id :: binary(),
     tool_name    :: binary(),
-    arguments    :: map()
+    arguments    :: map(),
+    %% Pending external tool request id (`external_tool.requested`)
+    request_id   :: binary() | undefined
 }).
 
 -record(permission_request_result, {
@@ -391,6 +410,33 @@ permission_result(Kind, undefined) ->
     permission_result(Kind);
 permission_result(Kind, DecisionContext) ->
     (permission_result(Kind))#{<<"decisionContext">> => DecisionContext}.
+
+%% @doc Normalize an `on_permission_request` answer into the protocol 4
+%% decision sent with `session.permissions.handlePendingPermissionRequest`:
+%% `{Result, DecisionContext}` (`undefined` when there is none), or
+%% `no_result` when nothing must be sent. Accepts the permission_result/1,2
+%% atoms and maps, and PermissionDecision wire maps; a `decisionContext` in
+%% the answer moves next to the result. Legacy kinds are mapped, because the
+%% runtime fails the tool call for them: <<"approved">> becomes
+%% <<"approve-once">> and every <<"denied-...">> kind becomes <<"reject">>.
+-spec permission_decision(term()) -> no_result | {map(), map() | undefined}.
+permission_decision(Kind) when is_atom(Kind); is_tuple(Kind) ->
+    permission_decision(permission_result(Kind));
+permission_decision(#{<<"kind">> := <<"no-result">>}) ->
+    no_result;
+permission_decision(#{<<"kind">> := Kind} = Answer) when is_binary(Kind) ->
+    {DecisionContext, Result} = case maps:take(<<"decisionContext">>, Answer) of
+        {Context, Rest} -> {Context, Rest};
+        error           -> {undefined, Answer}
+    end,
+    {protocol_permission_result(Kind, Result), DecisionContext}.
+
+protocol_permission_result(<<"approved">>, _Result) ->
+    #{<<"kind">> => <<"approve-once">>};
+protocol_permission_result(<<"denied", _/binary>>, Result) ->
+    maps:with([<<"kind">>, <<"feedback">>], Result#{<<"kind">> => <<"reject">>});
+protocol_permission_result(_Kind, Result) ->
+    Result.
 
 %% @doc Answer for an `on_exit_plan_mode_request` handler: whether the user
 %% approved leaving plan mode.
@@ -754,9 +800,13 @@ provider_model_config(Opts) ->
     ]).
 
 %% @doc Wire declaration of a tool (`tools.definitions[]`): the client-side
-%% handler is dropped; `idempotent` marks a tool as safe to retry.
+%% handler is dropped and `hasHandler` tells the runtime whether this client
+%% runs the tool (true for a fun/1 handler, whose calls then arrive as
+%% `external_tool.requested` session events); `idempotent` marks a tool as
+%% safe to retry.
 -spec tool_definition(map()) -> map().
 tool_definition(Tool) ->
+    Handler = maps:get(<<"handler">>, Tool, maps:get(handler, Tool, undefined)),
     Wire = to_wire(maps:without([<<"handler">>, handler], Tool), [
         {name,                    <<"name">>},
         {title,                   <<"title">>},
@@ -770,7 +820,63 @@ tool_definition(Tool) ->
         {namespace,               <<"namespace">>},
         {idempotent,              <<"idempotent">>}
     ]),
-    maps:filter(fun(_Key, Value) -> Value =/= undefined end, Wire).
+    Defined = maps:filter(fun(_Key, Value) -> Value =/= undefined end, Wire),
+    maps:merge(#{<<"hasHandler">> => is_function(Handler, 1)}, Defined).
+
+%% @doc Wire map of one MCP server configuration (a `mcp_servers` value).
+%% `defer_tools` (`auto` or `never`, as an atom or a binary) becomes
+%% <<"deferTools">>: `never` keeps the server's tools in the model's initial
+%% tool list even when tool search is enabled, `auto` lets the runtime defer
+%% them behind tool search, and leaving it unset uses the runtime default.
+%% Every other key is sent unchanged.
+-spec mcp_server_config(map()) -> map().
+mcp_server_config(Config) when is_map(Config) ->
+    Wire = to_wire(Config, [{defer_tools, <<"deferTools">>}]),
+    case maps:find(<<"deferTools">>, Wire) of
+        {ok, Value} when Value =:= auto; Value =:= never ->
+            Wire#{<<"deferTools">> => atom_to_binary(Value, utf8)};
+        _ ->
+            Wire
+    end;
+mcp_server_config(Other) ->
+    Other.
+
+%% @doc Wire map of the `mcp_servers` session option (name => configuration),
+%% converting each configuration with mcp_server_config/1.
+-spec mcp_servers(map()) -> map().
+mcp_servers(Servers) when is_map(Servers) ->
+    maps:map(fun(_Name, Config) -> mcp_server_config(Config) end, Servers);
+mcp_servers(Other) ->
+    Other.
+
+%% @doc Wire map of the `extension_sources` session option
+%% (`extensionSources`): #{user, project, plugins} booleans, where `true`
+%% includes and `false` excludes personal, project or plugin extensions
+%% (`plugins => false` excludes plugin extension processes). Only the keys
+%% that are set are sent.
+-spec extension_sources(map()) -> map().
+extension_sources(Sources) when is_map(Sources) ->
+    Wire = to_wire(Sources, [{user, <<"user">>}, {project, <<"project">>}, {plugins, <<"plugins">>}]),
+    maps:filter(fun(_Key, Value) -> Value =/= undefined andalso Value =/= null end, Wire).
+
+%% @doc Answer of a host policy pre-check handler (experimental): `approve`
+%% lets the request proceed and `defer` hands it to the normal Assisted
+%% Permissions flow, for the policy revision the decision was made for.
+-spec host_policy_pre_check_result(approve | defer, non_neg_integer()) -> map().
+host_policy_pre_check_result(Decision, Revision)
+  when (Decision =:= approve orelse Decision =:= defer), is_integer(Revision), Revision >= 0 ->
+    #{<<"decision">> => atom_to_binary(Decision, utf8), <<"policyRevision">> => Revision}.
+
+%% @doc When a session event originally happened (`occurredAt`, an ISO 8601
+%% binary), or `undefined` when the runtime did not send it. For a copy
+%% recorded later (for example a sub-agent's event forwarded to its parent),
+%% `timestamp` is when the copy was recorded and `occurredAt` when the event
+%% happened. Accepts the event map delivered to subscribers (`occurred_at`)
+%% or a wire envelope (<<"occurredAt">>).
+-spec event_occurred_at(map()) -> binary() | undefined.
+event_occurred_at(#{occurred_at := OccurredAt}) -> OccurredAt;
+event_occurred_at(#{<<"occurredAt">> := OccurredAt}) -> OccurredAt;
+event_occurred_at(_Event) -> undefined.
 
 %% @doc Decode the data of a `tool.shell_output` event into
 %% #{tool_call_id, text, sequence, stream}; `stream` is <<"stdout">>

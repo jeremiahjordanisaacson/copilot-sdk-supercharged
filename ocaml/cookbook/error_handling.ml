@@ -60,8 +60,10 @@ let () =
        let* _ = connect_result in
        Lwt.return_unit
      | Ok client ->
-       let* session = Client.create_session client in
-       Session.register_permission_handler session Tools.approve_all;
+       let config =
+         { (Types.default_session_config ()) with on_permission_request = Some Tools.approve_all }
+       in
+       let* session = Client.create_session ~config client in
 
        (* Send with error handling *)
        let* result = safe_send session "Hello!" in
@@ -75,6 +77,6 @@ let () =
         | Error msg ->
           Printf.printf "Failed: %s\n" msg);
 
-       let* () = Session.destroy session in
+       let* () = Client.disconnect_session client session in
        let* () = Client.stop client in
        Lwt.return_unit)

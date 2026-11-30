@@ -64,5 +64,24 @@ classdef Types
 
         % Permission-mode refusal reason (setPermissionMode result .reason).
         PermissionModeReasonManagedPolicy (1,:) char = 'managed_policy'
+
+        % --- v3.2.0 ---
+        % MCP server tool deferral (McpServers entry DeferTools / deferTools):
+        % 'never' keeps the server's tools in the model's initial tool list
+        % even when tool search is enabled; 'auto' lets the runtime defer them.
+        McpDeferToolsAuto  (1,:) char = 'auto'
+        McpDeferToolsNever (1,:) char = 'never'
+
+        % Protocol 4 permission decision kinds (SessionConfig
+        % 'OnPermissionRequest' results).
+        PermissionApproveOnce        (1,:) char = 'approve-once'
+        PermissionApproveForSession  (1,:) char = 'approve-for-session'
+        PermissionApproveForLocation (1,:) char = 'approve-for-location'
+        PermissionReject             (1,:) char = 'reject'
+        PermissionUserNotAvailable   (1,:) char = 'user-not-available'
+        PermissionNoResult           (1,:) char = 'no-result'
+
+        % Tool progress event (data: toolCallId, progressMessage).
+        EventToolExecutionProgress (1,:) char = 'tool.execution_progress'
     end
 end

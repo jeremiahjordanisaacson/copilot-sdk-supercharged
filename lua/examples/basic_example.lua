@@ -57,7 +57,7 @@ local lookup_fact_tool = define_tool("lookup_fact", {
 local function permission_handler(request, invocation)
     print(string.format("[Permission] Session %s requested: %s",
         invocation.sessionId, request.kind or "unknown"))
-    return types.PermissionRequestResult({ kind = "approved" })
+    return { kind = types.PermissionDecisionKind.APPROVE_ONCE }
 end
 
 -- ---------------------------------------------------------------------------

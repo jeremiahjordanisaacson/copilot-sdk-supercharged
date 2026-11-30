@@ -55,10 +55,38 @@ module Copilot
   end
 
   # Context provided to a tool handler when invoked.
+  #
+  # +request_id+ is the runtime's pending external tool request id (the +requestId+ of the
+  # +external_tool.requested+ event); +traceparent+ / +tracestate+ carry the W3C trace
+  # context of the call when the runtime sends one.
   ToolInvocation = Struct.new(
-    :session_id, :tool_call_id, :tool_name, :arguments,
+    :session_id, :tool_call_id, :tool_name, :arguments, :request_id, :traceparent, :tracestate,
     keyword_init: true
-  )
+  ) do
+    # Report progress for this tool call (experimental). The runtime turns each report into
+    # a +tool.execution_progress+ session event with this call's +toolCallId+ and the message
+    # in +progressMessage+.
+    #
+    # Best-effort: failures (including runtimes without +session.tools.reportProgress+) are
+    # swallowed and never fail the tool call. After the handler returns or raises, and after
+    # the session or client disconnects, calls do nothing.
+    #
+    # @param message [String] human-readable progress message
+    # @return [nil]
+    def report_progress(message)
+      reporter = @progress_reporter
+      reporter&.call(message.to_s)
+      nil
+    rescue StandardError
+      nil
+    end
+
+    # @api private
+    # Installs (or, with nil, disables) the callable behind {#report_progress}.
+    def _progress_reporter=(reporter)
+      @progress_reporter = reporter
+    end
+  end
 
   # A tool definition. +handler+ is a callable (Proc/lambda/method) that receives
   # (arguments, invocation) and returns a result (String, Hash, or ToolResult).
@@ -68,12 +96,14 @@ module Copilot
     :name, :description, :parameters, :handler, :idempotent,
     keyword_init: true
   ) do
-    # @return [Hash] wire-format representation sent to the server
+    # @return [Hash] wire-format representation sent to the server. +hasHandler+ tells the
+    #   runtime whether this client answers the tool's +external_tool.requested+ events.
     def to_wire
       h = { name: name }
       h[:description] = description if description
       h[:parameters] = parameters if parameters
       h[:idempotent] = idempotent unless idempotent.nil?
+      h[:hasHandler] = !handler.nil?
       h
     end
   end
@@ -149,17 +179,32 @@ module Copilot
     end
   end
 
-  # Result of a permission request.
-  PermissionRequestResult = Struct.new(:kind, :rules, keyword_init: true) do
+  # Result of a permission request. +kind+ is one of the {PermissionKind} values;
+  # +feedback+ is an optional explanation sent with a "reject" decision.
+  PermissionRequestResult = Struct.new(:kind, :rules, :feedback, keyword_init: true) do
     def to_h
       h = { kind: kind }
       h[:rules] = rules if rules
+      h[:feedback] = feedback if feedback
       h
     end
   end
 
   # Permission result kind constants.
+  #
+  # The SDK protocol 4 decisions are APPROVE_ONCE, APPROVE_FOR_SESSION, APPROVE_FOR_LOCATION,
+  # REJECT and USER_NOT_AVAILABLE; NO_RESULT leaves the request unanswered (another client
+  # may answer it). The legacy values remain accepted and are mapped on the wire: APPROVED
+  # is sent as "approve-once" and every "denied-*" value as "reject".
   module PermissionKind
+    APPROVE_ONCE         = "approve-once"
+    APPROVE_FOR_SESSION  = "approve-for-session"
+    APPROVE_FOR_LOCATION = "approve-for-location"
+    REJECT               = "reject"
+    USER_NOT_AVAILABLE   = "user-not-available"
+    NO_RESULT            = "no-result"
+
+    # Legacy aliases (mapped on the wire, see above).
     APPROVED = "approved"
     DENIED_BY_RULES = "denied-by-rules"
     DENIED_NO_APPROVAL = "denied-no-approval-rule-and-could-not-request-from-user"
@@ -228,8 +273,13 @@ module Copilot
   end
 
   # MCP local/stdio server configuration.
+  #
+  # +defer_tools+ ("auto" or "never", see {ToolDefer}) controls tool search deferral:
+  # "never" keeps the server's tools in the model's initial tool list even when tool
+  # search is enabled, "auto" lets the runtime defer them behind tool search, and nil
+  # uses the runtime default. Sent as +deferTools+ only when set.
   MCPLocalServerConfig = Struct.new(
-    :tools, :type, :timeout, :command, :args, :env, :cwd,
+    :tools, :type, :timeout, :command, :args, :env, :cwd, :defer_tools,
     keyword_init: true
   ) do
     def to_h
@@ -238,19 +288,22 @@ module Copilot
       h[:timeout] = timeout if timeout
       h[:env] = env if env
       h[:cwd] = cwd if cwd
+      h[:deferTools] = defer_tools if defer_tools
       h
     end
   end
 
-  # MCP remote server configuration (HTTP or SSE).
+  # MCP remote server configuration (HTTP or SSE). +defer_tools+ works as in
+  # {MCPLocalServerConfig}.
   MCPRemoteServerConfig = Struct.new(
-    :tools, :type, :timeout, :url, :headers,
+    :tools, :type, :timeout, :url, :headers, :defer_tools,
     keyword_init: true
   ) do
     def to_h
       h = { tools: tools || [], type: type, url: url }
       h[:timeout] = timeout if timeout
       h[:headers] = headers if headers
+      h[:deferTools] = defer_tools if defer_tools
       h
     end
   end
@@ -294,14 +347,156 @@ module Copilot
   # handler is a callable (Proc/lambda) that receives a CommandContext.
   CommandDefinition = Struct.new(:name, :description, :handler, keyword_init: true)
 
-  # Context for an elicitation request from the server.
+  # Context for an elicitation request from the server. +request_id+ is the pending
+  # request id and +meta+ the request's opaque +_meta+ object, when the runtime sends them.
   ElicitationContext = Struct.new(
     :session_id, :message, :requested_schema, :mode, :elicitation_source, :url,
+    :request_id, :meta,
     keyword_init: true
   )
 
-  # Result returned from an elicitation handler.
-  ElicitationResult = Struct.new(:action, :content, keyword_init: true)
+  # Result returned from an elicitation handler. +action+ is "accept", "decline" or
+  # "cancel"; +content+ holds the form values for "accept"; +meta+ is sent as +_meta+.
+  ElicitationResult = Struct.new(:action, :content, :meta, keyword_init: true)
+
+  # MCP OAuth request that the host can satisfy with a host-acquired token (the data of
+  # an +mcp.oauth_required+ event). +reason+ is "initial", "refresh", "reauth" or "upscope".
+  McpAuthRequest = Struct.new(
+    :request_id, :server_name, :server_url, :reason, :runtime_refresh_supported,
+    :www_authenticate_params, :resource_metadata, :static_client_config,
+    keyword_init: true
+  ) do
+    def self.from_hash(h)
+      new(
+        request_id: h["requestId"],
+        server_name: h["serverName"],
+        server_url: h["serverUrl"],
+        reason: h["reason"],
+        runtime_refresh_supported: h["runtimeRefreshSupported"] == true,
+        www_authenticate_params: h["wwwAuthenticateParams"],
+        resource_metadata: h["resourceMetadata"],
+        static_client_config: h["staticClientConfig"]
+      )
+    end
+  end
+
+  # Extension discovery sources for a session (+extensionSources+). Each flag is optional;
+  # only the flags that are set are sent (for example +plugins: false+ excludes plugin
+  # extension processes). Selecting sources does not enable extensions or grant trust.
+  ExtensionSources = Struct.new(:user, :project, :plugins, keyword_init: true) do
+    # @return [Hash] wire shape with only the flags that are set
+    def to_wire
+      h = {}
+      h[:user] = user unless user.nil?
+      h[:project] = project unless project.nil?
+      h[:plugins] = plugins unless plugins.nil?
+      h
+    end
+  end
+
+  # Host policy pre-check decision values (experimental).
+  module HostPolicyPreCheckDecision
+    APPROVE = "approve"
+    DEFER   = "defer"
+  end
+
+  # Client-side host policy pre-check (experimental). +policy_revision+ is an Integer from
+  # 0 through 2^53 - 1; +on_request+ is a callable that receives a
+  # {HostPolicyPreCheckRequest} and returns a {HostPolicyPreCheckResult} (or a Hash with
+  # +decision+ and +policy_revision+). The callback must decide without prompting or side
+  # effects: "approve" lets the request proceed and "defer" hands it to the normal Assisted
+  # Permissions flow. Never sent in the session payload; re-supply it on resume.
+  HostPolicyPreCheckOptions = Struct.new(:policy_revision, :on_request, keyword_init: true)
+
+  # A +hostPolicy.preCheck+ request from the runtime (experimental). +permission_request+
+  # and +prompt_request+ are the raw JSON objects.
+  HostPolicyPreCheckRequest = Struct.new(
+    :session_id, :request_id, :permission_request, :prompt_request, :agent_mode, :policy_revision,
+    keyword_init: true
+  ) do
+    def self.from_hash(h)
+      new(
+        session_id: h["sessionId"],
+        request_id: h["requestId"],
+        permission_request: h["permissionRequest"],
+        prompt_request: h["promptRequest"],
+        agent_mode: h["agentMode"],
+        policy_revision: h["policyRevision"]
+      )
+    end
+  end
+
+  # Answer to a +hostPolicy.preCheck+ request (experimental). +decision+ is "approve" or
+  # "defer" (see {HostPolicyPreCheckDecision}).
+  HostPolicyPreCheckResult = Struct.new(:decision, :policy_revision, keyword_init: true) do
+    def to_wire
+      { decision: decision.to_s, policyRevision: policy_revision }
+    end
+  end
+
+  # Result of +session.permissions.getCapabilities+ (experimental).
+  PermissionsCapabilities = Struct.new(
+    :assisted_approval, :bypass_permissions, :host_policy_pre_check,
+    keyword_init: true
+  ) do
+    def self.from_hash(h)
+      new(
+        assisted_approval: h["assistedApproval"] == true,
+        bypass_permissions: h["bypassPermissions"] == true,
+        host_policy_pre_check: h.key?("hostPolicyPreCheck") ? h["hostPolicyPreCheck"] == true : nil
+      )
+    end
+  end
+
+  # Typed params for +session.permissions.configure+ (experimental). Every field is
+  # optional and only the fields that are set are sent. +host_policy_pre_check+ is a Hash
+  # such as +{ enabled: true, policyRevision: 1 }+. A plain Hash with wire (camelCase)
+  # keys is accepted as well.
+  PermissionsConfigureParams = Struct.new(
+    :approve_all_tool_permission_requests, :approve_all_read_permission_requests,
+    :assisted_approval_instructions, :host_policy_permission_handler, :host_policy_pre_check,
+    keyword_init: true
+  ) do
+    def to_wire
+      h = {}
+      h[:approveAllToolPermissionRequests] = approve_all_tool_permission_requests unless approve_all_tool_permission_requests.nil?
+      h[:approveAllReadPermissionRequests] = approve_all_read_permission_requests unless approve_all_read_permission_requests.nil?
+      h[:assistedApprovalInstructions] = assisted_approval_instructions unless assisted_approval_instructions.nil?
+      h[:hostPolicyPermissionHandler] = host_policy_permission_handler unless host_policy_permission_handler.nil?
+      h[:hostPolicyPreCheck] = host_policy_pre_check unless host_policy_pre_check.nil?
+      h
+    end
+  end
+
+  # A slash command from the runtime command catalog (+commands.list+, experimental).
+  # +kind+ is "runtime" (built-in), a skill-backed or a client-owned kind; +input+ is the raw
+  # input hint object ({ "hint" =>, "choices" =>, ... }) when the command takes input.
+  SlashCommandInfo = Struct.new(
+    :name, :description, :kind, :allow_during_agent_execution, :display_name, :source, :aliases,
+    :input, :stops_queue_processing, :available_at_session_start, :cli_args_json, :skill_name,
+    :plugin_name, :experimental, :schedulable,
+    keyword_init: true
+  ) do
+    def self.from_hash(h)
+      new(
+        name: h["name"],
+        description: h["description"],
+        kind: h["kind"],
+        allow_during_agent_execution: h["allowDuringAgentExecution"] == true,
+        display_name: h["displayName"],
+        source: h["source"],
+        aliases: h["aliases"],
+        input: h["input"],
+        stops_queue_processing: h["stopsQueueProcessing"],
+        available_at_session_start: h["availableAtSessionStart"],
+        cli_args_json: h["cliArgsJson"],
+        skill_name: h["skillName"],
+        plugin_name: h["pluginName"],
+        experimental: h["experimental"],
+        schedulable: h["schedulable"]
+      )
+    end
+  end
 
   # Configuration for creating a session.
   SessionConfig = Struct.new(
@@ -325,6 +520,10 @@ module Copilot
     # v3.0.0 (SDK protocol 4) options
     :providers, :models, :default_provider, :capi,
     :on_shell_authentication_request, :store_memory, :permission_mode,
+    # v3.2.0 options: +extension_sources+ ({ExtensionSources} or Hash), +extension_paths+
+    # (Array of String, sent even when empty), +host_policy_pre_check+
+    # ({HostPolicyPreCheckOptions}, experimental) and the MCP OAuth handler
+    :extension_sources, :extension_paths, :host_policy_pre_check, :on_mcp_auth_request,
     keyword_init: true
   )
 
@@ -353,6 +552,9 @@ module Copilot
     # session's default provider
     :providers, :models, :default_provider, :capi,
     :on_shell_authentication_request, :store_memory, :permission_mode,
+    # v3.2.0 options (see SessionConfig); an explicit empty +extension_paths+ removes
+    # previously supplied paths
+    :extension_sources, :extension_paths, :host_policy_pre_check, :on_mcp_auth_request,
     keyword_init: true
   )
 
@@ -514,7 +716,12 @@ module Copilot
 
   # Session event from the server.
   # Uses an open struct-style approach so new event types are forward-compatible.
-  SessionEvent = Struct.new(:id, :timestamp, :parent_id, :agent_id, :ephemeral, :type, :data, keyword_init: true) do
+  #
+  # +occurred_at+ (wire +occurredAt+, ISO 8601) is set on copies of events recorded later,
+  # such as a sub-agent's event forwarded to its parent: +timestamp+ is when the copy was
+  # recorded and +occurred_at+ when the event originally happened. Nil otherwise.
+  SessionEvent = Struct.new(:id, :timestamp, :parent_id, :agent_id, :ephemeral, :type, :data, :occurred_at,
+                            keyword_init: true) do
     def self.from_hash(h)
       new(
         id: h["id"],
@@ -523,7 +730,8 @@ module Copilot
         agent_id: h["agentId"],
         ephemeral: h["ephemeral"],
         type: h["type"],
-        data: h["data"] || {}
+        data: h["data"] || {},
+        occurred_at: h["occurredAt"]
       )
     end
   end
@@ -714,8 +922,9 @@ module Copilot
     PRESERVE          = "preserve"
   end
 
-  # Hook names include :on_pre_tool_use, :on_post_tool_use, :on_pre_mcp_tool_call,
-  # and :on_mcp_auth_request (MCP OAuth host token handler).
+  # Hook names include :on_pre_tool_use, :on_post_tool_use and :on_pre_mcp_tool_call.
+  # The MCP OAuth host token handler is the +on_mcp_auth_request:+ session option (it
+  # receives an {McpAuthRequest} and a +{ session_id: }+ context).
 
   # GitHub-anchored attachment variants.
   module GitHubAttachment

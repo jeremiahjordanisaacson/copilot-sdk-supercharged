@@ -22,6 +22,11 @@ namespace eval ::copilot::session {
     # Session whose send_and_wait is collecting events, and its collected state
     variable _active_wait_sid ""
     variable _wait_state [dict create done 0 content "" error "" events {}]
+    # "<session id>/<request id>" -> 1 while a tool handler runs and the external
+    # tool request is not yet claimed for an answer
+    variable pending_tools [dict create]
+    # Host policy pre-check options of sessions being resumed: session id -> options
+    variable resuming_host_policy [dict create]
 
     # SDK protocol 4 option groups of session.create / session.resume.
     variable option_groups {
@@ -152,7 +157,8 @@ namespace eval ::copilot::session {
                      send_message send_and_wait on_event get_state session_info \
                      group_session_params set_auto_tier get_managed_settings \
                      recheck_policy_helper set_permission_mode \
-                     permission_decision_json approve_all deny_all
+                     permission_decision_json approve_all deny_all \
+                     get_permission_capabilities configure_permissions
 }
 
 # -- Internal: generate a local session handle --------------------------------
@@ -208,7 +214,47 @@ proc ::copilot::session::create_session {write_ch read_ch config {mode "coding-a
     _commit_github_token_provider $registration_id [dict get $session_data session_id]
 
     dict set sessions $handle $session_data
+    _finish_session_setup $handle
     return $handle
+}
+
+# -- Internal: after create/resume ----------------------------------------------
+
+# Enable the host policy pre-check when the runtime supports it and register
+# interest in MCP OAuth requests. Errors propagate like any other session-creation
+# error, and the session is then forgotten.
+proc ::copilot::session::_finish_session_setup {handle} {
+    variable sessions
+    set config [dict get $sessions $handle config]
+    if {[catch {
+        _configure_host_policy_pre_check $handle [dict get $config host_policy_pre_check]
+        if {[dict get $config on_mcp_auth_request] ne ""} {
+            _session_request $handle "session.eventLog.registerInterest" \
+                [_session_params $handle [dict create \
+                    eventType [::copilot::jsonrpc::json_string "mcp.oauth_required"]]]
+        }
+    } err opts]} {
+        _unregister_github_token_provider [dict get $sessions $handle registration_id]
+        dict unset sessions $handle
+        return -options $opts $err
+    }
+}
+
+# Send session.permissions.configure enabling the pre-check only when
+# session.permissions.getCapabilities reports hostPolicyPreCheck true.
+proc ::copilot::session::_configure_host_policy_pre_check {handle options} {
+    if {$options eq ""} {
+        return
+    }
+    set capabilities [get_permission_capabilities $handle]
+    if {[catch {dict get $capabilities hostPolicyPreCheck} supported] || $supported ne "true"} {
+        return
+    }
+    configure_permissions $handle [dict create hostPolicyPreCheck \
+        [::copilot::jsonrpc::json_object [dict create \
+            enabled        true \
+            policyRevision [::copilot::jsonrpc::json_number [dict get $options policy_revision]] \
+        ]]]
 }
 
 # -- Resume a session via JSON-RPC --------------------------------------------
@@ -229,11 +275,21 @@ proc ::copilot::session::resume_session {write_ch read_ch session_id config {mod
     }
     set params [group_session_params $flat 1 [expr {$mode eq "empty"}]]
 
+    # A host policy pre-check that arrives while the resume is pending is routed to
+    # this config.
+    variable resuming_host_policy
+    if {[dict get $config host_policy_pre_check] ne ""} {
+        dict set resuming_host_policy $session_id [dict get $config host_policy_pre_check]
+    }
     set req_id [::copilot::jsonrpc::send_request $write_ch "session.resume" \
         [::copilot::jsonrpc::json_raw $params]]
     ::copilot::jsonrpc::register_pending $req_id
 
-    if {[catch {_wait_for_response $read_ch $write_ch $req_id} result opts]} {
+    set failed [catch {_wait_for_response $read_ch $write_ch $req_id} result opts]
+    if {[dict exists $resuming_host_policy $session_id]} {
+        dict unset resuming_host_policy $session_id
+    }
+    if {$failed} {
         _unregister_github_token_provider $registration_id
         return -options [_with_policy_helper_failure $opts] $result
     }
@@ -256,6 +312,7 @@ proc ::copilot::session::resume_session {write_ch read_ch session_id config {mod
         state      {} \
         registration_id $registration_id \
     ]
+    _finish_session_setup $handle
     dict set result handle $handle
     return $result
 }
@@ -479,6 +536,21 @@ proc ::copilot::session::_session_flat_params {config is_resume} {
     if {[dict get $config store_memory] ne ""} {
         dict set p hasMemoryStore true
     }
+
+    # --- v3.2.0 root-level options ---
+    set sources [::copilot::types::extension_sources_json [dict get $config extension_sources]]
+    if {$sources ne ""} {
+        dict set p extensionSources $sources
+    }
+    # Sent whenever given, including an empty list (on resume it removes earlier entries)
+    if {[dict exists $config extension_paths]} {
+        set paths [dict get $config extension_paths]
+        if {[::copilot::jsonrpc::is_raw $paths]} {
+            dict set p extensionPaths [::copilot::jsonrpc::to_json $paths]
+        } else {
+            dict set p extensionPaths [::copilot::jsonrpc::json_string_list $paths]
+        }
+    }
     return $p
 }
 
@@ -513,6 +585,11 @@ proc ::copilot::session::_mcp_servers_json {servers} {
                 }
                 timeout {
                     dict set m $key [::copilot::jsonrpc::json_number $value]
+                }
+                defer_tools - deferTools {
+                    if {$value ne ""} {
+                        dict set m deferTools [::copilot::jsonrpc::json_string $value]
+                    }
                 }
                 default {
                     if {$value ne ""} {
@@ -794,12 +871,22 @@ proc ::copilot::session::_with_policy_helper_failure {opts} {
 # without session.detach.
 proc ::copilot::session::destroy_session {handle} {
     variable sessions
+    variable pending_tools
     if {![dict exists $sessions $handle]} {
         return
     }
 
     catch { detach_session $handle }
     _unregister_github_token_provider [dict get $sessions $handle registration_id]
+    # Running tool calls of the session are no longer answered or reported
+    set sid [dict get $sessions $handle session_id]
+    set prefix "$sid/"
+    foreach key [dict keys $pending_tools] {
+        if {[string equal -length [string length $prefix] $prefix $key]} {
+            dict unset pending_tools $key
+        }
+    }
+    ::copilot::tools::_end_session_invocations $sid
     dict unset sessions $handle
 }
 
@@ -1050,6 +1137,10 @@ proc ::copilot::session::_process_incoming {write_ch msg wait_sid} {
             ::copilot::jsonrpc::resolve_pending $msg_id [dict get $msg result]
         } elseif {[dict exists $msg error]} {
             set err_info [dict get $msg error]
+            # Replies to requests that are not awaited (tool answers, progress) are ignored
+            if {[::copilot::jsonrpc::is_resolved $msg_id]} {
+                return
+            }
             set last_rpc_error $err_info
             set err_msg "JSON-RPC error"
             if {[dict exists $err_info message]} {
@@ -1079,10 +1170,26 @@ proc ::copilot::session::_handle_session_event {write_ch params wait_sid} {
     set handle [_handle_for_session $sid]
     if {$handle ne ""} {
         _fire_listeners $handle $event
-        if {$type eq "external_tool.requested"} {
-            _handle_external_tool $write_ch $sid $event
-        } elseif {$type eq "permission.requested"} {
-            _handle_permission_requested $write_ch $sid $handle $event
+        # Requests that protocol 4 delivers as events, answered with session RPCs
+        switch -- $type {
+            external_tool.requested {
+                _handle_external_tool $write_ch $sid $event
+            }
+            external_tool.completed {
+                _handle_external_tool_completed $sid $event
+            }
+            permission.requested {
+                _handle_permission_requested $write_ch $sid $handle $event
+            }
+            elicitation.requested {
+                _handle_elicitation_requested $write_ch $sid $handle $event
+            }
+            command.execute {
+                _handle_command_execute $write_ch $sid $handle $event
+            }
+            mcp.oauth_required {
+                _handle_mcp_oauth_required $write_ch $sid $handle $event
+            }
         }
     }
 
@@ -1108,8 +1215,12 @@ proc ::copilot::session::_handle_session_event {write_ch params wait_sid} {
 }
 
 # Run a registered tool for an external_tool.requested event and answer it with
-# session.tools.handlePendingToolCall (the reply is not awaited).
+# session.tools.handlePendingToolCall (the reply is not awaited; a
+# {"success": false} reply, sent when another connection answered first, is not an
+# error). While the handler runs, ::copilot::tools::current_invocation returns its
+# invocation and ::copilot::tools::report_progress reports progress for it.
 proc ::copilot::session::_handle_external_tool {write_ch sid event} {
+    variable pending_tools
     if {![dict exists $event data]} {
         return
     }
@@ -1120,33 +1231,81 @@ proc ::copilot::session::_handle_external_tool {write_ch sid event} {
     if {![dict exists $data requestId] || ![dict exists $data toolName]} {
         return
     }
+    # Another connection may own the tool: never answer for a tool without a handler here
     set tool_name [dict get $data toolName]
     if {$tool_name ni [::copilot::tools::list_tools]} {
         return
     }
+    set request_id [dict get $data requestId]
+    set key "$sid/$request_id"
+    if {[dict exists $pending_tools $key]} {
+        # A duplicate of a call whose handler is running
+        return
+    }
+    dict set pending_tools $key 1
+
     set arguments {}
     if {[dict exists $data arguments]} {
         set arguments [dict get $data arguments]
     }
+    set tool_call_id ""
+    if {[dict exists $data toolCallId]} {
+        set tool_call_id [dict get $data toolCallId]
+    }
+    set invocation [dict create session_id $sid tool_call_id $tool_call_id \
+        tool_name $tool_name arguments $arguments request_id $request_id]
+    ::copilot::tools::_begin_invocation $invocation $write_ch
+    try {
+        set invoke_result [::copilot::tools::invoke_tool $tool_name $arguments]
+    } finally {
+        ::copilot::tools::_end_invocation $invocation
+    }
+
+    # Claim the request before answering: external_tool.completed for it can arrive
+    # before the answer's reply. A call completed elsewhere while its handler ran (or
+    # whose session is gone) is not answered.
+    if {![dict exists $pending_tools $key]} {
+        return
+    }
+    dict unset pending_tools $key
+    if {[_handle_for_session $sid] eq ""} {
+        return
+    }
     set p [dict create \
         sessionId [::copilot::jsonrpc::json_string $sid] \
-        requestId [::copilot::jsonrpc::json_string [dict get $data requestId]] \
+        requestId [::copilot::jsonrpc::json_string $request_id] \
     ]
-    set invoke_result [::copilot::tools::invoke_tool $tool_name $arguments]
     if {[::copilot::types::is_ok $invoke_result]} {
         dict set p result [::copilot::jsonrpc::json_string [::copilot::types::unwrap $invoke_result]]
     } else {
         dict set p error [::copilot::jsonrpc::json_string [dict get $invoke_result error]]
     }
-    ::copilot::jsonrpc::send_request $write_ch "session.tools.handlePendingToolCall" \
-        [::copilot::jsonrpc::json_raw [::copilot::jsonrpc::json_object $p]]
+    catch {
+        ::copilot::jsonrpc::send_request $write_ch "session.tools.handlePendingToolCall" \
+            [::copilot::jsonrpc::json_raw [::copilot::jsonrpc::json_object $p]]
+    }
+}
+
+# Stop tracking a running tool call completed elsewhere (external_tool.completed);
+# its handler's result is then not sent.
+proc ::copilot::session::_handle_external_tool_completed {sid event} {
+    variable pending_tools
+    if {![dict exists $event data requestId]} {
+        return
+    }
+    set key "$sid/[dict get $event data requestId]"
+    if {[dict exists $pending_tools $key]} {
+        dict unset pending_tools $key
+    }
 }
 
 # Answer a permission.requested event with the session's on_permission_request
 # handler via session.permissions.handlePendingPermissionRequest (the reply is not
-# awaited). The handler is called with a dict (kind, tool_call_id, request_id, and
-# details: the full permission request) and returns a decision (see
-# permission_decision_json). A failing handler reports that no user is available.
+# awaited; {"success": false} for a late answer is not an error). The handler is
+# called with a dict (kind, tool_call_id, request_id, session_id, details: the full
+# permission request, and prompt_request, agent_mode, permission_mode: "" when
+# absent) and returns a decision (see permission_decision_json). A failing handler
+# reports that no user is available.
 proc ::copilot::session::_handle_permission_requested {write_ch sid handle event} {
     if {![dict exists $event data]} {
         return
@@ -1171,7 +1330,9 @@ proc ::copilot::session::_handle_permission_requested {write_ch sid handle event
         set details [dict get $data permissionRequest]
     }
     set request [dict create kind "" tool_call_id "" \
-        request_id [dict get $data requestId] details $details]
+        request_id [dict get $data requestId] details $details session_id $sid \
+        prompt_request [_param $data promptRequest] agent_mode [_param $data agentMode] \
+        permission_mode [_param $data permissionMode]]
     if {[dict exists $details kind]} {
         dict set request kind [dict get $details kind]
     }
@@ -1179,28 +1340,34 @@ proc ::copilot::session::_handle_permission_requested {write_ch sid handle event
         dict set request tool_call_id [dict get $details toolCallId]
     }
     if {[catch {uplevel #0 [list {*}$handler $request]} decision]} {
-        set decision "user-not-available"
+        set result {{"kind":"user-not-available"}}
+    } else {
+        set result [permission_decision_json $decision]
     }
-    set result [permission_decision_json $decision]
-    if {$result eq ""} {
+    if {$result eq "" || [_handle_for_session $sid] eq ""} {
         return
     }
-    ::copilot::jsonrpc::send_request $write_ch \
-        "session.permissions.handlePendingPermissionRequest" \
-        [::copilot::jsonrpc::json_raw [::copilot::jsonrpc::json_object [dict create \
-            sessionId [::copilot::jsonrpc::json_string $sid] \
-            requestId [::copilot::jsonrpc::json_string [dict get $data requestId]] \
-            result    $result \
-        ]]]
+    catch {
+        ::copilot::jsonrpc::send_request $write_ch \
+            "session.permissions.handlePendingPermissionRequest" \
+            [::copilot::jsonrpc::json_raw [::copilot::jsonrpc::json_object [dict create \
+                sessionId [::copilot::jsonrpc::json_string $sid] \
+                requestId [::copilot::jsonrpc::json_string [dict get $data requestId]] \
+                result    $result \
+            ]]]
+    }
 }
 
-# JSON permission decision for a handler result: "approve" / "allow" / a true
-# boolean approve once, "approve-for-session" approves for the session, "deny" /
-# "reject" / a false boolean reject, "user-not-available" (or an empty result)
-# reports that no user is available, and a dict with "kind" (plus an optional
-# "feedback" for a rejection) is sent as given. Earlier result kinds ("approved",
-# "denied-*") are mapped. "no-result" returns "" (no reply: the request stays
-# pending for another client).
+# JSON permission decision for a handler result (protocol 4 kinds: approve-once,
+# approve-for-session, approve-for-location, reject, user-not-available).
+# "approve" / "allow" / a true boolean / the legacy "approved" approve once; the
+# other protocol 4 approval kinds are sent as given; "deny" / "reject" / a false
+# boolean and every legacy denial ("denied-interactively-by-user",
+# "denied-by-rules", "denied-no-approval-rule-and-could-not-request-from-user", ...)
+# reject; "user-not-available" (or an empty result) reports that no user is
+# available; and a dict with "kind" (plus an optional "feedback" for a rejection)
+# is sent with its kind mapped the same way. "no-result" returns "" (no reply: the
+# request stays pending for another client).
 proc ::copilot::session::permission_decision_json {decision} {
     set feedback ""
     if {![catch {llength $decision} n] && $n > 1 && $n % 2 == 0 && [dict exists $decision kind]} {
@@ -1216,12 +1383,11 @@ proc ::copilot::session::permission_decision_json {decision} {
         approve - approved - allow - approve-once - 1 - true - yes {
             set kind approve-once
         }
-        approve-for-session - approve-permanently {
+        approve-for-session - approve-for-location - approve-permanently -
+        approve-read-only-for-session {
             set kind $decision
         }
-        "" - user-not-available - denied-by-rules -
-        denied-no-approval-rule-and-could-not-request-from-user -
-        denied-by-content-exclusion-policy {
+        "" - user-not-available {
             set kind user-not-available
         }
         default {
@@ -1244,11 +1410,207 @@ proc ::copilot::session::deny_all {request} {
     return reject
 }
 
+# -- Internal: elicitation, commands, and MCP OAuth events ----------------------
+
+# Answer an elicitation.requested event with the session's elicitation_handler via
+# session.ui.handlePendingElicitation. The handler is called with a context dict
+# (session_id, request_id, message, requested_schema, mode, elicitation_source,
+# url, meta: the request's opaque _meta; "" when absent) and returns an action
+# ("accept", "decline", or "cancel") or a dict with action, content (form values:
+# a dict or raw JSON), and meta (sent back as _meta). A failing handler cancels.
+proc ::copilot::session::_handle_elicitation_requested {write_ch sid handle event} {
+    set handler [dict get [_session_data $handle] config elicitation_handler]
+    if {$handler eq "" || ![dict exists $event data requestId]} {
+        return
+    }
+    set data [dict get $event data]
+    set context [dict create \
+        session_id         $sid \
+        request_id         [dict get $data requestId] \
+        message            [_param $data message] \
+        requested_schema   [_param $data requestedSchema] \
+        mode               [_param $data mode] \
+        elicitation_source [_param $data elicitationSource] \
+        url                [_param $data url] \
+        meta               [_param $data _meta] \
+    ]
+    if {[catch {_elicitation_result_json [uplevel #0 [list {*}$handler $context]]} result]} {
+        set result {{"action":"cancel"}}
+    }
+    if {[_handle_for_session $sid] eq ""} {
+        return
+    }
+    catch {
+        ::copilot::jsonrpc::send_request $write_ch "session.ui.handlePendingElicitation" \
+            [::copilot::jsonrpc::json_raw [::copilot::jsonrpc::json_object [dict create \
+                sessionId [::copilot::jsonrpc::json_string $sid] \
+                requestId [::copilot::jsonrpc::json_string [dict get $data requestId]] \
+                result    $result \
+            ]]]
+    }
+}
+
+# JSON elicitation result for a handler result (raises for an invalid action).
+proc ::copilot::session::_elicitation_result_json {result} {
+    if {[::copilot::jsonrpc::is_raw $result]} {
+        return [::copilot::jsonrpc::to_json $result]
+    }
+    set action $result
+    set fields [dict create]
+    if {![catch {llength $result} n] && $n > 1 && $n % 2 == 0 && [dict exists $result action]} {
+        set action [dict get $result action]
+        set fields $result
+    }
+    if {$action ni {accept decline cancel}} {
+        error "Invalid elicitation action \"$action\""
+    }
+    set members [dict create action [::copilot::jsonrpc::json_string $action]]
+    if {[dict exists $fields content] && [dict get $fields content] ne ""} {
+        dict set members content [::copilot::jsonrpc::params_json [dict get $fields content]]
+    }
+    foreach key {meta _meta} {
+        if {[dict exists $fields $key] && [dict get $fields $key] ne ""} {
+            dict set members _meta [::copilot::jsonrpc::params_json [dict get $fields $key]]
+        }
+    }
+    return [::copilot::jsonrpc::json_object $members]
+}
+
+# Run the handler of a registered command (make_command_definition) for a
+# command.execute event and answer it with session.commands.handlePendingCommand:
+# no error on success, the error message when the handler raises, and
+# "Unknown command: <name>" when the command has no handler here.
+proc ::copilot::session::_handle_command_execute {write_ch sid handle event} {
+    if {![dict exists $event data requestId]} {
+        return
+    }
+    set data [dict get $event data]
+    set command_name [_param $data commandName]
+    set handler ""
+    set commands [dict get [_session_data $handle] config commands]
+    if {![::copilot::jsonrpc::is_raw $commands]} {
+        foreach cmd $commands {
+            if {![catch {dict get $cmd name} name] && $name eq $command_name \
+                    && [dict exists $cmd handler] && [dict get $cmd handler] ne ""} {
+                set handler [dict get $cmd handler]
+                break
+            }
+        }
+    }
+    set p [dict create \
+        sessionId [::copilot::jsonrpc::json_string $sid] \
+        requestId [::copilot::jsonrpc::json_string [dict get $data requestId]] \
+    ]
+    if {$handler eq ""} {
+        dict set p error [::copilot::jsonrpc::json_string "Unknown command: $command_name"]
+    } else {
+        set context [dict create session_id $sid command [_param $data command] \
+            command_name $command_name args [_param $data args]]
+        if {[catch {uplevel #0 [list {*}$handler $context]} err]} {
+            if {$err eq ""} {
+                set err "Command failed"
+            }
+            dict set p error [::copilot::jsonrpc::json_string $err]
+        }
+    }
+    if {[_handle_for_session $sid] eq ""} {
+        return
+    }
+    catch {
+        ::copilot::jsonrpc::send_request $write_ch "session.commands.handlePendingCommand" \
+            [::copilot::jsonrpc::json_raw [::copilot::jsonrpc::json_object $p]]
+    }
+}
+
+# Answer an mcp.oauth_required event with the session's on_mcp_auth_request handler
+# via session.mcp.oauth.handlePendingRequest. The handler is called with the event
+# data dict plus sessionId and returns a token (a non-empty string, or a dict with
+# access_token / accessToken and optional token_type / expires_in), a dict with
+# kind runtimeRefresh (honored only when the request sets runtimeRefreshSupported),
+# or anything else to cancel. A failing handler cancels.
+proc ::copilot::session::_handle_mcp_oauth_required {write_ch sid handle event} {
+    set handler [dict get [_session_data $handle] config on_mcp_auth_request]
+    if {$handler eq "" || ![dict exists $event data requestId]} {
+        return
+    }
+    set data [dict get $event data]
+    set request [dict merge $data [dict create sessionId $sid]]
+    set refresh [expr {[_param $data runtimeRefreshSupported] eq "true"}]
+    if {[catch {_mcp_auth_response_json [uplevel #0 [list {*}$handler $request]] $refresh} result]} {
+        set result {{"kind":"cancelled"}}
+    }
+    if {[_handle_for_session $sid] eq ""} {
+        return
+    }
+    catch {
+        ::copilot::jsonrpc::send_request $write_ch "session.mcp.oauth.handlePendingRequest" \
+            [::copilot::jsonrpc::json_raw [::copilot::jsonrpc::json_object [dict create \
+                sessionId [::copilot::jsonrpc::json_string $sid] \
+                requestId [::copilot::jsonrpc::json_string [dict get $data requestId]] \
+                result    $result \
+            ]]]
+    }
+}
+
+# JSON MCP OAuth response for a handler result.
+proc ::copilot::session::_mcp_auth_response_json {result runtime_refresh_supported} {
+    set cancelled {{"kind":"cancelled"}}
+    if {[catch {llength $result} n] || $n == 0} {
+        return $cancelled
+    }
+    if {$n == 1} {
+        return [::copilot::jsonrpc::json_object [dict create \
+            kind        [::copilot::jsonrpc::json_string token] \
+            accessToken [::copilot::jsonrpc::json_string $result] \
+        ]]
+    }
+    if {$n % 2 != 0} {
+        return $cancelled
+    }
+    set kind [expr {[dict exists $result kind] ? [dict get $result kind] : ""}]
+    if {$kind eq "cancelled"} {
+        return $cancelled
+    }
+    set token ""
+    foreach key {access_token accessToken} {
+        if {[dict exists $result $key]} {
+            set token [dict get $result $key]
+        }
+    }
+    if {$token ne ""} {
+        set members [dict create kind [::copilot::jsonrpc::json_string token] \
+            accessToken [::copilot::jsonrpc::json_string $token]]
+        foreach key {token_type tokenType} {
+            if {[dict exists $result $key] && [dict get $result $key] ne ""} {
+                dict set members tokenType [::copilot::jsonrpc::json_string [dict get $result $key]]
+            }
+        }
+        foreach key {expires_in expiresIn} {
+            if {[dict exists $result $key] && [dict get $result $key] ne ""} {
+                dict set members expiresIn [::copilot::jsonrpc::json_number [dict get $result $key]]
+            }
+        }
+        return [::copilot::jsonrpc::json_object $members]
+    }
+    if {$kind eq "runtimeRefresh" && $runtime_refresh_supported} {
+        return {{"kind":"runtimeRefresh"}}
+    }
+    return $cancelled
+}
+
 # -- Internal: server -> client requests ---------------------------------------
 
 proc ::copilot::session::_handle_server_request {write_ch id method params} {
     if {[catch {_server_request_result $method $params $write_ch $id} result opts]} {
-        ::copilot::jsonrpc::send_error_response $write_ch $id -32603 $result
+        # Errors raised with -errorcode {COPILOT RPC_ERROR <code>} keep their JSON-RPC code
+        set code -32603
+        if {[dict exists $opts -errorcode]} {
+            set errorcode [dict get $opts -errorcode]
+            if {[lrange $errorcode 0 1] eq {COPILOT RPC_ERROR}} {
+                set code [lindex $errorcode 2]
+            }
+        }
+        ::copilot::jsonrpc::send_error_response $write_ch $id $code $result
         return
     }
     if {$result eq "::copilot::session::NO_REPLY"} {
@@ -1263,10 +1625,8 @@ proc ::copilot::session::_server_request_result {method params write_ch id} {
     variable network_callbacks
 
     switch -- $method {
-        toolCall {
-            # Legacy tool call request
-            _handle_tool_call $write_ch [dict create id $id params $params]
-            return "::copilot::session::NO_REPLY"
+        hostPolicy.preCheck {
+            return [::copilot::jsonrpc::json_raw [_host_policy_pre_check_reply $params]]
         }
         gitHubToken.getToken {
             set registration_id ""
@@ -1657,34 +2017,80 @@ proc ::copilot::session::register_trace_context_provider {handle provider} {
     dict set sessions $handle trace_context_provider $provider
 }
 
-# -- Internal: handle a tool call from the server -----------------------------
+# -- Permission capabilities and configuration ----------------------------------
 
-proc ::copilot::session::_handle_tool_call {write_ch msg} {
-    set call_id ""
-    if {[dict exists $msg id]} {
-        set call_id [dict get $msg id]
-    }
+# session.permissions.getCapabilities: a dict with assistedApproval,
+# bypassPermissions, and (on supporting runtimes) hostPolicyPreCheck booleans.
+proc ::copilot::session::get_permission_capabilities {handle} {
+    return [_session_request $handle "session.permissions.getCapabilities" [_session_params $handle]]
+}
 
-    set params [dict get $msg params]
-    set tool_name ""
-    if {[dict exists $params name]} {
-        set tool_name [dict get $params name]
+# Experimental session.permissions.configure. params is raw JSON or a dict of
+# PermissionsConfigureParams members (camelCase wire key -> JSON text), every one
+# optional, for example hostPolicyPreCheck {"enabled":true,"policyRevision":3},
+# approveAllToolPermissionRequests, approveAllReadPermissionRequests,
+# assistedApprovalInstructions, or hostPolicyPermissionHandler; only the given
+# members are sent. Returns the result dict (success).
+proc ::copilot::session::configure_permissions {handle params} {
+    if {[::copilot::jsonrpc::is_raw $params]} {
+        set params [::copilot::jsonrpc::json_object_members [::copilot::jsonrpc::to_json $params]]
     }
-    set tool_params {}
-    if {[dict exists $params arguments]} {
-        set tool_params [dict get $params arguments]
-    }
+    return [_session_request $handle "session.permissions.configure" [_session_params $handle $params]]
+}
 
-    set invoke_result [::copilot::tools::invoke_tool $tool_name $tool_params]
+# -- Internal: host policy pre-check (hostPolicy.preCheck) ------------------------
 
-    if {[::copilot::types::is_ok $invoke_result]} {
-        set tool_result [::copilot::types::unwrap $invoke_result]
-        set response_payload [dict create content $tool_result]
-        ::copilot::jsonrpc::send_response $write_ch $call_id $response_payload
-    } else {
-        set err_msg [dict get $invoke_result error]
-        ::copilot::jsonrpc::send_error_response $write_ch $call_id -32000 $err_msg
+# Pre-check options that own a request: while a resume is pending, a request for
+# the revision the resume declares (or for a session that is not resident) belongs
+# to the resume; any other request belongs to the resident session.
+proc ::copilot::session::_host_policy_owner {sid revision} {
+    variable resuming_host_policy
+    set handle [_handle_for_session $sid]
+    if {[dict exists $resuming_host_policy $sid]} {
+        set pending [dict get $resuming_host_policy $sid]
+        if {$handle eq "" || ([dict exists $pending policy_revision]
+                && $revision eq [dict get $pending policy_revision])} {
+            return $pending
+        }
     }
+    if {$handle eq ""} {
+        return ""
+    }
+    return [dict get [_session_data $handle] config host_policy_pre_check]
+}
+
+# Reply JSON for a hostPolicy.preCheck request. Without an owning session or
+# handler, raises JSON-RPC error -32600.
+proc ::copilot::session::_host_policy_pre_check_reply {params} {
+    set sid [_param $params sessionId]
+    set revision [_param $params policyRevision]
+    set options [_host_policy_owner $sid $revision]
+    if {$options eq "" || ![dict exists $options on_request] || [dict get $options on_request] eq ""} {
+        return -code error -errorcode {COPILOT RPC_ERROR -32600} \
+            "Host policy pre-check owner is unavailable"
+    }
+    set request [dict create \
+        session_id         $sid \
+        request_id         [_param $params requestId] \
+        permission_request [_param $params permissionRequest] \
+        prompt_request     [_param $params promptRequest] \
+        agent_mode         [_param $params agentMode] \
+        policy_revision    $revision \
+    ]
+    set result [uplevel #0 [list {*}[dict get $options on_request] $request]]
+    set decision ""
+    set policy_revision ""
+    catch {set decision [dict get $result decision]}
+    foreach key {policy_revision policyRevision} {
+        catch {set policy_revision [dict get $result $key]}
+    }
+    if {$decision ni {approve defer} || ![string is wideinteger -strict $policy_revision]} {
+        error "A host policy pre-check must return a decision (approve or defer) and an integer policy_revision"
+    }
+    return [::copilot::jsonrpc::json_object [dict create \
+        decision       [::copilot::jsonrpc::json_string $decision] \
+        policyRevision $policy_revision \
+    ]]
 }
 
 package provide copilot::session 2.0.0

@@ -92,7 +92,6 @@ contains
     end if
 
     ! Create the SDK client pointing at the proxy
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -156,7 +155,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -224,7 +222,6 @@ contains
     end if
 
     ! Build client options with session_fs
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
 
@@ -285,7 +282,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -351,7 +347,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -417,7 +412,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -474,7 +468,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -536,7 +529,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -606,7 +598,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -659,7 +650,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -716,7 +706,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -765,7 +754,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -824,7 +812,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -895,7 +882,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -969,7 +955,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -1033,7 +1018,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -1090,7 +1074,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
 
@@ -1148,7 +1131,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -1212,7 +1194,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)
@@ -1273,7 +1254,6 @@ contains
       return
     end if
 
-    opts%cli_url   = trim(proxy%proxy_url)
     if (len_trim(proxy%cli_path) > 0) opts%cli_path = trim(proxy%cli_path)
     opts%auto_start = .false.
     call copilot_client_create(client, opts)

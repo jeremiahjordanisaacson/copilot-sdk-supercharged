@@ -39,10 +39,12 @@ mutable struct CopilotClient
     sessions::Dict{String, CopilotSession}
     # gitHubToken.getToken registrations: registration ID => (provider, session ID)
     github_token_providers::Dict{String, Any}
+    # Host policy pre-check options of sessions being resumed: session ID => options
+    resuming_host_policy::Dict{String, Any}
 
     CopilotClient(opts::CopilotClientOptions) =
         new(_validate_client_options(opts), nothing, nothing, DISCONNECTED,
-            Dict{String, CopilotSession}(), Dict{String, Any}())
+            Dict{String, CopilotSession}(), Dict{String, Any}(), Dict{String, Any}())
 end
 
 # Allow keyword construction: CopilotClient(cli_path="...", ...)
@@ -99,6 +101,7 @@ function stop!(client::CopilotClient)
     end
     empty!(client.sessions)
     empty!(client.github_token_providers)
+    empty!(client.resuming_host_policy)
 
     if client.rpc !== nothing
         stop!(client.rpc)
@@ -150,15 +153,43 @@ function create_session(client::CopilotClient, config::SessionConfig)
     session = CopilotSession(session_id, client.rpc, config)
     client.sessions[session_id] = session
     _commit_github_token_provider!(client, session, registration_id)
-
-    # Register session-level RPC handlers
-    _register_session_handlers!(client, session)
+    _finish_session_setup!(client, session, config)
 
     return session
 end
 
 create_session(client::CopilotClient; kwargs...) =
     create_session(client, SessionConfig(; kwargs...))
+
+# After create/resume: enable the host policy pre-check when the runtime supports it and
+# register interest in MCP OAuth requests. Errors propagate like any other session-creation
+# error; the session is then no longer routed.
+function _finish_session_setup!(client::CopilotClient, session::CopilotSession, config::SessionConfig)
+    try
+        _configure_host_policy_pre_check(session, config.host_policy_pre_check)
+        if config.on_mcp_auth_request !== nothing
+            send_request(client.rpc, "session.eventLog.registerInterest", Dict{String, Any}(
+                "sessionId" => session.session_id, "eventType" => "mcp.oauth_required"); timeout=30)
+        end
+    catch
+        session.connected = false
+        get(client.sessions, session.session_id, nothing) === session &&
+            delete!(client.sessions, session.session_id)
+        rethrow()
+    end
+    return nothing
+end
+
+# Enable the host policy pre-check only when `session.permissions.getCapabilities` reports
+# `hostPolicyPreCheck: true`.
+function _configure_host_policy_pre_check(session::CopilotSession, options)
+    options === nothing && return nothing
+    capabilities = get_permission_capabilities(session)
+    (capabilities isa AbstractDict && get(capabilities, "hostPolicyPreCheck", nothing) === true) || return nothing
+    configure_permissions(session, Dict{String, Any}("hostPolicyPreCheck" => Dict{String, Any}(
+        "enabled" => true, "policyRevision" => options.policy_revision)))
+    return nothing
+end
 
 # -- SDK protocol 4 session payloads ----------------------------------------------
 
@@ -646,6 +677,20 @@ function _session_flat_params(client::CopilotClient, config::SessionConfig; resu
     config.store_memory !== nothing && (p["hasMemoryStore"] = true)
     # ask_user questions arrive as `userInput.request` requests answered by the handler
     config.on_user_input_request !== nothing && (p["requestUserInput"] = true)
+    # Elicitation requests arrive as `elicitation.requested` events answered by the handler
+    config.on_elicitation_request !== nothing && (p["requestElicitation"] = true)
+
+    # --- v3.2.0 (root-level keys) ---
+    if config.extension_sources !== nothing
+        sources = Dict{String, Any}()
+        for key in (:user, :project, :plugins)
+            value = getproperty(config.extension_sources, key)
+            value === nothing || (sources[String(key)] = value)
+        end
+        p["extensionSources"] = sources
+    end
+    # Sent whenever supplied, including an empty list (on resume it removes earlier entries)
+    config.extension_paths !== nothing && (p["extensionPaths"] = config.extension_paths)
     return p
 end
 
@@ -668,6 +713,7 @@ function _mcp_server_wire(cfg::McpServerConfig)
     cfg.url !== nothing && (w["url"] = cfg.url)
     cfg.env !== nothing && (w["env"] = cfg.env)
     cfg.headers !== nothing && (w["headers"] = cfg.headers)
+    cfg.defer_tools !== nothing && (w["deferTools"] = cfg.defer_tools)
     return w
 end
 
@@ -855,12 +901,18 @@ function resume_session(client::CopilotClient, session_id::AbstractString, confi
     # Translate the flat options to the SDK protocol 4 grouped payload
     params = _session_wire_params(client, flat, true)
 
+    # A host policy pre-check that arrives while the resume is pending is routed to this config.
+    resume_id = String(session_id)
+    config.host_policy_pre_check !== nothing &&
+        (client.resuming_host_policy[resume_id] = config.host_policy_pre_check)
     # A failed resume can carry a PolicyHelperFailure: see `policy_helper_failure(err)`.
     result = try
         send_request(client.rpc, "session.resume", params; timeout=30)
     catch
         registration_id !== nothing && delete!(client.github_token_providers, registration_id)
         rethrow()
+    finally
+        delete!(client.resuming_host_policy, resume_id)
     end
 
     sid = if result isa AbstractDict
@@ -872,7 +924,7 @@ function resume_session(client::CopilotClient, session_id::AbstractString, confi
     session = CopilotSession(sid, client.rpc, config)
     client.sessions[sid] = session
     _commit_github_token_provider!(client, session, registration_id)
-    _register_session_handlers!(client, session)
+    _finish_session_setup!(client, session, config)
     return session
 end
 
@@ -1337,6 +1389,7 @@ function _session_event_from_wire(e)
         _opt_str(get(e, "parentId", nothing)),
         _opt_str(get(e, "agentId", nothing)),
         ephemeral isa Bool ? ephemeral : nothing,
+        _opt_str(get(e, "occurredAt", nothing)),
     )
 end
 
@@ -1360,15 +1413,21 @@ function _register_client_handlers!(client::CopilotClient)
     rpc = client.rpc
     rpc === nothing && return nothing
 
-    # Session events
+    # Session events. Requests that protocol 4 delivers as events (custom tools, permissions,
+    # elicitation, commands, MCP OAuth) are answered with session RPCs; each notification runs
+    # in its own task, so handlers never block the reader.
     on_notification!(rpc, "session.event") do params
         sid = get(params, "sessionId", "")
         s = get(client.sessions, sid, nothing)
         s === nothing && return
         event = _session_event_from_wire(get(params, "event", params))
         _emit(s, event)
-        event.type == EVENT_EXTERNAL_TOOL_REQUESTED && _handle_external_tool(s, event)
-        event.type == "permission.requested" && _handle_permission_requested(s, event)
+        _dispatch_session_event(s, event)
+    end
+
+    # Experimental host policy pre-check (SessionConfig.host_policy_pre_check)
+    on_request!(rpc, "hostPolicy.preCheck") do params
+        _handle_host_policy_pre_check(client, params)
     end
 
     on_request!(rpc, "gitHubToken.getToken") do params
@@ -1628,29 +1687,78 @@ function _handle_network_request(client::CopilotClient, kind::Symbol, params)
     return result
 end
 
-function _register_session_handlers!(client::CopilotClient, session::CopilotSession)
-    rpc = client.rpc
-    rpc === nothing && return
-
-    # Legacy tool call requests
-    on_request!(rpc, "session/toolCall") do params
-        sid = get(params, "sessionId", "")
-        s = get(client.sessions, sid, nothing)
-        if s === nothing
-            return Dict{String, Any}("resultType" => "failure", "textResultForLlm" => "Unknown session")
-        end
-        _handle_tool_call(s, params)
+# Host policy pre-check options that own a `hostPolicy.preCheck` request. While a resume is
+# pending, a request for the revision the resume declares (or for a session that is not
+# resident) belongs to the resume; any other request belongs to the resident session.
+function _host_policy_owner(client::CopilotClient, sid::AbstractString, revision)
+    pending = get(client.resuming_host_policy, sid, nothing)
+    resident = get(client.sessions, sid, nothing)
+    if pending !== nothing && (resident === nothing || revision == pending.policy_revision)
+        return pending
     end
+    (resident === nothing || !resident.connected) && return nothing
+    return resident.config.host_policy_pre_check
+end
 
-    # Permission requests
-    on_request!(rpc, "session/permissionRequest") do params
-        sid = get(params, "sessionId", "")
-        s = get(client.sessions, sid, nothing)
-        if s === nothing
-            return Dict{String, Any}("decision" => "deny")
-        end
-        _handle_permission(s, params)
+# Answer a `hostPolicy.preCheck` request with the owning session's pre-check callback.
+function _handle_host_policy_pre_check(client::CopilotClient, params)
+    sid = get(params, "sessionId", nothing)
+    revision = get(params, "policyRevision", nothing)
+    options = sid isa AbstractString ? _host_policy_owner(client, sid, revision) : nothing
+    options === nothing &&
+        throw(JsonRpcError(-32600, "Host policy pre-check owner is unavailable", nothing))
+    request = HostPolicyPreCheckRequest(
+        session_id         = String(sid),
+        request_id         = _str(get(params, "requestId", "")),
+        permission_request = get(params, "permissionRequest", nothing),
+        prompt_request     = get(params, "promptRequest", nothing),
+        agent_mode         = _opt_str(get(params, "agentMode", nothing)),
+        policy_revision    = revision isa Integer ? Int(revision) : 0,
+    )
+    return _host_policy_result_wire(options.on_request(request))
+end
+
+# Wire HostPolicyPreCheckResult for a pre-check callback result (HostPolicyPreCheckResult,
+# NamedTuple, or Dict with `decision` and `policy_revision` / `policyRevision`).
+function _host_policy_result_wire(result)
+    decision = _field(result, :decision)
+    revision = something(_field(result, :policy_revision), _field(result, :policyRevision), Some(nothing))
+    if !(decision in (HOST_POLICY_PRE_CHECK_APPROVE, HOST_POLICY_PRE_CHECK_DEFER)) || !(revision isa Integer)
+        throw(ArgumentError("A host policy pre-check must return a decision (\"approve\" or \"defer\") and an integer policy_revision"))
     end
+    return Dict{String, Any}("decision" => String(decision), "policyRevision" => Int(revision))
+end
+
+# -- Runtime command catalog and context board (experimental, server-scoped) ---------------
+
+"""
+    list_commands(client; include_unavailable=nothing, forge_agent_enabled=nothing) -> Any
+
+Experimental runtime command catalog (`commands.list`, no session): a Dict whose `commands` are
+`SlashCommandInfo` objects (`name`, `description`, `kind`, `allowDuringAgentExecution`, and
+optional `displayName`, `aliases`, `input`, ...). `include_unavailable=true` adds the commands
+that need session state, authentication, or a synced session; `forge_agent_enabled=true`
+shows Forge chronicle choices (metadata only). Each option is sent only when set.
+"""
+function list_commands(client::CopilotClient; include_unavailable::Union{Bool, Nothing}=nothing,
+                       forge_agent_enabled::Union{Bool, Nothing}=nothing)
+    _ensure_started!(client)
+    params = Dict{String, Any}()
+    include_unavailable === nothing || (params["includeUnavailable"] = include_unavailable)
+    forge_agent_enabled === nothing || (params["forgeAgentEnabled"] = forge_agent_enabled)
+    return send_request(client.rpc, "commands.list", params; timeout=30)
+end
+
+"""
+    get_context_board_consolidation_prompt(client) -> String
+
+Experimental: the runtime-owned instructions for an agent that consolidates a session context
+board (`contextBoard.getConsolidationPrompt`).
+"""
+function get_context_board_consolidation_prompt(client::CopilotClient)
+    _ensure_started!(client)
+    result = send_request(client.rpc, "contextBoard.getConsolidationPrompt", Dict{String, Any}(); timeout=30)
+    return result isa AbstractDict ? _str(get(result, "prompt", "")) : ""
 end
 
 # Convenience permission handlers

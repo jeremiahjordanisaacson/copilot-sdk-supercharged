@@ -53,7 +53,8 @@ module CopilotSDK
       @handler = block
     end
 
-    # Build the ToolDefinition from the current builder state.
+    # Build the ToolDefinition from the current builder state. The handler, when
+    # set, is attached, so the definition can go straight into `SessionConfig#tools`.
     def build_definition : ToolDefinition
       params = if @parameters.empty?
                  nil
@@ -84,7 +85,8 @@ module CopilotSDK
         name: @name,
         description: @description,
         parameters: params,
-        idempotent: @idempotent
+        idempotent: @idempotent,
+        handler: @handler
       )
     end
 

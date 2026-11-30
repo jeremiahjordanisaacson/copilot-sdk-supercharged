@@ -20,8 +20,7 @@ Customize the assistant's behavior for your domain:
                INTO WS-SESS-SYS-PROMPT
            END-STRING
 
-           CALL "COPILOT-SESSION" USING WS-SESSION-CONFIG
-               WS-SESSION-STATE WS-RETURN-CODE
+           PERFORM CREATE-SESSION THRU CREATE-SESSION-EXIT
            .
 ```
 
@@ -33,15 +32,13 @@ Enable streaming to receive partial responses as they arrive:
        SETUP-STREAMING.
            SET STREAMING-ON TO TRUE
 
-           CALL "COPILOT-SESSION" USING WS-SESSION-CONFIG
-               WS-SESSION-STATE WS-RETURN-CODE
+           PERFORM CREATE-SESSION THRU CREATE-SESSION-EXIT
 
       *    When streaming, you receive delta events
       *    The session module accumulates them for you
            MOVE "Explain VSAM file organization"
                TO WS-SEND-MESSAGE
-           CALL "COPILOT-SESSION" USING WS-SEND-OPTIONS
-               WS-SEND-RESULT WS-RETURN-CODE
+           PERFORM SEND-MESSAGE THRU SEND-MESSAGE-EXIT
 
       *    WS-RESULT-MESSAGE contains the full accumulated text
            DISPLAY FUNCTION TRIM(WS-RESULT-MESSAGE)
@@ -76,15 +73,15 @@ Control how many previous turns the session remembers:
        MOVE 500 TO WS-SESS-HISTORY-LEN
 ```
 
-## Connecting to an External CLI Server
+## Choosing the CLI and Starting It Later
 
-Instead of launching a local CLI process, connect to a remote one:
+The SDK starts the Copilot CLI over stdio: `WS-CLI-PATH`, else the `COPILOT_CLI_PATH`
+environment variable, else `copilot` on the PATH. Connecting to an external CLI server
+(`WS-CLI-URL`) is not supported; a non-blank URL makes the start fail with -4.
 
 ```cobol
-       CONNECT-TO-REMOTE.
-           MOVE SPACES TO WS-CLI-PATH
-           MOVE "http://copilot-server.internal:3000"
-               TO WS-CLI-URL
+       START-LATER.
+           MOVE "/opt/copilot/bin/copilot" TO WS-CLI-PATH
            MOVE 0 TO WS-AUTO-START
 
            CALL "COPILOT-CLIENT-INIT"
@@ -93,7 +90,9 @@ Instead of launching a local CLI process, connect to a remote one:
            CALL "COPILOT-CLIENT-START" USING WS-RETURN-CODE
 
            IF NOT RC-SUCCESS
-               DISPLAY "Failed to connect to remote CLI"
+               CALL "COPILOT-CLIENT-STATUS" USING WS-CLIENT-STATE
+               DISPLAY "Failed to start the CLI: "
+                   FUNCTION TRIM(WS-LAST-ERROR)
                STOP RUN WITH STATUS 1
            END-IF
            .

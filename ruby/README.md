@@ -52,6 +52,97 @@ session.destroy
 client.stop
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5. Items marked experimental may change in a later release.
+
+### Protocol 4 tool and permission dispatch
+
+SDK protocol 4 never sends the legacy `tool.call` / `permission.request` requests. Custom tools and permission prompts arrive as broadcast session events (`external_tool.requested`, `permission.requested`), and the SDK answers them with session RPCs (`session.tools.handlePendingToolCall`, `session.permissions.handlePendingPermissionRequest`). Elicitations (`elicitation.requested`), slash commands (`command.execute`) and MCP OAuth requests (`mcp.oauth_required`) work the same way. This fixes custom tools that hung (with a permission handler) or were denied (without one). Nothing changes in your code: tools are declared with `hasHandler: true`, a permission handler sets `permissions.request: true`, and every handler runs on its own thread. An event for a tool this session did not register is left for the connection that owns it.
+
+### Tool progress (experimental)
+
+A tool handler can report progress with `invocation.report_progress(message)`. The runtime turns each report into a `tool.execution_progress` session event with the call's `toolCallId` and the message in `progressMessage`.
+
+```ruby
+indexer = Copilot.define_tool(name: "index_repo", description: "Index the repository") do |_args, invocation|
+  invocation.report_progress("Scanning files")
+  files = Dir.glob("**/*.rb")
+  invocation.report_progress("Indexing #{files.length} files")
+  "Indexed #{files.length} files"
+end
+
+session = client.create_session(tools: [indexer])
+session.on(Copilot::SessionEventType::TOOL_EXECUTION_PROGRESS) do |event|
+  puts "#{event.data['toolCallId']}: #{event.data['progressMessage']}"
+end
+```
+
+Progress is best-effort: a failure (including a runtime without `session.tools.reportProgress`, such as CLI 1.0.113) is swallowed and never fails the tool call. After the handler returns or raises, and after the session or client disconnects, `report_progress` does nothing. `invocation.request_id` is the runtime's pending request id for the call.
+
+### MCP tool deferral
+
+`Copilot::MCPLocalServerConfig` and `Copilot::MCPRemoteServerConfig` accept `defer_tools:` (`"auto"` or `"never"`, also available as `Copilot::ToolDefer::AUTO` / `NEVER`), sent as `deferTools` only when set. `"never"` keeps the server's tools in the model's initial tool list even when tool search is enabled, `"auto"` lets the runtime defer them behind tool search, and leaving it unset uses the runtime default. Hash configs take the wire key directly (`deferTools: "never"`).
+
+```ruby
+session = client.create_session(
+  mcp_servers: {
+    "docs" => Copilot::MCPRemoteServerConfig.new(type: "http", url: "https://example.com/mcp", tools: ["*"],
+                                                 defer_tools: "never"),
+    "local" => { command: "node", args: ["server.js"], tools: ["*"], deferTools: "auto" },
+  }
+)
+```
+
+### Extension sources and host extension paths
+
+`extension_sources:` (a `Copilot::ExtensionSources` or a Hash with `user`, `project` and `plugins` flags) selects the extension discovery sources; only the flags you set are sent, so `plugins: false` excludes plugin extension processes. `extension_paths:` supplies standalone `extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host. Both are root-level options of `create_session` and `resume_session`. `extension_paths` is sent whenever you supply it, including an empty array, which on resume removes previously supplied paths; omit it to leave them unchanged.
+
+```ruby
+session = client.create_session(
+  extension_sources: Copilot::ExtensionSources.new(plugins: false),
+  extension_paths: ["tools/extension.mjs"]
+)
+```
+
+Neither option enables extensions nor grants trust. Relative paths resolve against the session working directory, warm resumes cannot change source overrides, and both require a runtime that supports them.
+
+### Host policy pre-check (experimental)
+
+`host_policy_pre_check:` registers a non-prompting host policy callback that the runtime may call before the Assisted Permissions judge for eligible path, read and custom-tool requests. The callback receives a `Copilot::HostPolicyPreCheckRequest` (`session_id`, `request_id`, `permission_request`, `prompt_request`, `agent_mode`, `policy_revision`) and returns a `Copilot::HostPolicyPreCheckResult` (or a Hash with `decision` and `policy_revision`). It must decide without prompting or side effects: `"approve"` lets the request proceed, `"defer"` hands it to the normal Assisted Permissions flow.
+
+```ruby
+session = client.create_session(
+  host_policy_pre_check: Copilot::HostPolicyPreCheckOptions.new(
+    policy_revision: 1, # Integer from 0 through 2^53 - 1
+    on_request: ->(request) {
+      decision = request.permission_request["kind"] == "read" ? "approve" : "defer"
+      Copilot::HostPolicyPreCheckResult.new(decision: decision, policy_revision: request.policy_revision)
+    }
+  )
+)
+```
+
+The option is never sent in the session payload. After the session is created or resumed, the SDK calls `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck: true`, declares the callback with `session.permissions.configure`; errors from either call fail `create_session` / `resume_session`. Re-supply the option on resume. Unsupported and remote runtimes ignore it. The same RPCs are available directly as `session.get_permission_capabilities` (returns `Copilot::PermissionsCapabilities`) and `session.configure_permissions(params)` (a `Copilot::PermissionsConfigureParams` or a Hash with wire keys).
+
+### Runtime command catalog (experimental)
+
+`client.list_commands` returns the runtime's built-in slash commands without a session, as an array of `Copilot::SlashCommandInfo` (`name`, `description`, `kind`, `allow_during_agent_execution`, `aliases`, `input`, ...). By default, commands that need session state, authentication or a synced session are omitted; `include_unavailable: true` returns the complete catalog and its argument grammar. Presentation flags never grant execution permissions.
+
+```ruby
+client.list_commands(include_unavailable: true).each do |command|
+  puts "/#{command.name} - #{command.description}"
+end
+```
+
+### Context board consolidation prompt (experimental)
+
+`client.get_context_board_consolidation_prompt` returns the runtime-owned instructions (a String) for an agent that consolidates a session context board, so hosts that launch such an agent do not copy runtime instructions. Runtimes without it raise `Copilot::JsonRpcError` (method not found).
+
+### Event `occurred_at`
+
+`Copilot::SessionEvent#occurred_at` (wire `occurredAt`, ISO 8601) is set on copies of events recorded later, such as a sub-agent's event forwarded to its parent: `timestamp` is when the copy was recorded and `occurred_at` is when the event originally happened. It is `nil` for other events.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call server-scoped RPCs that require **Copilot CLI 1.0.116 or newer**; older CLIs answer with a JSON-RPC method-not-found error, raised as `Copilot::JsonRpcError` like any other RPC error.
@@ -273,18 +364,60 @@ Tool handlers can return:
 - A **Hash** (passed through if it has `textResultForLlm`, otherwise JSON-serialized)
 - A **`Copilot::ToolResult`** struct for full control over result type, errors, and telemetry
 
+If a handler raises, the call fails with the exception message. The `invocation` passed to the handler carries `session_id`, `tool_call_id`, `tool_name`, `arguments`, `request_id`, `traceparent` / `tracestate` and `report_progress` (see [Tool progress](#tool-progress-experimental)). Tools declared without a handler (`Copilot::Tool.new(name: ...)`) are sent with `hasHandler: false` and left for the consumer of the `external_tool.requested` event.
+
+## Slash Commands and Elicitation
+
+Register slash commands with handlers and answer elicitation (form or URL) requests:
+
+```ruby
+session = client.create_session(
+  commands: [
+    Copilot::CommandDefinition.new(name: "deploy", description: "Deploy the current project",
+                                   handler: ->(ctx) { puts "Deploying #{ctx.args}" }) # ctx: CommandContext
+  ],
+  on_elicitation_request: ->(ctx) {
+    # ctx: ElicitationContext (message, requested_schema, mode, url, request_id, meta)
+    Copilot::ElicitationResult.new(action: "accept", content: { "environment" => "staging" })
+  }
+)
+```
+
+A command handler that raises answers the command with its error; a command without a handler is answered with `Unknown command: <name>`. An elicitation handler returns `action` `"accept"` (with `content`), `"decline"` or `"cancel"`; if it raises, the SDK answers `cancel`.
+
+`on_mcp_auth_request:` handles MCP OAuth requests (`mcp.oauth_required`): it receives a `Copilot::McpAuthRequest` (`server_name`, `server_url`, `reason`, ...) and a `{ session_id: }` context and returns `{ access_token:, token_type:, expires_in: }`, `{ kind: "cancelled" }`, or `{ kind: "runtimeRefresh" }` for a refresh request with `runtime_refresh_supported`. Anything else cancels the request.
+
 ## Permission Handling
 
-Handle permission requests when the assistant wants to perform privileged operations:
+Handle permission requests when the assistant wants to perform privileged operations. The runtime broadcasts each prompt as a `permission.requested` session event and the SDK answers it with `session.permissions.handlePendingPermissionRequest`:
 
 ```ruby
 session = client.create_session(
   on_permission_request: ->(request, ctx) {
+    # request.kind: "custom-tool", "read", "write", "shell", "url", "mcp", ...
+    # ctx: { session_id:, request_id:, prompt_request:, agent_mode:, permission_mode:, ... }
     puts "Permission requested: #{request.kind}"
-    Copilot::PermissionRequestResult.new(kind: Copilot::PermissionKind::APPROVED)
+    if request.kind == "shell"
+      Copilot::PermissionRequestResult.new(kind: Copilot::PermissionKind::REJECT, feedback: "No shell commands")
+    else
+      Copilot::PermissionRequestResult.new(kind: Copilot::PermissionKind::APPROVE_ONCE)
+    end
   }
 )
 ```
+
+Return a `Copilot::PermissionRequestResult` (or a Hash with `kind:`) using one of the protocol 4 decisions:
+
+| `Copilot::PermissionKind` | Wire `kind` | Meaning |
+|---|---|---|
+| `APPROVE_ONCE` | `approve-once` | Approve this request only |
+| `APPROVE_FOR_SESSION` | `approve-for-session` | Approve and remember for the session |
+| `APPROVE_FOR_LOCATION` | `approve-for-location` | Approve and persist for the project location (Hash form with `approval:` and `locationKey:`) |
+| `REJECT` | `reject` | Reject, with optional `feedback:` |
+| `USER_NOT_AVAILABLE` | `user-not-available` | No user could answer |
+| `NO_RESULT` | (not sent) | Leave the request unanswered, for example for another client |
+
+The legacy values remain accepted as aliases and are mapped on the wire: `APPROVED` (`"approved"`) is sent as `approve-once`, and `DENIED_BY_USER`, `DENIED_BY_RULES`, `DENIED_NO_APPROVAL` (any `"denied-*"` value) are sent as `reject`. If the handler raises, the SDK answers `user-not-available`. Requests already resolved by a permission hook are not passed to the handler.
 
 ## User Input
 
@@ -582,6 +715,8 @@ session.send_and_wait(
 | `extension_approvals_grant(session_id, request_id)` | Persist a pending plugin extension approval |
 | `extension_approvals_list(session_id: nil)` | List plugin extension approvals |
 | `extension_approvals_revoke(extension_name, installation_key, session_id: nil)` | Revoke a plugin extension approval |
+| `list_commands(include_unavailable: nil, forge_agent_enabled: nil)` | Runtime slash command catalog (experimental, returns `SlashCommandInfo` array) |
+| `get_context_board_consolidation_prompt` | Context board consolidation prompt (experimental) |
 | `on(event_type = nil, &block)` | Subscribe to lifecycle events |
 
 ### `Copilot::CopilotSession`
@@ -594,6 +729,8 @@ session.send_and_wait(
 | `get_messages` | Get conversation history |
 | `set_auto_tier(tier)` | Change the Auto routing preference |
 | `set_permission_mode(mode)` | Change the permission mode (returns `PermissionModeSetResult`) |
+| `get_permission_capabilities` | Permission capabilities (experimental, returns `PermissionsCapabilities`) |
+| `configure_permissions(params)` | Patch the permission policy (experimental) |
 | `recheck_policy_helper` | Re-run the managed-settings policy helper |
 | `destroy` | Detach from the session (state is kept for resume) |
 | `abort` | Abort current processing |
@@ -611,7 +748,7 @@ session.send_and_wait(
 
 ## Threading Model
 
-The SDK uses a background reader thread for the JSON-RPC connection. Event handlers and tool handlers are called from this reader thread. If you need to interact with non-thread-safe resources, use appropriate synchronization (Mutex, Queue, etc.).
+The SDK uses a background reader thread for the JSON-RPC connection. Session event handlers (`session.on`) are called from this reader thread. Tool, permission, elicitation, command and MCP OAuth handlers each run on their own thread, because their answers are RPCs whose responses the reader thread must read; requests such as user input, hooks and exit plan mode are answered on the reader thread. If you need to interact with non-thread-safe resources, use appropriate synchronization (Mutex, Queue, etc.).
 
 The `send_and_wait` method uses a `Mutex` + `ConditionVariable` to block the calling thread until the session becomes idle, which is the recommended pattern for synchronous usage.
 

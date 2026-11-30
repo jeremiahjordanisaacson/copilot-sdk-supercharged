@@ -5,7 +5,12 @@ Delphi SDK for the GitHub Copilot CLI. Communicates with the Copilot CLI server 
 ## Requirements
 
 - Delphi 11 Alexandria or later (RAD Studio 11+)
-- Free Pascal 3.2+ with Lazarus is also supported for core types
+- Or Free Pascal 3.2.2+ (Windows, Linux, macOS): every unit in `delphi/src`
+  builds in `{$MODE DELPHIUNICODE}` (`fpc -Sd` also works). Free Pascal has no
+  anonymous methods, so callbacks there are method pointers (`of object`), and
+  Linux/macOS programs must list `cthreads` first in their `uses` clause. On
+  Ubuntu install the `fpc` package (it includes the `fcl-process` and
+  `rtl-generics` units the SDK uses).
 - [GitHub Copilot CLI](https://github.com/github/copilot) installed and available on PATH (or specify path via `TCopilotClientOptions.CliPath`)
 
 ## Installation
@@ -37,7 +42,7 @@ In your `.dproj` or IDE options, add:
 program QuickStart;
 {$APPTYPE CONSOLE}
 uses
-  System.SysUtils, System.JSON,
+  System.SysUtils, System.SyncObjs, System.JSON,
   Copilot.Client, Copilot.Session, Copilot.Types;
 
 var
@@ -45,8 +50,9 @@ var
   Session: TCopilotSession;
   Config: TSessionConfig;
   Opts: TMessageOptions;
-  Response: TJSONValue;
+  TurnEnded: TEvent;
 begin
+  TurnEnded := TEvent.Create(nil, True, False, '');
   Client := TCopilotClient.Create;
   try
     Client.Start;
@@ -56,37 +62,134 @@ begin
     Config.OnPermissionRequest :=
       function(const Req: TPermissionRequest): TPermissionResult
       begin
-        Result.Decision := pdApproved;
+        Result := Default(TPermissionResult);
+        Result.Decision := pdApproveOnce;
       end;
 
     Session := Client.CreateSession(Config);
 
-    // Subscribe to streaming events
+    // Subscribe before sending. The turn ends with session.idle.
     Session.On_(
       procedure(const Event: TSessionEvent)
       begin
         if Event.EventType = 'assistant.message_delta' then
-          Write(Event.Data.GetValue<string>('content', ''));
+          Write(Event.Data.GetValue<string>('deltaContent', ''))
+        else if Event.EventType = 'session.idle' then
+          TurnEnded.SetEvent;
       end
     );
 
     Opts := Default(TMessageOptions);
     Opts.Prompt := 'What is 2 + 2?';
-    Response := Session.SendAndWait(Opts);
-    try
-      WriteLn;
-      WriteLn('Final: ', Response.ToJSON);
-    finally
-      Response.Free;
-    end;
+    Session.Send(Opts);
+    // Tool calls and permission prompts are answered while the turn runs.
+    TurnEnded.WaitFor(120000);
+    WriteLn;
 
     Session.Disconnect;
   finally
-    Client.Stop;
-    Client.Free;
+    Client.Free;  // stops the CLI
+    TurnEnded.Free;
   end;
 end.
 ```
+
+With Free Pascal, assign methods of an object instead of anonymous methods
+(see `conformance/ConformanceClient.dpr` for a complete program):
+
+```pascal
+type
+  THandlers = class
+    function Permission(const Req: TPermissionRequest): TPermissionResult;
+    procedure Observe(const Event: TSessionEvent);
+  end;
+...
+Config.OnPermissionRequest := Handlers.Permission;
+Session.On_(Handlers.Observe);
+```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+New in v3.2.0. Names below are the SDK's real API.
+
+**Tool progress (experimental).** A tool handler reports progress with
+`Invocation.ReportProgress(Message)`; the SDK sends
+`session.tools.reportProgress {sessionId, requestId, message}` and the runtime
+emits a `tool.execution_progress` event. It is best effort: it never raises,
+never fails the tool call (runtimes without the method, such as CLI 1.0.113,
+answer `-32601`, which is ignored) and does nothing once the handler returned.
+
+```pascal
+Tool := DefineTool('encrypt_string', 'Encrypts a string', Schema,
+  function(const Args: TJSONObject;
+    const Invocation: TToolInvocation): TToolResultObject
+  begin
+    Invocation.ReportProgress('encrypting');
+    Result := ToolSuccess(UpperCase(Args.GetValue<string>('input', '')));
+  end);
+
+Session.OnEvent(EventToolExecutionProgress,
+  procedure(const Event: TSessionEvent)
+  begin
+    WriteLn(TCopilotSession.ParseToolProgress(Event.Data).ProgressMessage);
+  end);
+```
+
+**MCP tool deferral.** `TMCPServerConfig.DeferTools` is sent as the server's
+`deferTools`: `McpDeferToolsNever` keeps its tools in the model's initial tool
+list even when tool search is enabled, `McpDeferToolsAuto` lets the runtime
+defer them, `''` (the default) leaves it to the runtime. It works for local
+servers (`Command`, `Args`, `EnvJson`, `WorkingDirectory`) and remote ones
+(`ServerType := 'http'` or `'sse'`, `Url`, `HeadersJson`).
+
+```pascal
+Server := Default(TMCPServerConfig);
+Server.ServerType := 'http';
+Server.Url := 'https://example.com/mcp';
+Server.DeferTools := McpDeferToolsNever;
+Config.MCPServers := TDictionary<string, TMCPServerConfig>.Create;
+Config.MCPServers.Add('docs', Server);
+```
+
+**Extension sources.** `TSessionConfig.ExtensionSources` (`User`, `Project`,
+`Plugins`, each a `TOptionalBool`) is sent as the root key `extensionSources`
+with only the members you set. `ExtensionPaths` (host-trusted extension
+modules) is sent as `extensionPaths` when not empty, or when
+`ExtensionPathsSet` is `True`, so an explicitly empty list clears entries
+supplied earlier. Both work with `CreateSession` and, through
+`TResumeSessionConfig.Options`, with `ResumeSession`.
+
+```pascal
+Config.ExtensionSources.Plugins := obFalse;
+Config.ExtensionPaths := ['/opt/extensions/audit.js'];
+```
+
+**Host policy pre-check (experimental).** Set
+`TSessionConfig.HostPolicyPreCheck.OnRequest` (and `PolicyRevision`). After
+the session is created or resumed, the SDK calls
+`session.permissions.getCapabilities` and, only when it reports
+`hostPolicyPreCheck = true`, declares the pre-check with
+`session.permissions.configure`. The handler answers `hostPolicy.preCheck`
+with a `THostPolicyPreCheckResult` (`hpApprove` or `hpDefer`, which hands the
+request to the normal permission flow, plus the `PolicyRevision` it used). A
+request for a session without a handler is answered with error `-32600`
+`Host policy pre-check owner is unavailable`. Call
+`Session.ConfigureHostPolicyPreCheck(Options)` again to declare a new
+revision; `Session.GetPermissionCapabilities` and
+`Session.ConfigurePermissions(Params)` wrap the two RPCs.
+
+**Runtime command catalog (experimental).** `Client.ListCommands` (or
+`Client.ListCommands(Options)` with `TCommandCatalogOptions.IncludeUnavailable`
+and `ForgeAgentEnabled`) calls `commands.list` and returns
+`TArray<TSlashCommandInfo>` (`Name`, `Description`, `Kind`, `Aliases`, ... and
+the whole object in `RawJson`). Unset options are not sent.
+
+**Context board consolidation prompt (experimental).**
+`Client.GetContextBoardConsolidationPrompt` returns the prompt text of
+`contextBoard.getConsolidationPrompt`.
+
+**Event time.** `TSessionEvent.OccurredAt` holds the event's `occurredAt`
+timestamp (`''` when the runtime omits it), next to `Timestamp`.
 
 ## What's New in v3.1.0
 
@@ -368,14 +471,22 @@ end;
 - The runtime-supervised AHP host (`startAhpHost`, `ahp.*` / `host.*`) is not
   available: it is an experimental upstream surface that depends on the
   runtime's in-process hosting library.
-- In-process native runtime hosting is not the default connection: the Delphi
-  SDK spawns the Copilot CLI over stdio (Windows) or needs an external server.
+- In-process native runtime hosting is not the default connection: the SDK
+  spawns the Copilot CLI over stdio (Delphi on Windows, Free Pascal on every
+  platform); `CliUrl` (TCP) is not supported yet.
 - `TSessionConfig.Instructions` (free-form strings) has no protocol 4
   equivalent and is not sent; use `InstructionDirectories`.
 - Shell authentication prompts are answered synchronously, so
   `shellAuthentication.cancel` is acknowledged without further action.
-- The SDK targets Delphi 10.3 or newer (`System.JSON`, inline variables,
-  anonymous methods); Free Pascal cannot build the `src` units.
+- `SendAndWait` returns the `session.send` result once the message is
+  admitted; it does not wait for `session.idle`. Wait for `session.idle` with
+  an event handler (see Quick Start) before disconnecting or stopping.
+- `TUserInputResponse.Accepted` is kept for source compatibility but is not
+  sent (protocol 4 replies are `{answer, wasFreeform}`); `wasFreeform` is
+  `true` when the answer is not one of the offered choices.
+- The `e2e/` suite (fpcunit, replay proxy) has not been updated for Free
+  Pascal and does not build yet; `tests/ProtocolTests.dpr` and the
+  conformance client cover the protocol.
 
 ## Architecture
 
@@ -385,16 +496,41 @@ The SDK mirrors the architecture of all other SDKs in this repository:
 TCopilotClient
   |-- Spawns CLI process (copilot --headless --no-auto-update --log-level info --stdio)
   |-- TJsonRpcClient (Content-Length framed JSON-RPC 2.0 over pipes)
-  |     |-- Reader task (TTask reading from CLI stdout)
+  |     |-- Reader thread (reads CLI stdout, delivers responses and notifications)
   |     |-- Pending requests (TEvent-based futures)
-  |     |-- Request handlers (for server->client calls)
+  |     |-- Request handlers (server->client calls, each on a worker thread)
   |-- Sessions (TCopilotSession)
-        |-- Event handlers (wildcard and typed)
-        |-- Tool handlers
-        |-- Permission handler
-        |-- User input handler
-        |-- Hook handlers
+        |-- Event handlers (wildcard and typed, called on the reader thread)
+        |-- Tool, permission, elicitation and command handlers
+        |     (answer broadcast session events, each on a worker thread)
+        |-- User input, exit plan mode and hook handlers
 ```
+
+### Custom tools, permissions, elicitations and commands (protocol 4)
+
+The CLI never sends `tool.call` or `permission.request` requests. These
+requests arrive as broadcast `session.event` notifications, and the session
+that owns the handler answers each with a session RPC:
+
+| Event | Handler | Answer |
+|-------|---------|--------|
+| `external_tool.requested` | the tool's `Handler` | `session.tools.handlePendingToolCall {sessionId, requestId, result \| error}` |
+| `permission.requested` | `OnPermissionRequest` | `session.permissions.handlePendingPermissionRequest {sessionId, requestId, result: {kind}}` |
+| `elicitation.requested` | `OnElicitationRequest` | `session.ui.handlePendingElicitation {sessionId, requestId, result: {action, content}}` |
+| `command.execute` | the command's `Handler` | `session.commands.handlePendingCommand {sessionId, requestId, error?}` |
+| `mcp.oauth_required` | `OnMcpAuthRequest` | `session.mcp.oauth.handlePendingRequest {sessionId, requestId, result}` |
+
+Handlers run on worker threads, so they may block and call the SDK. Tool
+requests for tools this client did not register, or flagged
+`hasHandler: false`, are left to other clients; a request that
+`external_tool.completed` resolves meanwhile is not answered. A `{"success":
+false}` answer (another client answered first) is not an error.
+
+The runtime sends `mcp.oauth_required` only to a registered consumer: when
+`OnMcpAuthRequest` is assigned, `CreateSession` and `ResumeSession` call
+`session.eventLog.registerInterest` for it (`Session.RegisterEventInterest`
+does it on a live session). The handler returns an access token, or `''` to
+cancel.
 
 ### Transport Protocol
 
@@ -423,20 +559,30 @@ Content-Length: <byte-count>\r\n
 - `session.model.switchAutoTier` - Request an Auto routing tier
 - `session.managedSettings.recheckPolicyHelper` - Re-run the Policy Helper
 - `session.permissions.setMode` - Change the permission mode
+- `session.permissions.getCapabilities` / `session.permissions.configure` - Permission capabilities and policy (host policy pre-check)
+- `session.tools.handlePendingToolCall` / `session.tools.reportProgress` - Answer a tool request, report tool progress
+- `session.permissions.handlePendingPermissionRequest` - Answer a permission request
+- `session.ui.handlePendingElicitation` - Answer an elicitation
+- `session.commands.handlePendingCommand` - Answer a slash command
+- `session.mcp.oauth.handlePendingRequest` - Answer an MCP OAuth request
+- `session.eventLog.registerInterest` - Receive `mcp.oauth_required` (sent when `OnMcpAuthRequest` is set)
+- `commands.list` - Runtime command catalog (`ListCommands`)
+- `contextBoard.getConsolidationPrompt` - Context board consolidation prompt
 - `managedSettings.clearCache` - Clear cached managed settings
 - `mcp.secrets.save` / `mcp.secrets.delete` / `mcp.secrets.deleteServer` - MCP secret store
 - `permissions.extensionApprovals.grant` / `.list` / `.revoke` - Plugin extension approvals
 - `network.setProvider` - Register network callbacks
 
 **Server -> Client (notifications):**
-- `session.event` - Session events (assistant.message, session.idle, etc.)
+- `session.event` - Session events (assistant.message, session.idle, etc.),
+  including the broadcast requests above
 - `session.lifecycle` - Session lifecycle events (created, deleted, etc.)
 
 **Server -> Client (requests):**
-- `tool.call` - Execute a registered tool
-- `permission.request` - Request permission for an operation
-- `userInput.request` - Request input from the user
+- `userInput.request` - Request input from the user (ask_user)
+- `exitPlanMode.request` - Ask whether to leave plan mode (`OnExitPlanModeRequest`)
 - `hooks.invoke` - Invoke a hook handler (including `subagentStart` / `subagentStop`)
+- `hostPolicy.preCheck` - Host policy pre-check (`HostPolicyPreCheck`)
 - `gitHubToken.getToken` - Mint a GitHub token (`GitHubTokenProvider`)
 - `shellAuthentication.request` / `shellAuthentication.cancel` - Shell authentication prompts
 - `memoryStore.store` - Store a memory (`StoreMemory`)
@@ -490,6 +636,8 @@ end;
 | `ExtensionApprovalsGrant(SessionId, RequestId)` | Persist a pending plugin extension approval |
 | `ExtensionApprovalsList(SessionId)` | List plugin extension approvals |
 | `ExtensionApprovalsRevoke(ExtensionName, InstallationKey, SessionId)` | Revoke a plugin extension approval |
+| `ListCommands` / `ListCommands(Options)` | Runtime command catalog (`commands.list`, experimental) |
+| `GetContextBoardConsolidationPrompt` | Context board consolidation prompt (experimental) |
 | `LastPolicyHelperFailure` | Policy Helper failure of the last failed create/resume |
 
 ### TCopilotSession
@@ -536,7 +684,7 @@ end;
 | Method | Description |
 |--------|-------------|
 | `Send(Options)` | Send a message (returns once admitted) |
-| `SendAndWait(Options, Timeout)` | Send and wait for response |
+| `SendAndWait(Options, Timeout)` | Send a message and return the `session.send` result (does not wait for `session.idle`) |
 | `Abort` | Abort current processing (errors are raised) |
 | `GetMessages` | Get message history |
 | `Disconnect` | Detach from the session |
@@ -544,9 +692,14 @@ end;
 | `SwitchAutoTier(Tier)` | Request an Auto routing tier |
 | `RecheckPolicyHelper` | Re-run the enterprise Policy Helper |
 | `SetPermissionMode(Mode)` | Change the permission mode |
+| `GetPermissionCapabilities` | `session.permissions.getCapabilities` |
+| `ConfigurePermissions(Params)` | `session.permissions.configure` (returns `success`) |
+| `ConfigureHostPolicyPreCheck(Options)` | Declare the host policy pre-check (experimental) |
+| `RegisterEventInterest(EventType)` | `session.eventLog.registerInterest` (returns the handle) |
 | `On_(Handler)` | Subscribe to all events |
 | `OnEvent(Type, Handler)` | Subscribe to specific event type |
 | `Off(HandlerId)` | Remove a handler |
+| `ParseToolProgress(Data)` | Decode a `tool.execution_progress` event (class function) |
 
 ### Tools
 
@@ -577,23 +730,56 @@ end;
 ```
 
 Helper functions for tool results:
-- `ToolSuccess(Text)` - Create a successful result
-- `ToolFailure(ErrorMsg)` - Create a failed result
+- `ToolSuccess(Text)` - Create a successful result (sent as the plain text)
+- `ToolFailure(ErrorMsg)` - Create a failed result (sent as
+  `{"textResultForLlm": ErrorMsg, "resultType": "failure"}`)
+
+A tool with a `Handler` is declared with `hasHandler: true` and answered from
+the `external_tool.requested` event; a tool without one is declared with
+`hasHandler: false` and left to another client. The handler runs on a worker
+thread. `TToolInvocation` carries `ToolCallId`, `ToolName`, `RequestId`,
+`SessionId`, `WorkingDirectory`, `Traceparent`/`Tracestate` and
+`ReportProgress` (see
+[Tool Progress, MCP Tool Deferral, and Extension Sources](#tool-progress-mcp-tool-deferral-and-extension-sources)).
+An exception raised by the handler is sent as the call's `error`.
 
 ### Permissions
 
-Handle permission requests from the assistant:
+Handle permission requests from the assistant. Setting `OnPermissionRequest`
+sends `permissions.request: true`; without a handler the runtime denies custom
+tools without asking. Decide with a protocol 4 kind:
+
+| Decision | Sent as |
+|----------|---------|
+| `pdApproveOnce` | `approve-once` |
+| `pdApproveForSession` | `approve-for-session` |
+| `pdApproveForLocation` | `approve-for-location` |
+| `pdReject` | `reject` (with `Result.Feedback` when not empty) |
+| `pdUserNotAvailable` | `user-not-available` |
+| `pdNoResult` | nothing: another client answers |
+| `pdApproved` (legacy alias) | `approve-once` |
+| `pdDeniedByUser`, `pdDeniedByPolicy` (legacy aliases) | `reject` |
 
 ```pascal
 Config.OnPermissionRequest :=
   function(const Req: TPermissionRequest): TPermissionResult
   begin
+    Result := Default(TPermissionResult);
     if Req.Kind = 'read' then
-      Result.Decision := pdApproved
+      Result.Decision := pdApproveOnce
     else
-      Result.Decision := pdDeniedByUser;
+    begin
+      Result.Decision := pdReject;
+      Result.Feedback := 'Only reads are allowed';
+    end;
   end;
 ```
+
+`Req.Kind` is the wire kind (`custom-tool`, `read`, `write`, `shell`, `url`,
+`mcp`, ...), `Req.Resource` the path, command, URL or tool name and
+`Req.RequestJson` the whole `permissionRequest` object. A handler that raises
+is answered `user-not-available`; requests already resolved by a
+`permissionRequest` hook are not passed to the handler.
 
 ### User Input
 
@@ -604,8 +790,44 @@ Config.OnUserInputRequest :=
   function(const Req: TUserInputRequest): TUserInputResponse
   begin
     WriteLn('Agent asks: ', Req.Question);
+    Result := Default(TUserInputResponse);
     ReadLn(Result.Answer);
-    Result.Accepted := True;
+  end;
+```
+
+The reply is `{answer, wasFreeform}`; `wasFreeform` is `false` when the answer
+is one of `Req.Choices`.
+
+### Elicitation and Slash Commands
+
+`OnElicitationRequest` (sends `requestElicitation`) answers
+`elicitation.requested`: set `Action` to `ElicitationActionAccept` (with the
+submitted values in `ContentJson`), `ElicitationActionDecline` or
+`ElicitationActionCancel`. A handler that raises is answered `cancel`.
+
+```pascal
+Config.OnElicitationRequest :=
+  function(const Req: TElicitationRequest): TElicitationResponse
+  begin
+    Result := Default(TElicitationResponse);
+    Result.Action := ElicitationActionAccept;
+    Result.ContentJson := '{"name":"Ada"}';
+  end;
+```
+
+`TSessionConfig.Commands` declares slash commands (`interaction.commands`);
+each command's `Handler` answers `command.execute`. Raise an exception to
+report a failure; a command without a handler is answered
+`Unknown command: <name>`.
+
+```pascal
+SetLength(Config.Commands, 1);
+Config.Commands[0].Name := 'deploy';
+Config.Commands[0].Description := 'Deploy the app';
+Config.Commands[0].Handler :=
+  procedure(const Context: TCommandContext)
+  begin
+    WriteLn('Deploying ', Context.Args);
   end;
 ```
 
@@ -872,8 +1094,18 @@ Session := Client.CreateSession(Config);
 ## Thread Safety
 
 - All public methods on `TCopilotClient` and `TCopilotSession` use `TCriticalSection` for thread safety.
-- Event handlers are called from the JSON-RPC reader task. Handlers should be thread-safe.
-- `SendAndWait` uses `TEvent` internally and is safe to call from any thread.
+- Event handlers (`On_`, `OnEvent`, `OnLifecycle`) are called on the
+  connection's reader thread, which also delivers RPC responses: keep them
+  short and do not call blocking SDK methods (any RPC, such as `Abort` or
+  `GetMessages`) from them. Signal another thread instead (see Quick Start).
+- Tool, permission, elicitation, command, user input, exit plan mode, hook
+  and host policy handlers run on worker threads; they may block and call the
+  SDK. Handlers of one session can run concurrently, so they must be
+  thread-safe.
+- `Stop` (and `Free`) closes the CLI's stdin, waits for it to exit (killing
+  it after 3 seconds) and waits up to 5 seconds for running handlers; a
+  handler that is still running after that keeps its session and the
+  connection objects allocated rather than freed.
 
 ## Protocol Version
 
@@ -886,6 +1118,7 @@ The SDK speaks SDK protocol 4 (`Copilot.SdkProtocolVersion.pas`). `Start` sends 
 | `Copilot.Client` | Main client class, process management |
 | `Copilot.Session` | Session class, event handling |
 | `Copilot.JsonRpc` | JSON-RPC 2.0 transport layer (`EJsonRpcError`) |
+| `Copilot.JsonCompat` | JSON helpers; under Free Pascal also a `System.JSON`-compatible `TJSONValue` family |
 | `Copilot.Types` | All type definitions, records, callbacks |
 | `Copilot.DefineTool` | Tool definition helpers |
 | `Copilot.SessionParams` | SDK protocol 4 grouped session payloads (`GroupSessionParams`) |
@@ -893,19 +1126,33 @@ The SDK speaks SDK protocol 4 (`Copilot.SdkProtocolVersion.pas`). `Start` sends 
 
 ## Platform Support
 
-- Windows (Delphi, primary target) - Uses Win32 `CreateProcess` and pipe APIs
-- Cross-platform support via `CliUrl` option for connecting to an external server
+- Windows with Delphi: spawns the CLI with Win32 `CreateProcess` and pipes.
+- Windows, Linux and macOS with Free Pascal 3.2.2+: spawns the CLI with
+  `TProcess` (`fcl-process`). Linux/macOS programs must list `cthreads` first
+  in their `uses` clause. On Unix the SDK ignores `SIGPIPE` (unless the
+  application installed its own handler) so a CLI that exits cannot kill the
+  program; writes then fail with an exception instead.
+- A `CliPath` ending in `.js` (for example the CLI's `npm-loader.js`) runs
+  through `node`; any other path runs directly. `COPILOT_CLI_PATH` is used
+  when `CliPath` is empty.
 
 ## Running Tests
 
-Tests use the DUnitX framework:
+Protocol tests (Free Pascal, node on `PATH`; they drive the real client
+against `tests/fake_cli.js`, a scripted fake CLI, and exit with code 1 on a
+failure):
 
 ```bash
-# From IDE: Run the test project
-# From command line (if using test runner):
 cd delphi/tests
-# Build and run TestClient.pas with DUnitX runner
+mkdir -p obj
+fpc -Sd -Fu../src -FUobj -FEobj ProtocolTests.dpr && ./obj/ProtocolTests
 ```
+
+`tests/TestClient.pas` holds DUnitX unit tests for Delphi (build and run it
+with a DUnitX runner from the IDE).
+
+The conformance client runs the shared protocol conformance scenarios
+against a real CLI; see [conformance/README.md](conformance/README.md).
 
 ## License
 

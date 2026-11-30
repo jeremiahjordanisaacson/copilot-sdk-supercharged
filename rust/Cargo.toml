@@ -29,3 +29,8 @@ tempfile = "3"
 [[example]]
 name = "basic_example"
 path = "examples/basic_example.rs"
+
+# Protocol conformance client (see conformance/README.md).
+[[example]]
+name = "conformance"
+path = "conformance/main.rs"

@@ -55,6 +55,121 @@ void main()
 }
 ```
 
+## Custom Tools, Permissions, and Other Callbacks (SDK protocol 4)
+
+Under SDK protocol 4 the runtime never sends `tool.call` or `permission.request` requests. Custom tool calls, permission prompts, elicitations, slash commands, and MCP OAuth requests arrive as broadcast session events, and the SDK answers each with a session RPC. Handlers run on SDK worker threads (never on the transport's reader thread), so several handlers can run at the same time.
+
+| Event | Handler | Answer |
+|---|---|---|
+| `external_tool.requested` | the tool's `ToolBinding` handler | `session.tools.handlePendingToolCall` |
+| `permission.requested` | `onPermissionRequest` | `session.permissions.handlePendingPermissionRequest` |
+| `elicitation.requested` | `onElicitationRequest` | `session.ui.handlePendingElicitation` |
+| `command.execute` | `CommandDefinition.handler` | `session.commands.handlePendingCommand` |
+| `mcp.oauth_required` | `onMcpAuthRequest` | `session.mcp.oauth.handlePendingRequest` |
+
+- **Register a permission handler** whenever a session has custom tools. `onPermissionRequest` sends `permissions.request: true`; without it the runtime denies custom tools that need approval.
+- **Tools.** Pass `ToolBinding`s to `createSession(config, bindings)` or `resumeSession(config, bindings)`; their tools are declared with `hasHandler` and registered before any event can arrive. The SDK only answers requests for tools this session registered (another connection may own the others) and ignores duplicates. A handler that throws answers the call with `error`; `errorResult` answers with a failure result.
+- **Permission results.** Return a `PermissionResult`: `approveOnce()`, `approveForSession(approval)`, `reject(feedback)`, `userNotAvailable()`, or `noResult()` (leave the request unanswered for another client). The `kind` field holds the protocol 4 kind (`approve-once`, `approve-for-session`, `approve-for-location`, `reject`, `user-not-available`); `PermissionResult.init` rejects. Legacy kinds are accepted as aliases and mapped on the wire: `approved`, `approve`, and `allow` become `approve-once`; `denied-interactively-by-user`, `denied-by-rules`, `denied-no-approval-rule-and-could-not-request-from-user`, `denied`, and `deny` become `reject`. `PermissionResult.fromResponse` converts a legacy `PermissionResponse` (`allowed` becomes `approve-once`, otherwise `reject`). A handler that throws answers `user-not-available`; requests already resolved by a hook never reach the handler.
+- **Still requests.** `userInput.request`, `exitPlanMode.request` (`onExitPlanModeRequest`, sends `requestExitPlanMode`), `hostPolicy.preCheck`, `hooks.invoke`, `gitHubToken.getToken`, `shellAuthentication.*`, `memoryStore.store`, and `network.*` remain server-to-client JSON-RPC requests; they are answered on worker threads too.
+
+```d
+SessionConfig config;
+config.onPermissionRequest = (PermissionRequest request, PermissionInvocation invocation) {
+    if (request.kind == "custom-tool" && !request.toolName.isNull
+        && request.toolName.get == "encrypt_string")
+        return PermissionResult.approveOnce();
+    return PermissionResult.reject("Only encrypt_string is allowed");
+};
+config.onElicitationRequest = (ElicitationRequest request) {
+    ElicitationResult result; // action defaults to "accept"
+    result.content = parseJSON(`{"name":"Ada"}`);
+    return result;
+};
+config.commands = [CommandDefinition("deploy", "Deploy the app", (CommandContext context) {
+    deploy(context.args); // throw to report a failure
+})];
+config.onExitPlanModeRequest = (ExitPlanModeRequest request) @safe {
+    ExitPlanModeResponse response;
+    response.approved = true;
+    response.selectedAction = request.recommendedAction;
+    return response;
+};
+auto session = client.createSession(config, [encryptTool]);
+```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5. Unless noted, the options default to unset, so existing code is unaffected.
+
+### Tool progress (experimental)
+
+A tool handler that takes a `ToolInvocation` can report progress: `invocation.reportProgress(message)` sends `session.tools.reportProgress`, and the runtime emits each message verbatim as the `progressMessage` of a `tool.execution_progress` event (`SessionEventType.toolExecutionProgress`, with `data.toolCallId`). Reporting is best-effort: failures are ignored (runtimes without support, such as CLI 1.0.113, answer method-not-found), and calls made after the handler returned or the session disconnected do nothing. Existing `(callId, arguments)` handlers keep working unchanged. `ToolInvocation` also carries `sessionId`, `toolCallId`, `toolName`, `requestId`, `arguments`, and `workingDirectory`. `CopilotSession.reportToolProgress(requestId, message)` is the raw RPC wrapper; it raises errors.
+
+```d
+auto encryptTool = defineTool("encrypt_string", "Encrypts a string",
+    `{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`,
+    (ToolInvocation invocation) {
+        invocation.reportProgress("encrypting");
+        return successResult(invocation.toolCallId, invocation.arguments["input"].str.toUpper);
+    });
+```
+
+### MCP tool deferral
+
+`McpServerConfig.deferTools` works for local (stdio) and remote (http) servers. `ToolDefer.never` keeps the server's tools in the model's initial tool list even when tool search is enabled; `ToolDefer.auto_` lets the runtime defer them behind tool search. The `deferTools` key is sent only when set; unset uses the runtime default.
+
+```d
+McpServerConfig github;
+github.type = McpServerType.http;
+github.url = "https://api.githubcopilot.com/mcp/";
+github.deferTools = ToolDefer.never;
+config.mcpServers = ["github": github];
+```
+
+### Extension sources and host extension paths
+
+`extensionSources` (`ExtensionSources` with `user`, `project`, and `plugins`) selects extension discovery sources; only the keys you set are sent, so `plugins = false` alone excludes plugin extension processes. `extensionPaths` supplies standalone `extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host. It is sent whenever set, including an empty list (on resume an empty list removes previously supplied entries); `nullify()` omits it. Both are root-level options on `SessionConfig` and `ResumeSessionConfig`. Neither enables extensions nor grants trust, relative paths resolve against the session working directory, warm resumes cannot change source overrides, and both require a supporting runtime.
+
+```d
+ExtensionSources sources;
+sources.plugins = false;
+config.extensionSources = sources;
+config.extensionPaths = ["tools/extension.mjs"];
+```
+
+### Host policy pre-check (experimental)
+
+`hostPolicyPreCheck` (`HostPolicyPreCheckOptions` with `policyRevision`, 0 through 2^53 - 1, and `onRequest`) on `SessionConfig` or `ResumeSessionConfig` is client-side only and never sent in the session payload. After create or resume the SDK calls `session.permissions.getCapabilities`; only when it reports `hostPolicyPreCheck: true` does it send `session.permissions.configure` with `{ enabled: true, policyRevision }`, and errors from these calls fail the create or resume. The runtime then sends `hostPolicy.preCheck` requests. The callback must decide without prompting or side effects: `HostPolicyPreCheckResult.approve(revision)` lets the request proceed and `HostPolicyPreCheckResult.defer(revision)` hands it to the normal Assisted Permissions flow. Re-supply the option on every resume; unsupported and remote runtimes ignore it. A pre-check for an unknown session, or a session without a callback, gets JSON-RPC error -32600 `Host policy pre-check owner is unavailable`. The two RPCs are public too: `session.getPermissionCapabilities()` returns `PermissionsCapabilities`, and `session.configurePermissions(params)` takes `PermissionsConfigureParams` (or a raw JSON object) and returns `success`.
+
+```d
+HostPolicyPreCheckOptions hostPolicy;
+hostPolicy.policyRevision = 3;
+hostPolicy.onRequest = (HostPolicyPreCheckRequest request) =>
+    isTrustedRead(request.permissionRequest)
+        ? HostPolicyPreCheckResult.approve(request.policyRevision)
+        : HostPolicyPreCheckResult.defer(request.policyRevision);
+config.hostPolicyPreCheck = hostPolicy;
+```
+
+### Runtime command catalog (experimental)
+
+`client.listCommands(request)` calls the server-scoped `commands.list` and returns a `CommandList` of `SlashCommandInfo` (`name`, `description`, `kind`, `allowDuringAgentExecution`, `aliases`, `input`, and more). Set `RuntimeCommandCatalogRequest.includeUnavailable = true` to include commands that are unavailable before a session exists; `forgeAgentEnabled` shows Forge chronicle choices. Unset fields are not sent. This is not the session-scoped `session.commands.list`.
+
+```d
+RuntimeCommandCatalogRequest request;
+request.includeUnavailable = true;
+foreach (command; client.listCommands(request).commands)
+    writeln("/", command.name, " (", command.kind, "): ", command.description);
+```
+
+### Context board consolidation prompt (experimental)
+
+`client.getContextBoardConsolidationPrompt()` returns the runtime-owned instructions (`contextBoard.getConsolidationPrompt`) for an agent that consolidates a session context board.
+
+### Event `occurredAt`
+
+`SessionEvent.occurredAt` (`Nullable!string`, ISO 8601) is set when the runtime sends it. For copies of events recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was recorded and `occurredAt` is when the event originally happened.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call server-scoped RPCs that require **Copilot CLI 1.0.116 or newer**; older CLIs answer with a JSON-RPC method-not-found error, thrown as `JsonRpcError` like any other RPC error.
@@ -284,7 +399,7 @@ catch (JsonRpcError e)
 
 - The runtime-supervised AHP host (`startAhpHost`, the `ahp.*` / `host.*` RPC families) is not implemented: it is an experimental upstream surface that depends on the runtime's in-process hosting library.
 - In-process native runtime hosting is not the default connection. The SDK keeps spawning the Copilot CLI over stdio; `cliUrl` (TCP) is still not implemented.
-- Server requests are answered on the reader thread one at a time, so `shellAuthentication.cancel` cannot interrupt a handler that is already running; the cancellation is acknowledged.
+- Server requests are answered on worker threads, so a slow handler no longer blocks events; `shellAuthentication.cancel` still cannot interrupt a handler that is already running (its answer is sent when it returns), so the cancellation is only acknowledged.
 - The `connect` handshake is only sent when `clientInfo` is set; otherwise the SDK uses `ping`.
 
 ## Architecture
@@ -307,16 +422,19 @@ The SDK spawns the Copilot CLI as a child process and communicates over JSON-RPC
 |---|---|
 | `this(CopilotClientOptions)` | Construct with options; auto-starts if `autoStart` is true |
 | `start()` | Start the CLI process or connect to an external server |
-| `stop()` | Graceful shutdown |
+| `stop()` | Graceful shutdown: closes the CLI's stdin, waits up to 10 seconds for it to exit, then kills it |
 | `forceStop()` | Kill the CLI process immediately |
 | `createSession(SessionConfig)` | Create a new conversation session |
 | `createSession(SessionConfig, ToolBinding[])` | Create a session with pre-registered tools |
 | `resumeSession(ResumeSessionConfig)` | Resume an existing session by ID |
+| `resumeSession(ResumeSessionConfig, ToolBinding[])` | Resume a session with pre-registered tools |
 | `ping()` | Ping the CLI server; returns `true` if reachable |
 | `getStatus()` | Get CLI status and version |
 | `listModels()` | List available LLM models |
 | `getAuthStatus()` | Check authentication status |
 | `clearManagedSettingsCache()` | Clear the runtime's managed-settings cache |
+| `listCommands(RuntimeCommandCatalogRequest)` | Runtime slash-command catalog (`commands.list`, experimental); returns `CommandList` |
+| `getContextBoardConsolidationPrompt()` | Context board consolidation instructions (experimental) |
 | `mcpSecretsSave(secretId, value, configDir)` | Save an MCP credential; returns `McpSecretsSaveResult` (`usedKeychain`) |
 | `mcpSecretsDelete(secretId, configDir)` | Delete an MCP credential |
 | `mcpSecretsDeleteServer(serverName, configDir)` | Delete the MCP credentials indexed for a server |
@@ -359,13 +477,19 @@ When `cliPath` is left at its default, the client uses `COPILOT_CLI_PATH` if it 
 | `setAutoTier(tier)` | Switch the Auto routing tier |
 | `recheckPolicyHelper()` | Re-run the managed-settings Policy Helper |
 | `setPermissionMode(mode)` | Set the permission mode; returns `PermissionModeResult` |
+| `getPermissionCapabilities()` | `session.permissions.getCapabilities`; returns `PermissionsCapabilities` |
+| `configurePermissions(params)` | `session.permissions.configure` with `PermissionsConfigureParams` or raw JSON; returns `success` |
+| `reportToolProgress(requestId, message)` | Raw `session.tools.reportProgress` (raises errors; prefer `ToolInvocation.reportProgress`) |
 | `addEventListener(listener)` | Register an event listener |
 | `registerTool(ToolBinding)` | Register a tool handler |
 | `registerTools(ToolBinding[])` | Register multiple tool handlers |
+| `registerExitPlanModeHandler(handler)` | Replace the exit-plan-mode handler |
 | `sessionId` | Property: the session's unique ID |
 | `isIdle` | Property: whether the session is idle |
 
 ### SessionEventType
+
+Event types without a member parse as `unknown`; the raw type stays in `payload["type"]`, and `SessionEvent.data()` returns the event's `data` object.
 
 | Value | Wire String |
 |---|---|
@@ -373,13 +497,23 @@ When `cliPath` is left at its default, the client uses `COPILOT_CLI_PATH` if it 
 | `assistantMessageDelta` | `assistant.message_delta` |
 | `assistantReasoning` | `assistant.reasoning` |
 | `assistantReasoningDelta` | `assistant.reasoning_delta` |
-| `toolCall` | `tool.call` |
 | `sessionIdle` | `session.idle` |
 | `sessionError` | `session.error` |
 | `sessionEnd` | `session.end` |
 | `compactionStart` | `session.compaction_start` |
 | `compactionComplete` | `session.compaction_complete` |
 | `toolShellOutput` | `tool.shell_output` |
+| `externalToolRequested` | `external_tool.requested` |
+| `externalToolCompleted` | `external_tool.completed` |
+| `permissionRequested` | `permission.requested` |
+| `permissionCompleted` | `permission.completed` |
+| `elicitationRequested` | `elicitation.requested` |
+| `commandExecute` | `command.execute` |
+| `mcpOauthRequired` | `mcp.oauth_required` |
+| `toolExecutionProgress` | `tool.execution_progress` |
+| `toolExecutionStart` | `tool.execution_start` |
+| `toolExecutionComplete` | `tool.execution_complete` |
+| `toolCall` | Deprecated alias of `externalToolRequested` (protocol 4 has no legacy tool call event) |
 
 ### Tool Definition
 
@@ -406,6 +540,8 @@ auto weatherTool = defineTool(
 
 auto session = client.createSession(SessionConfig.init, [weatherTool]);
 ```
+
+The SDK answers each call (`external_tool.requested`) with the handler's result on a worker thread. Custom tools ask for permission first, so set `onPermissionRequest` (see above). For progress reporting, pass a handler that takes a `ToolInvocation` instead (`defineTool(name, description, schema, (ToolInvocation invocation) { ... })`).
 
 ## Module Structure
 
@@ -435,6 +571,9 @@ The test suite uses D's built-in `unittest` blocks and covers:
 - JSON extraction helpers
 - Error type construction
 - Default option validation
+- The protocol 4 event path against a scripted runtime on pipes: custom tools, permissions (with legacy kind mapping), elicitations, commands, MCP OAuth, tool progress, host policy pre-check, extension options, `commands.list`, and `occurredAt`
+
+The real-CLI conformance client lives in [`conformance/`](conformance/README.md).
 
 ## D Idioms Used
 

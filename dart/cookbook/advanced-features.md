@@ -134,36 +134,44 @@ Future<void> main() async {
 
 ## 4. Commands and UI Elicitation
 
-Register slash commands and handle elicitation requests from the agent.
+Register slash commands and handle elicitation requests from the agent. Both
+arrive as session events (`command.execute`, `elicitation.requested`); the
+session runs your handler and answers the runtime
+(`session.commands.handlePendingCommand`, `session.ui.handlePendingElicitation`).
 
 ```dart
 import 'package:copilot_sdk_supercharged/copilot_sdk_supercharged.dart';
 
 Future<void> main() async {
-  final client = CopilotClient(CopilotOptions());
+  final client = CopilotClient();
   await client.start();
 
-  final session = await client.createSession(
-    config: SessionConfig(
-      commands: [
-        Command(name: '/deploy', description: 'Deploy the current project'),
-        Command(name: '/test', description: 'Run the test suite'),
-        Command(name: '/status', description: 'Show project status'),
-      ],
-      elicitationHandler: (ElicitationRequest req) async {
-        print('Agent asks: ${req.message}');
-        if (req.type == ElicitationType.confirmation) {
-          return ElicitationResponse(confirmed: true);
-        }
-        return ElicitationResponse(text: 'user-provided-value');
-      },
-    ),
-  );
+  final session = await client.createSession(SessionConfig(
+    commands: [
+      CommandDefinition(
+        name: 'deploy',
+        description: 'Deploy the current project',
+        handler: (context) async => print('Deploying: ${context.args}'),
+      ),
+      CommandDefinition(
+        name: 'status',
+        description: 'Show project status',
+        handler: (context) async => print('All green'),
+      ),
+    ],
+    onElicitationRequest: (context) async {
+      print('Agent asks: ${context.message}');
+      return const ElicitationResult(
+        action: 'accept',
+        content: {'environment': 'staging'},
+      );
+    },
+  ));
 
   final response = await session.sendAndWait(
-    message: '/deploy to staging',
+    MessageOptions(prompt: '/deploy staging'),
   );
-  print(response.message);
+  print(response?['data']?['content']);
 
   await client.stop();
 }

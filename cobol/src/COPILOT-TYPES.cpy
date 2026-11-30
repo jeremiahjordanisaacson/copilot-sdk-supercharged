@@ -114,12 +114,21 @@
            05 WS-TOOL-HANDLER-PGM   PIC X(30)  VALUE SPACES.
 
       *----------------------------------------------------------------*
-      * Tool invocation (received from assistant)                      *
+      * Tool invocation (received from assistant). WS-INVOKE-ARGS is   *
+      * the raw JSON arguments object. To report progress while the    *
+      * tool runs (experimental, best-effort), move the text to        *
+      * WS-INVOKE-PROGRESS and CALL "COPILOT-REPORT-PROGRESS" USING    *
+      * this record; calls after the program returned do nothing.      *
       *----------------------------------------------------------------*
        01  WS-TOOL-INVOCATION.
            05 WS-INVOKE-ID          PIC X(64)  VALUE SPACES.
            05 WS-INVOKE-NAME        PIC X(64)  VALUE SPACES.
            05 WS-INVOKE-ARGS        PIC X(2048) VALUE SPACES.
+      *    Pending external tool request id (requestId) and session
+           05 WS-INVOKE-REQUEST-ID  PIC X(64)  VALUE SPACES.
+           05 WS-INVOKE-SESSION-ID  PIC X(64)  VALUE SPACES.
+           05 WS-INVOKE-PROGRESS    PIC X(1024) VALUE SPACES.
+           05 WS-INVOKE-PROGRESS-TOKEN PIC 9(9) VALUE 0.
 
       *----------------------------------------------------------------*
       * Tool result (returned to assistant)                            *
@@ -143,6 +152,11 @@
            05 WS-EVT-SESSION-ID     PIC X(64)  VALUE SPACES.
            05 WS-EVT-DATA           PIC X(4096) VALUE SPACES.
            05 WS-EVT-DATA-LEN       PIC 9(5)   VALUE 0.
+      *    When the event originally happened (occurredAt, ISO 8601);
+      *    spaces when absent. For a copy recorded later, such as a
+      *    sub-agent event forwarded to its parent, WS-EVT-TIMESTAMP is
+      *    when the copy was recorded.
+           05 WS-EVT-OCCURRED-AT    PIC X(32)  VALUE SPACES.
 
       *----------------------------------------------------------------*
       * Content-Length framing fields                                   *
@@ -174,13 +188,24 @@
                88 SESSION-FS-OFF               VALUE 0.
 
       *----------------------------------------------------------------*
-      * MCP server configuration                                       *
+      * MCP server configuration, sent as mcp.servers by               *
+      * BUILD-SESSION-PARAMS when WS-MCP-SERVER-NAME is set. A local   *
+      * server sets WS-MCP-SERVER-CMD (and WS-MCP-SERVER-ARGS, a JSON  *
+      * array); a remote one sets type "http" or "sse" and the URL.    *
       *----------------------------------------------------------------*
        01  WS-MCP-SERVER-CONFIG.
            05 WS-MCP-SERVER-NAME    PIC X(64)  VALUE SPACES.
            05 WS-MCP-SERVER-TYPE    PIC X(16)  VALUE "stdio".
            05 WS-MCP-SERVER-CMD     PIC X(256) VALUE SPACES.
            05 WS-MCP-SERVER-URL     PIC X(256) VALUE SPACES.
+           05 WS-MCP-SERVER-ARGS    PIC X(1024) VALUE SPACES.
+      *    Tool deferral behind tool search (deferTools): "never" keeps
+      *    the server's tools in the model's initial tool list even
+      *    when tool search is enabled, "auto" lets the runtime defer
+      *    them; spaces use the runtime default.
+           05 WS-MCP-DEFER-TOOLS    PIC X(8)   VALUE SPACES.
+               88 MCP-DEFER-TOOLS-AUTO         VALUE "auto".
+               88 MCP-DEFER-TOOLS-NEVER        VALUE "never".
 
       *----------------------------------------------------------------*
       * Command definition                                             *
@@ -804,3 +829,186 @@
                88 EAQ-GRANTED                   VALUE 1.
            05 WS-EAQ-REVOKED         PIC 9       VALUE 0.
                88 EAQ-REVOKED                   VALUE 1.
+
+      *================================================================*
+      * v3.2.0 types (Microsoft Copilot SDK 2.0.3-preview.1 to         *
+      * preview.5). SDK protocol 4 delivers tool calls, permission     *
+      * prompts, elicitations and slash commands as session events:    *
+      * the session engine (COPILOT-SESSION-PROC.cpy) CALLs the        *
+      * program named in the session options (COPILOT-SESSION-OPTS.cpy)*
+      * and answers with the matching session RPC. Raw JSON fields     *
+      * hold objects as received, cut to their PIC sizes.              *
+      *================================================================*
+
+      *----------------------------------------------------------------*
+      * Permission request (permission.requested event), passed with   *
+      * WS-PERMISSION-RESULT to the program named in WS-PERMISSION-PGM.*
+      *----------------------------------------------------------------*
+       01  WS-PERMISSION-REQUEST.
+           05 WS-PRQ-SESSION-ID      PIC X(64)   VALUE SPACES.
+           05 WS-PRQ-REQUEST-ID      PIC X(64)   VALUE SPACES.
+      *    permissionRequest.kind, for example "custom-tool", "read",
+      *    "write", "shell", "url" or "mcp"
+           05 WS-PRQ-KIND            PIC X(32)   VALUE SPACES.
+           05 WS-PRQ-TOOL-CALL-ID    PIC X(64)   VALUE SPACES.
+           05 WS-PRQ-TOOL-NAME       PIC X(128)  VALUE SPACES.
+      *    The permissionRequest and promptRequest objects (raw JSON)
+           05 WS-PRQ-REQUEST-JSON    PIC X(2048) VALUE SPACES.
+           05 WS-PRQ-PROMPT-JSON     PIC X(2048) VALUE SPACES.
+           05 WS-PRQ-AGENT-MODE      PIC X(32)   VALUE SPACES.
+           05 WS-PRQ-PERMISSION-MODE PIC X(32)   VALUE SPACES.
+           05 WS-PRQ-OWNER-SESSION   PIC X(64)   VALUE SPACES.
+      *    programToolCallId and assistedApprovalAssessment (raw JSON)
+           05 WS-PRQ-PROGRAM-CALL-ID PIC X(64)   VALUE SPACES.
+           05 WS-PRQ-ASSESSMENT-JSON PIC X(1024) VALUE SPACES.
+
+      *----------------------------------------------------------------*
+      * Permission decision (session.permissions.                      *
+      * handlePendingPermissionRequest). Set WS-PRS-KIND to a protocol *
+      * 4 kind: approve-once, approve-for-session,                     *
+      * approve-for-location, reject (optional WS-PRS-FEEDBACK, sent   *
+      * to the model) or user-not-available. "no-result" leaves the    *
+      * request unanswered. Legacy values are mapped: "approved",      *
+      * "approve" and "allow" send approve-once; "deny", "denied" and  *
+      * every "denied-..." kind send reject. Any other value, or a     *
+      * program that cannot be CALLed, sends user-not-available. A     *
+      * non-blank WS-PRS-RESULT-JSON is sent unchanged as the result.  *
+      *----------------------------------------------------------------*
+       01  WS-PERMISSION-RESULT.
+           05 WS-PRS-KIND            PIC X(64)   VALUE SPACES.
+               88 PRS-APPROVE-ONCE              VALUE "approve-once".
+               88 PRS-APPROVE-FOR-SESSION
+                   VALUE "approve-for-session".
+               88 PRS-APPROVE-FOR-LOCATION
+                   VALUE "approve-for-location".
+               88 PRS-REJECT                    VALUE "reject".
+               88 PRS-USER-NOT-AVAILABLE
+                   VALUE "user-not-available".
+               88 PRS-NO-RESULT                 VALUE "no-result".
+           05 WS-PRS-FEEDBACK        PIC X(1024) VALUE SPACES.
+           05 WS-PRS-RESULT-JSON     PIC X(1024) VALUE SPACES.
+
+      *----------------------------------------------------------------*
+      * Elicitation (elicitation.requested event), passed with         *
+      * WS-ELICITATION-RESULT to the program named in                  *
+      * WS-ELICITATION-PGM. The answer goes back with                  *
+      * session.ui.handlePendingElicitation; an action other than      *
+      * accept, decline or cancel, or a program that cannot be CALLed, *
+      * sends cancel.                                                  *
+      *----------------------------------------------------------------*
+       01  WS-ELICITATION-REQUEST.
+           05 WS-ELQ-SESSION-ID      PIC X(64)   VALUE SPACES.
+           05 WS-ELQ-REQUEST-ID      PIC X(64)   VALUE SPACES.
+           05 WS-ELQ-MESSAGE         PIC X(2048) VALUE SPACES.
+      *    requestedSchema (raw JSON), mode ("form" or "url"),
+      *    elicitationSource, url and _meta (raw JSON), when sent
+           05 WS-ELQ-SCHEMA-JSON     PIC X(2048) VALUE SPACES.
+           05 WS-ELQ-MODE            PIC X(16)   VALUE SPACES.
+           05 WS-ELQ-SOURCE          PIC X(128)  VALUE SPACES.
+           05 WS-ELQ-URL             PIC X(1024) VALUE SPACES.
+           05 WS-ELQ-META-JSON       PIC X(1024) VALUE SPACES.
+
+       01  WS-ELICITATION-RESULT.
+           05 WS-ELS-ACTION          PIC X(8)    VALUE SPACES.
+               88 ELS-ACCEPT                    VALUE "accept".
+               88 ELS-DECLINE                   VALUE "decline".
+               88 ELS-CANCEL                    VALUE "cancel".
+      *    content (raw JSON object) and _meta (raw JSON), sent when set
+           05 WS-ELS-CONTENT-JSON    PIC X(2048) VALUE SPACES.
+           05 WS-ELS-META-JSON       PIC X(1024) VALUE SPACES.
+
+      *----------------------------------------------------------------*
+      * Slash command execution (command.execute event) for the        *
+      * command in WS-COMMAND-DEF, passed with WS-COMMAND-RESULT to    *
+      * the program named in WS-COMMAND-PGM. The outcome goes back     *
+      * with session.commands.handlePendingCommand: COMMAND-FAILED     *
+      * sends WS-CRS-ERROR (or "Command failed") as the error.         *
+      *----------------------------------------------------------------*
+       01  WS-COMMAND-CONTEXT.
+           05 WS-CCX-SESSION-ID      PIC X(64)   VALUE SPACES.
+           05 WS-CCX-REQUEST-ID      PIC X(64)   VALUE SPACES.
+      *    Full command text (command), its name (commandName) and the
+      *    argument text (args)
+           05 WS-CCX-COMMAND         PIC X(1024) VALUE SPACES.
+           05 WS-CCX-COMMAND-NAME    PIC X(64)   VALUE SPACES.
+           05 WS-CCX-ARGS            PIC X(1024) VALUE SPACES.
+
+       01  WS-COMMAND-RESULT.
+           05 WS-CRS-SUCCESS         PIC 9       VALUE 1.
+               88 COMMAND-SUCCEEDED             VALUE 1.
+               88 COMMAND-FAILED                VALUE 0.
+           05 WS-CRS-ERROR           PIC X(512)  VALUE SPACES.
+
+      *----------------------------------------------------------------*
+      * Host policy pre-check (experimental, hostPolicy.preCheck       *
+      * request), passed with WS-HOST-POLICY-RESULT to the program     *
+      * named in WS-HOST-POLICY-PGM. The program must decide without   *
+      * prompting or side effects: HPR-APPROVE lets the request        *
+      * proceed, HPR-DEFER hands it to the normal Assisted Permissions *
+      * flow. WS-HPR-POLICY-REVISION starts as the request's revision. *
+      *----------------------------------------------------------------*
+       01  WS-HOST-POLICY-REQUEST.
+           05 WS-HPQ-SESSION-ID      PIC X(64)   VALUE SPACES.
+           05 WS-HPQ-REQUEST-ID      PIC X(64)   VALUE SPACES.
+           05 WS-HPQ-POLICY-REVISION PIC 9(16)   VALUE 0.
+           05 WS-HPQ-AGENT-MODE      PIC X(32)   VALUE SPACES.
+      *    permissionRequest and promptRequest (raw JSON)
+           05 WS-HPQ-PERMISSION-JSON PIC X(2048) VALUE SPACES.
+           05 WS-HPQ-PROMPT-JSON     PIC X(2048) VALUE SPACES.
+
+       01  WS-HOST-POLICY-RESULT.
+           05 WS-HPR-DECISION        PIC X(8)    VALUE SPACES.
+               88 HPR-APPROVE                   VALUE "approve".
+               88 HPR-DEFER                     VALUE "defer".
+           05 WS-HPR-POLICY-REVISION PIC 9(16)   VALUE 0.
+
+      *----------------------------------------------------------------*
+      * Permission capabilities (session.permissions.getCapabilities,  *
+      * GET-PERMISSION-CAPABILITIES): "Y", "N" or SPACE when the       *
+      * runtime did not report the capability.                         *
+      *----------------------------------------------------------------*
+       01  WS-PERMISSIONS-CAPABILITIES.
+           05 WS-PCAP-ASSISTED-APPROVAL PIC X    VALUE SPACE.
+               88 PCAP-ASSISTED-APPROVAL-YES    VALUE "Y".
+           05 WS-PCAP-BYPASS-PERMISSIONS PIC X   VALUE SPACE.
+               88 PCAP-BYPASS-PERMISSIONS-YES   VALUE "Y".
+           05 WS-PCAP-HOST-POLICY-CHECK PIC X    VALUE SPACE.
+               88 PCAP-HOST-POLICY-CHECK-YES    VALUE "Y".
+
+      *----------------------------------------------------------------*
+      * Permission configuration (session.permissions.configure,       *
+      * CONFIGURE-PERMISSIONS). WS-PCFG-PARAMS-JSON holds the          *
+      * PermissionsConfigureParams members as a JSON object, for       *
+      * example {"approveAllReadPermissionRequests":true} or           *
+      * {"hostPolicyPreCheck":{"enabled":true,"policyRevision":3}};    *
+      * the SDK adds sessionId. PCFG-SUCCEEDED reports success.        *
+      *----------------------------------------------------------------*
+       01  WS-PERMISSIONS-CONFIGURE.
+           05 WS-PCFG-PARAMS-JSON    PIC X(2048) VALUE SPACES.
+           05 WS-PCFG-SUCCESS        PIC 9       VALUE 0.
+               88 PCFG-SUCCEEDED                VALUE 1.
+
+      *----------------------------------------------------------------*
+      * Runtime command catalog (experimental, commands.list,          *
+      * COPILOT-LIST-COMMANDS): "Y", "N" or SPACE (not sent) for       *
+      * includeUnavailable and forgeAgentEnabled. The commands         *
+      * (SlashCommandInfo: name, description, kind,                    *
+      * allowDuringAgentExecution, ...) are in the raw response. Not   *
+      * the session-scoped session.commands.list (WS-CMD-LIST-REQ).    *
+      *----------------------------------------------------------------*
+       01  WS-COMMAND-CATALOG-REQ.
+           05 WS-CCR-INCLUDE-UNAVAILABLE PIC X   VALUE SPACE.
+               88 CCR-INCLUDE-UNAVAILABLE-YES   VALUE "Y".
+               88 CCR-INCLUDE-UNAVAILABLE-NO    VALUE "N".
+           05 WS-CCR-FORGE-AGENT     PIC X       VALUE SPACE.
+               88 CCR-FORGE-AGENT-YES           VALUE "Y".
+               88 CCR-FORGE-AGENT-NO            VALUE "N".
+
+      *----------------------------------------------------------------*
+      * Context board consolidation prompt (experimental,              *
+      * contextBoard.getConsolidationPrompt,                           *
+      * COPILOT-CONSOLIDATION-PROMPT): the runtime-owned           *
+      * instructions for an agent that consolidates a session context  *
+      * board, decoded from the JSON response.                         *
+      *----------------------------------------------------------------*
+       01  WS-CONSOLIDATION-PROMPT   PIC X(8192) VALUE SPACES.

@@ -15,7 +15,10 @@ defmodule Copilot.Types do
 
   Events are maps with at least `type`, `id`, `timestamp`, and `data` keys.
   The `type` field discriminates the event kind (e.g. `"assistant.message"`,
-  `"session.idle"`, `"tool.execution_complete"`, etc.).
+  `"session.idle"`, `"tool.execution_complete"`, etc.). `occurredAt` (read it
+  with `Copilot.Types.SessionEvent.occurred_at/1`) is when the event originally
+  happened, for copies recorded later such as a sub-agent's event forwarded to
+  its parent.
   """
   @type session_event :: %{
           required(:type) => String.t(),
@@ -24,6 +27,7 @@ defmodule Copilot.Types do
           optional(:parentId) => String.t() | nil,
           optional(:ephemeral) => boolean(),
           optional(:agentId) => String.t() | nil,
+          optional(:occurredAt) => String.t() | nil,
           required(:data) => map()
         }
 
@@ -108,14 +112,62 @@ defmodule Copilot.Types do
   # ---------------------------------------------------------------------------
 
   defmodule ToolInvocation do
-    @moduledoc "Context passed to a tool handler when invoked."
+    @moduledoc """
+    Context passed to a tool handler when invoked.
+
+    `request_id` is the runtime's pending external tool request ID (from the
+    `external_tool.requested` event), and `traceparent` / `tracestate` carry the
+    W3C trace context of the call when the runtime sends them.
+
+    Call `report_progress/2` from the handler to report progress while the tool
+    runs (experimental). `report_progress` itself is an internal reporter set by
+    the SDK; use the function rather than calling the field.
+    """
     @type t :: %__MODULE__{
             session_id: String.t(),
             tool_call_id: String.t(),
             tool_name: String.t(),
-            arguments: any()
+            arguments: any(),
+            request_id: String.t() | nil,
+            traceparent: String.t() | nil,
+            tracestate: String.t() | nil,
+            report_progress: (String.t() -> :ok) | nil
           }
-    defstruct [:session_id, :tool_call_id, :tool_name, :arguments]
+    defstruct [
+      :session_id,
+      :tool_call_id,
+      :tool_name,
+      :arguments,
+      :request_id,
+      :traceparent,
+      :tracestate,
+      :report_progress
+    ]
+
+    @doc """
+    Report progress for this tool call (experimental). The runtime turns each
+    message into a `tool.execution_progress` session event (`data.toolCallId`,
+    `data.progressMessage`) through `session.tools.reportProgress`.
+
+    Best-effort: errors (including runtimes that do not support the method) are
+    ignored, and calls do nothing after the handler has returned or raised, or
+    after the session or client has stopped. Always returns `:ok`.
+    """
+    @spec report_progress(t(), String.t()) :: :ok
+    def report_progress(%__MODULE__{report_progress: report}, message)
+        when is_function(report, 1) and is_binary(message) do
+      try do
+        report.(message)
+      rescue
+        _ -> :ok
+      catch
+        _, _ -> :ok
+      end
+
+      :ok
+    end
+
+    def report_progress(%__MODULE__{}, _message), do: :ok
   end
 
   @typedoc """
@@ -143,10 +195,15 @@ defmodule Copilot.Types do
           }
     defstruct [:name, :description, :parameters, :handler, :idempotent]
 
-    @doc "Serialize to the map sent in session.create / session.resume (`tools.definitions[]`)."
+    @doc """
+    Serialize to the map sent in session.create / session.resume (`tools.definitions[]`).
+
+    `hasHandler` tells the runtime whether this client runs the tool: calls of a
+    tool with a handler arrive as `external_tool.requested` session events.
+    """
     @spec to_wire(t()) :: map()
     def to_wire(%__MODULE__{} = tool) do
-      m = %{"name" => tool.name}
+      m = %{"name" => tool.name, "hasHandler" => is_function(tool.handler)}
       m = if tool.description, do: Map.put(m, "description", tool.description), else: m
       m = if tool.parameters, do: Map.put(m, "parameters", tool.parameters), else: m
       m = if is_boolean(tool.idempotent), do: Map.put(m, "idempotent", tool.idempotent), else: m
@@ -262,16 +319,56 @@ defmodule Copilot.Types do
   end
 
   defmodule PermissionRequestResult do
-    @moduledoc "Result of a permission decision."
+    @moduledoc """
+    Result of a permission decision, returned by an `on_permission_request` handler.
+
+    Protocol 4 kinds, sent as is: `:approve_once` (`"approve-once"`),
+    `:approve_for_session` (`"approve-for-session"`, optional `approval`),
+    `:approve_for_location` (`"approve-for-location"`, with `approval` and
+    `location_key`), `:reject` (`"reject"`, optional `feedback` shown to the
+    agent), `:user_not_available` (`"user-not-available"`), and `:no_result`
+    (nothing is sent, so another client can answer the request).
+
+    The legacy kinds remain accepted aliases and are mapped on the wire:
+    `:approved` is sent as `"approve-once"`, and `:denied_by_rules`,
+    `:denied_no_approval_rule_and_could_not_request_from_user` and
+    `:denied_interactively_by_user` are sent as `"reject"`.
+
+    `decision_context` (who decided and how) is sent next to the result as
+    `decisionContext`.
+    """
     @type kind ::
-            :approved
+            :approve_once
+            | :approve_for_session
+            | :approve_for_location
+            | :reject
+            | :user_not_available
+            | :no_result
+            | :approved
             | :denied_by_rules
             | :denied_no_approval_rule_and_could_not_request_from_user
             | :denied_interactively_by_user
 
-    @type t :: %__MODULE__{kind: kind(), rules: [any()] | nil, decision_context: map() | nil}
-    defstruct [:kind, :rules, :decision_context]
+    @type t :: %__MODULE__{
+            kind: kind() | String.t(),
+            rules: [any()] | nil,
+            decision_context: map() | nil,
+            feedback: String.t() | nil,
+            approval: map() | nil,
+            location_key: String.t() | nil
+          }
+    defstruct [:kind, :rules, :decision_context, :feedback, :approval, :location_key]
 
+    @legacy_denied [
+      :denied_by_rules,
+      :denied_no_approval_rule_and_could_not_request_from_user,
+      :denied_interactively_by_user
+    ]
+
+    @doc """
+    Legacy serialization of the result (legacy kinds keep their legacy names).
+    The SDK sends `to_wire/1` instead.
+    """
     @spec to_map(t()) :: map()
     def to_map(%__MODULE__{} = r) do
       kind_str =
@@ -281,20 +378,108 @@ defmodule Copilot.Types do
           :denied_no_approval_rule_and_could_not_request_from_user -> "denied-no-approval-rule-and-could-not-request-from-user"
           :denied_interactively_by_user -> "denied-interactively-by-user"
           other when is_binary(other) -> other
+          other -> wire_kind(other)
         end
 
       m = %{"kind" => kind_str}
       m = if r.rules, do: Map.put(m, "rules", r.rules), else: m
       if r.decision_context, do: Map.put(m, "decisionContext", r.decision_context), else: m
     end
+
+    @doc """
+    The protocol 4 answer sent with
+    `session.permissions.handlePendingPermissionRequest`: `{result,
+    decision_context}`, or `:no_result` when nothing must be sent.
+
+    Accepts this struct, a kind atom, or a wire map with a string `"kind"`
+    (a `"decisionContext"` member moves next to the result). Legacy kinds are
+    mapped: `approved` becomes `"approve-once"` and every denied kind becomes
+    `"reject"`.
+    """
+    @spec to_wire(t() | kind() | map()) :: {map(), map() | nil} | :no_result
+    def to_wire(%__MODULE__{} = r) do
+      case wire_kind(r.kind) do
+        "no-result" ->
+          :no_result
+
+        kind ->
+          result =
+            %{"kind" => kind}
+            |> put_member(kind == "reject", "feedback", r.feedback)
+            |> put_member(kind in ["approve-for-session", "approve-for-location"], "approval", r.approval)
+            |> put_member(kind == "approve-for-location", "locationKey", r.location_key)
+
+          {result, r.decision_context}
+      end
+    end
+
+    def to_wire(kind) when is_atom(kind) and not is_nil(kind), do: to_wire(%__MODULE__{kind: kind})
+
+    def to_wire(%{"kind" => kind} = wire) when is_binary(kind) do
+      {decision_context, rest} = Map.pop(wire, "decisionContext")
+
+      case wire_kind(kind) do
+        "no-result" -> :no_result
+        "approve-once" when kind == "approved" -> {%{"kind" => "approve-once"}, decision_context}
+        "reject" when kind != "reject" -> {put_member(%{"kind" => "reject"}, true, "feedback", rest["feedback"]), decision_context}
+        _ -> {rest, decision_context}
+      end
+    end
+
+    def to_wire(%{kind: _} = map), do: to_wire(struct(__MODULE__, map))
+
+    def to_wire(other) do
+      raise ArgumentError, "invalid permission handler result: #{inspect(other)}"
+    end
+
+    defp wire_kind(kind) when kind in [:approve_once, :approved, "approve-once", "approved"],
+      do: "approve-once"
+
+    defp wire_kind(kind) when kind in [:approve_for_session, "approve-for-session"],
+      do: "approve-for-session"
+
+    defp wire_kind(kind) when kind in [:approve_for_location, "approve-for-location"],
+      do: "approve-for-location"
+
+    defp wire_kind(kind) when kind in [:reject, "reject"], do: "reject"
+    defp wire_kind(kind) when kind in @legacy_denied, do: "reject"
+    defp wire_kind("denied" <> _), do: "reject"
+
+    defp wire_kind(kind) when kind in [:user_not_available, "user-not-available"],
+      do: "user-not-available"
+
+    defp wire_kind(kind) when kind in [:no_result, "no-result"], do: "no-result"
+    defp wire_kind(kind) when is_binary(kind), do: kind
+
+    defp wire_kind(kind) do
+      raise ArgumentError, "unknown permission result kind: #{inspect(kind)}"
+    end
+
+    defp put_member(map, true, key, value) when not is_nil(value), do: Map.put(map, key, value)
+    defp put_member(map, _include, _key, _value), do: map
   end
 
-  @typedoc "Permission handler callback."
+  @typedoc """
+  Permission handler callback, called for each `permission.requested` session
+  event (not for requests already resolved by a permission hook). It runs in its
+  own process. The second argument always has `session_id` and `request_id`, and
+  `prompt_request`, `agent_mode`, `permission_mode`, `owner_session_id`,
+  `assisted_approval_assessment` and `program_tool_call_id` when the runtime
+  sends them. Return a `PermissionRequestResult` (see its moduledoc for the
+  kinds). A raised error answers `user-not-available`.
+  """
   @type permission_handler ::
-          (PermissionRequest.t(), %{session_id: String.t()} -> PermissionRequestResult.t())
+          (PermissionRequest.t(), %{required(:session_id) => String.t(), optional(atom()) => any()} ->
+             PermissionRequestResult.t())
 
-  @typedoc "MCP OAuth host token handler: supplies an OAuth token for an MCP auth request."
-  @type mcp_auth_handler :: (map() -> map() | String.t())
+  @typedoc """
+  MCP OAuth host token handler, called for each `mcp.oauth_required` session
+  event with the event data (`requestId`, `serverName`, `serverUrl`, ...). Return
+  an access token string, a map with `"accessToken"` (or `:access_token`) and
+  optional token type and lifetime, `:cancelled`, or `:runtime_refresh` (only
+  honored when the request has `runtimeRefreshSupported: true`).
+  """
+  @type mcp_auth_handler :: (map() -> map() | String.t() | :cancelled | :runtime_refresh)
 
   @typedoc "BYOK bearer-token provider: mints a fresh bearer token per session."
   @type bearer_token_provider :: (ProviderTokenArgs.t() -> String.t())
@@ -512,7 +697,14 @@ defmodule Copilot.Types do
   # ---------------------------------------------------------------------------
 
   defmodule MCPLocalServerConfig do
-    @moduledoc "Configuration for a local/stdio MCP server."
+    @moduledoc """
+    Configuration for a local/stdio MCP server.
+
+    `defer_tools` (`"auto"` or `"never"`, see `Copilot.Types.ToolDefer`) controls
+    tool search deferral: `"never"` keeps the server's tools in the model's
+    initial tool list even when tool search is enabled, `"auto"` lets the
+    runtime defer them behind tool search, and `nil` uses the runtime default.
+    """
     @type t :: %__MODULE__{
             tools: [String.t()],
             type: String.t() | nil,
@@ -520,24 +712,88 @@ defmodule Copilot.Types do
             command: String.t(),
             args: [String.t()],
             env: map() | nil,
-            cwd: String.t() | nil
+            cwd: String.t() | nil,
+            defer_tools: String.t() | nil
           }
-    defstruct [:command, :args, :tools, :type, :timeout, :env, :cwd]
+    defstruct [:command, :args, :tools, :type, :timeout, :env, :cwd, :defer_tools]
+
+    @doc "Serialize to the wire map sent in `mcp.servers` (unset fields are omitted)."
+    @spec to_map(t()) :: map()
+    def to_map(%__MODULE__{} = c) do
+      Copilot.Types.compact(%{
+        "type" => c.type,
+        "command" => c.command,
+        "args" => c.args,
+        "env" => c.env,
+        "cwd" => c.cwd,
+        "tools" => c.tools,
+        "timeout" => c.timeout,
+        "deferTools" => Copilot.Types.defer_tools_to_wire(c.defer_tools)
+      })
+    end
   end
 
   defmodule MCPRemoteServerConfig do
-    @moduledoc "Configuration for a remote MCP server (HTTP or SSE)."
+    @moduledoc """
+    Configuration for a remote MCP server (HTTP or SSE).
+
+    `defer_tools` works as in `Copilot.Types.MCPLocalServerConfig`.
+    """
     @type t :: %__MODULE__{
             tools: [String.t()],
             type: String.t(),
             timeout: non_neg_integer() | nil,
             url: String.t(),
-            headers: map() | nil
+            headers: map() | nil,
+            defer_tools: String.t() | nil
           }
-    defstruct [:url, :tools, :type, :timeout, :headers]
+    defstruct [:url, :tools, :type, :timeout, :headers, :defer_tools]
+
+    @doc "Serialize to the wire map sent in `mcp.servers` (unset fields are omitted)."
+    @spec to_map(t()) :: map()
+    def to_map(%__MODULE__{} = c) do
+      Copilot.Types.compact(%{
+        "type" => c.type,
+        "url" => c.url,
+        "headers" => c.headers,
+        "tools" => c.tools,
+        "timeout" => c.timeout,
+        "deferTools" => Copilot.Types.defer_tools_to_wire(c.defer_tools)
+      })
+    end
   end
 
   @type mcp_server_config :: MCPLocalServerConfig.t() | MCPRemoteServerConfig.t()
+
+  @doc false
+  # "auto" / "never" (atoms accepted); nil stays unset.
+  def defer_tools_to_wire(nil), do: nil
+  def defer_tools_to_wire(value) when is_atom(value), do: Atom.to_string(value)
+  def defer_tools_to_wire(value) when is_binary(value), do: value
+
+  @doc """
+  Convert an MCP servers map (`name => config`) to its wire form:
+  `%MCPLocalServerConfig{}` and `%MCPRemoteServerConfig{}` values are
+  serialized with their `to_map/1`, and a `:defer_tools` key of a plain map
+  becomes `"deferTools"`. Other plain maps are sent unchanged.
+  """
+  @spec mcp_servers_to_wire(map() | nil) :: map() | nil
+  def mcp_servers_to_wire(nil), do: nil
+
+  def mcp_servers_to_wire(servers) when is_map(servers) do
+    Map.new(servers, fn {name, config} -> {name, mcp_server_to_wire(config)} end)
+  end
+
+  defp mcp_server_to_wire(%MCPLocalServerConfig{} = c), do: MCPLocalServerConfig.to_map(c)
+  defp mcp_server_to_wire(%MCPRemoteServerConfig{} = c), do: MCPRemoteServerConfig.to_map(c)
+
+  defp mcp_server_to_wire(%{defer_tools: value} = config) do
+    config
+    |> Map.delete(:defer_tools)
+    |> then(fn c -> if is_nil(value), do: c, else: Map.put(c, "deferTools", defer_tools_to_wire(value)) end)
+  end
+
+  defp mcp_server_to_wire(config), do: config
 
   # ---------------------------------------------------------------------------
   # Custom Agent Configuration
@@ -1370,25 +1626,307 @@ defmodule Copilot.Types do
           (ElicitationContext.t() -> ElicitationResult.t() | {:error, any()})
 
   defmodule ElicitationContext do
-    @moduledoc "Context for an elicitation request from the server."
+    @moduledoc """
+    Context for an elicitation request from the server (`elicitation.requested`).
+
+    `request_id` is the pending request ID and `meta` the request's opaque
+    `_meta` map, when the runtime sends them.
+    """
     @type t :: %__MODULE__{
             session_id: String.t(),
             message: String.t(),
             requested_schema: map() | nil,
             mode: String.t() | nil,
             elicitation_source: String.t() | nil,
-            url: String.t() | nil
+            url: String.t() | nil,
+            request_id: String.t() | nil,
+            meta: map() | nil
           }
-    defstruct [:session_id, :message, :requested_schema, :mode, :elicitation_source, :url]
+    defstruct [
+      :session_id,
+      :message,
+      :requested_schema,
+      :mode,
+      :elicitation_source,
+      :url,
+      :request_id,
+      :meta
+    ]
   end
 
   defmodule ElicitationResult do
-    @moduledoc "Result returned from an elicitation handler."
+    @moduledoc """
+    Result returned from an elicitation handler: `action` is `"accept"`,
+    `"decline"` or `"cancel"`, `content` the submitted form values, and `meta`
+    an optional opaque `_meta` map forwarded unchanged to the runtime.
+    """
     @type t :: %__MODULE__{
             action: String.t(),
-            content: map() | nil
+            content: map() | nil,
+            meta: map() | nil
           }
-    defstruct [:action, :content]
+    defstruct [:action, :content, :meta]
+
+    @doc false
+    # The `result` of session.ui.handlePendingElicitation.
+    @spec to_wire(t() | map()) :: map()
+    def to_wire(%__MODULE__{action: action} = r)
+        when is_binary(action) or (is_atom(action) and not is_nil(action)) do
+      Copilot.Types.compact(%{
+        "action" => to_string(action),
+        "content" => r.content,
+        "_meta" => r.meta
+      })
+    end
+
+    def to_wire(%{"action" => action} = wire) when is_binary(action), do: wire
+
+    def to_wire(%{action: _} = map), do: to_wire(struct(__MODULE__, map))
+
+    def to_wire(other) do
+      raise ArgumentError, "invalid elicitation handler result: #{inspect(other)}"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Exit Plan Mode (exitPlanMode.request)
+  # ---------------------------------------------------------------------------
+
+  defmodule ExitPlanModeRequest do
+    @moduledoc """
+    A request to leave plan mode (`exitPlanMode.request`): the plan `summary`,
+    the full `plan_content` when available, the `actions` the user can pick, the
+    runtime's `recommended_action`, and the pending `request_id` when the runtime
+    sends it.
+    """
+    @type t :: %__MODULE__{
+            summary: String.t(),
+            plan_content: String.t() | nil,
+            actions: [String.t()],
+            recommended_action: String.t(),
+            request_id: String.t() | nil
+          }
+    defstruct [:summary, :plan_content, :recommended_action, :request_id, actions: []]
+
+    @spec from_map(map()) :: t()
+    def from_map(m) when is_map(m) do
+      %__MODULE__{
+        summary: m["summary"],
+        plan_content: m["planContent"],
+        actions: m["actions"] || [],
+        recommended_action: m["recommendedAction"],
+        request_id: m["requestId"]
+      }
+    end
+  end
+
+  defmodule ExitPlanModeResponse do
+    @moduledoc """
+    Answer of an `on_exit_plan_mode_request` handler: whether the user
+    `approved` leaving plan mode, the `selected_action` (one of the request's
+    actions), optional `feedback` for the agent, and an optional
+    `decision_context` (who answered and how).
+    """
+    @type t :: %__MODULE__{
+            approved: boolean(),
+            selected_action: String.t() | nil,
+            feedback: String.t() | nil,
+            decision_context: map() | nil
+          }
+    defstruct [:selected_action, :feedback, :decision_context, approved: false]
+
+    @doc """
+    The `exitPlanMode.request` result. Accepts this struct, a boolean, or a wire
+    map with a boolean `"approved"`.
+    """
+    @spec to_map(t() | boolean() | map()) :: map()
+    def to_map(%__MODULE__{approved: approved} = r) when is_boolean(approved) do
+      Copilot.Types.compact(%{
+        "approved" => approved,
+        "selectedAction" => r.selected_action,
+        "feedback" => r.feedback,
+        "decisionContext" => r.decision_context
+      })
+    end
+
+    def to_map(approved) when is_boolean(approved), do: %{"approved" => approved}
+    def to_map(%{"approved" => approved} = wire) when is_boolean(approved), do: wire
+    def to_map(%{approved: _} = map), do: to_map(struct(__MODULE__, map))
+
+    def to_map(other) do
+      raise ArgumentError, "invalid exit plan mode handler result: #{inspect(other)}"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Extension discovery sources (session option)
+  # ---------------------------------------------------------------------------
+
+  defmodule ExtensionSources do
+    @moduledoc """
+    Extension discovery sources (`extensionSources`, session option
+    `extension_sources`). `user` and `project` include (`true`) or exclude
+    (`false`) personal and project extensions, and `plugins: false` excludes
+    plugin extension processes. Only the fields that are set are sent; `nil`
+    keeps the runtime's default. Selecting sources does not enable extensions
+    or grant trust, and warm resumes cannot change them.
+    """
+    @type t :: %__MODULE__{
+            user: boolean() | nil,
+            project: boolean() | nil,
+            plugins: boolean() | nil
+          }
+    defstruct [:user, :project, :plugins]
+
+    @doc "Wire map with only the set keys (a plain map is sent unchanged)."
+    @spec to_map(t() | map()) :: map()
+    def to_map(%__MODULE__{} = s) do
+      Copilot.Types.compact(%{"user" => s.user, "project" => s.project, "plugins" => s.plugins})
+    end
+
+    def to_map(map) when is_map(map) do
+      map
+      |> Enum.map(fn {key, value} -> {to_string(key), value} end)
+      |> Map.new()
+      |> Copilot.Types.compact()
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Host policy pre-check (experimental)
+  # ---------------------------------------------------------------------------
+
+  defmodule HostPolicyPreCheckRequest do
+    @moduledoc """
+    A host policy pre-check request (`hostPolicy.preCheck`, experimental): the
+    pending `permission_request` and `prompt_request` (raw JSON), the
+    `agent_mode` when known, and the `policy_revision` the runtime evaluated.
+    """
+    @type t :: %__MODULE__{
+            session_id: String.t(),
+            request_id: String.t(),
+            permission_request: any(),
+            prompt_request: any(),
+            agent_mode: String.t() | nil,
+            policy_revision: non_neg_integer()
+          }
+    defstruct [
+      :session_id,
+      :request_id,
+      :permission_request,
+      :prompt_request,
+      :agent_mode,
+      :policy_revision
+    ]
+
+    @spec from_map(map()) :: t()
+    def from_map(m) when is_map(m) do
+      %__MODULE__{
+        session_id: m["sessionId"],
+        request_id: m["requestId"],
+        permission_request: m["permissionRequest"],
+        prompt_request: m["promptRequest"],
+        agent_mode: m["agentMode"],
+        policy_revision: m["policyRevision"]
+      }
+    end
+  end
+
+  defmodule HostPolicyPreCheckResult do
+    @moduledoc """
+    Answer of a host policy pre-check handler: `decision` is `"approve"` (the
+    request proceeds) or `"defer"` (it goes to the normal Assisted Permissions
+    flow), and `policy_revision` is the revision the decision was made for.
+    """
+    @type t :: %__MODULE__{decision: String.t(), policy_revision: non_neg_integer()}
+    defstruct [:decision, :policy_revision]
+
+    @doc "Wire map. Accepts this struct or a wire map with `decision` and `policyRevision`."
+    @spec to_map(t() | map()) :: map()
+    def to_map(%__MODULE__{decision: decision, policy_revision: revision})
+        when (is_binary(decision) or decision in [:approve, :defer]) and is_integer(revision) do
+      %{"decision" => to_string(decision), "policyRevision" => revision}
+    end
+
+    def to_map(%{"decision" => decision, "policyRevision" => revision} = wire)
+        when is_binary(decision) and is_integer(revision),
+        do: wire
+
+    def to_map(%{decision: _, policy_revision: _} = map), do: to_map(struct(__MODULE__, map))
+
+    def to_map(other) do
+      raise ArgumentError, "invalid host policy pre-check result: #{inspect(other)}"
+    end
+  end
+
+  defmodule HostPolicyPreCheckOptions do
+    @moduledoc """
+    Host policy pre-check (session option `host_policy_pre_check`,
+    experimental).
+
+    After `session.create` / `session.resume` the SDK reads
+    `session.permissions.getCapabilities`, and only when the runtime reports
+    `hostPolicyPreCheck: true` it enables the pre-check with
+    `session.permissions.configure` and `policy_revision` (an integer from 0 to
+    2^53 - 1). The runtime then calls `on_request` (a
+    `%HostPolicyPreCheckRequest{}`) before its normal permission flow, and the
+    callback returns a `%HostPolicyPreCheckResult{}`: `"approve"` lets the
+    request proceed and `"defer"` hands it to the normal Assisted Permissions
+    flow. The callback must decide without prompting or side effects. It is
+    never sent in the session payload; supply it again on resume. Unsupported
+    and remote runtimes ignore it.
+    """
+    @type t :: %__MODULE__{
+            policy_revision: non_neg_integer(),
+            on_request: (Copilot.Types.HostPolicyPreCheckRequest.t() ->
+                           Copilot.Types.HostPolicyPreCheckResult.t() | map())
+          }
+    defstruct [:policy_revision, :on_request]
+  end
+
+  defmodule PermissionsCapabilities do
+    @moduledoc """
+    Result of `session.permissions.getCapabilities`: whether LLM-assisted
+    approval is enabled, whether managed policy permits unconditional approval,
+    and whether the session supports the host policy pre-check (`nil` when the
+    runtime does not report it).
+    """
+    @type t :: %__MODULE__{
+            assisted_approval: boolean(),
+            bypass_permissions: boolean(),
+            host_policy_pre_check: boolean() | nil
+          }
+    defstruct [:host_policy_pre_check, assisted_approval: false, bypass_permissions: false]
+
+    @spec from_map(map()) :: t()
+    def from_map(m) when is_map(m) do
+      %__MODULE__{
+        assisted_approval: m["assistedApproval"] == true,
+        bypass_permissions: m["bypassPermissions"] == true,
+        host_policy_pre_check: m["hostPolicyPreCheck"]
+      }
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Session event envelope
+  # ---------------------------------------------------------------------------
+
+  defmodule SessionEvent do
+    @moduledoc """
+    Accessors for session event envelopes. Events reach `Copilot.Session.on/2`
+    handlers as the decoded JSON map (`"type"`, `"data"`, `"id"`,
+    `"timestamp"`, ...), with every envelope key preserved.
+    """
+
+    @doc """
+    When the event originally happened (`occurredAt`, an ISO 8601 string), or
+    `nil` when the runtime did not send it. For a copy recorded later (for
+    example a sub-agent's event forwarded to its parent), `"timestamp"` is when
+    the copy was recorded and `occurredAt` when the event happened.
+    """
+    @spec occurred_at(map()) :: String.t() | nil
+    def occurred_at(event) when is_map(event), do: Map.get(event, "occurredAt")
   end
 
   # ---------------------------------------------------------------------------
@@ -1466,7 +2004,14 @@ defmodule Copilot.Types do
             on_shell_authentication_request:
               (Copilot.Types.ShellAuthenticationRequest.t() -> {:accept, String.t()} | :cancel)
               | nil,
-            store_memory: (Copilot.Types.StoredMemory.t() -> :ok | {:error, any()}) | nil
+            store_memory: (Copilot.Types.StoredMemory.t() -> :ok | {:error, any()}) | nil,
+            on_exit_plan_mode_request:
+              (Copilot.Types.ExitPlanModeRequest.t(), map() ->
+                 Copilot.Types.ExitPlanModeResponse.t() | boolean() | map())
+              | nil,
+            extension_sources: Copilot.Types.ExtensionSources.t() | map() | nil,
+            extension_paths: [String.t()] | nil,
+            host_policy_pre_check: Copilot.Types.HostPolicyPreCheckOptions.t() | nil
           }
     defstruct [
       :session_id,
@@ -1585,7 +2130,16 @@ defmodule Copilot.Types do
       # Shell authentication handler (shellAuthentication.request)
       :on_shell_authentication_request,
       # Application memory store callback (memoryStore.store)
-      :store_memory
+      :store_memory,
+      # --- v3.2.0 session options ---
+      # Exit plan mode handler (exitPlanMode.request); sends interaction.requestExitPlanMode
+      :on_exit_plan_mode_request,
+      # Extension discovery sources (Copilot.Types.ExtensionSources), sent as extensionSources
+      :extension_sources,
+      # Host-trusted standalone extension modules, sent as extensionPaths (also when [])
+      :extension_paths,
+      # Host policy pre-check (Copilot.Types.HostPolicyPreCheckOptions); never sent in the payload
+      :host_policy_pre_check
     ]
   end
 
@@ -1641,7 +2195,14 @@ defmodule Copilot.Types do
             on_shell_authentication_request:
               (Copilot.Types.ShellAuthenticationRequest.t() -> {:accept, String.t()} | :cancel)
               | nil,
-            store_memory: (Copilot.Types.StoredMemory.t() -> :ok | {:error, any()}) | nil
+            store_memory: (Copilot.Types.StoredMemory.t() -> :ok | {:error, any()}) | nil,
+            on_exit_plan_mode_request:
+              (Copilot.Types.ExitPlanModeRequest.t(), map() ->
+                 Copilot.Types.ExitPlanModeResponse.t() | boolean() | map())
+              | nil,
+            extension_sources: Copilot.Types.ExtensionSources.t() | map() | nil,
+            extension_paths: [String.t()] | nil,
+            host_policy_pre_check: Copilot.Types.HostPolicyPreCheckOptions.t() | nil
           }
     defstruct [
       :model,
@@ -1703,7 +2264,13 @@ defmodule Copilot.Types do
       :default_provider,
       :capi,
       :on_shell_authentication_request,
-      :store_memory
+      :store_memory,
+      # --- v3.2.0 session options (see SessionConfig) ---
+      :on_exit_plan_mode_request,
+      :extension_sources,
+      # Sent also when [] (an empty list removes previously supplied paths)
+      :extension_paths,
+      :host_policy_pre_check
     ]
   end
 

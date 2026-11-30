@@ -54,7 +54,8 @@ begin
       ResumeConfig.OnPermissionRequest :=
         function(const Req: TPermissionRequest): TPermissionResult
         begin
-          Result.Decision := pdApproved;
+          Result := Default(TPermissionResult);
+          Result.Decision := pdApproveOnce;
         end;
 
       Session := Client.ResumeSession(ResumeConfig);

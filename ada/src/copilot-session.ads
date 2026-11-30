@@ -37,16 +37,57 @@ package Copilot.Session is
    --  its callbacks.  The session can be resumed later.
    procedure Destroy (Self : in out Copilot_Session);
 
-   --  Register a tool handler by name.
+   --  Register a tool handler by name.  The handler answers the
+   --  external_tool.requested events of this session for that tool.  To
+   --  declare the tool with hasHandler, set Session_Config.Tool_Handlers
+   --  before creating the session.
    procedure Register_Tool
      (Self    : in out Copilot_Session;
       Name    : String;
       Handler : Tool_Handler);
 
-   --  Register a permission handler.
+   --  Register a tool handler that also receives its Tool_Invocation (for
+   --  example to call Report_Progress).
+   procedure Register_Tool_With_Invocation
+     (Self    : in out Copilot_Session;
+      Name    : String;
+      Handler : Tool_Invocation_Handler);
+
+   --  Register (or replace) the permission handler.  Approved is answered
+   --  as "approve-once"; Denied_By_User and Denied_By_Policy as "reject".
+   --  The runtime sends permission requests only to sessions created or
+   --  resumed with Session_Config.On_Permission_Request or
+   --  On_Permission_Decision set.
    procedure Register_Permission_Handler
      (Self    : in out Copilot_Session;
       Handler : Permission_Handler);
+
+   --  Register (or replace) a permission handler that returns protocol 4
+   --  decisions; it replaces a Permission_Handler and vice versa.
+   procedure Register_Permission_Decision_Handler
+     (Self    : in out Copilot_Session;
+      Handler : Permission_Decision_Handler);
+
+   --  Register (or replace) the elicitation handler
+   --  (elicitation.requested).  Set Session_Config.On_Elicitation_Request
+   --  before creating the session so the runtime sends elicitations.
+   procedure Register_Elicitation_Handler
+     (Self    : in out Copilot_Session;
+      Handler : Elicitation_Handler);
+
+   --  Register (or replace, or with null remove) the handler of a slash
+   --  command declared with Session_Config.Commands_Json or
+   --  Command_Handlers.
+   procedure Register_Command
+     (Self    : in out Copilot_Session;
+      Name    : String;
+      Handler : Command_Handler);
+
+   --  Observe every event of this session as the SDK reads it (inside
+   --  Send_And_Wait).  Exceptions raised by the handler are ignored.
+   procedure Register_Event_Handler
+     (Self    : in out Copilot_Session;
+      Handler : Session_Event_Handler);
 
    --  Register (or replace) the handler that answers this session's
    --  userInput.request (ask_user) requests; it also replaces an
@@ -89,6 +130,58 @@ package Copilot.Session is
    --  Decode the data of a tool.shell_output event (Raw_Json holds the
    --  event object).
    function Shell_Output (Event : Session_Event) return Shell_Output_Event_Data;
+
+   --  Decode the data of a tool.execution_progress event.
+   function Tool_Progress (Event : Session_Event) return Tool_Progress_Event_Data;
+
+   --  Tool progress (experimental): send Message for the running tool call
+   --  (session.tools.reportProgress); the runtime turns it into a
+   --  tool.execution_progress event.  Best effort: failures (including
+   --  runtimes without the method) are ignored and never fail the call.
+   --  Calls made after the tool handler returned, or after the session was
+   --  detached, do nothing.
+   procedure Report_Progress (Invocation : Tool_Invocation; Message : String);
+
+   --  Report progress for the tool call whose handler is running now; does
+   --  nothing outside a tool handler.  Lets Tool_Handler functions, which
+   --  receive no invocation, report progress.
+   procedure Report_Progress (Message : String);
+
+   --  The invocation of the tool handler running now (all fields empty
+   --  outside a tool handler).
+   function Current_Tool_Invocation return Tool_Invocation;
+
+   --  Permission capabilities of this session
+   --  (session.permissions.getCapabilities).
+   function Get_Permission_Capabilities
+     (Self : in out Copilot_Session) return Permissions_Capabilities;
+
+   --  Patch permission policy fields (session.permissions.configure).
+   --  Params_Json is a PermissionsConfigureParams object without sessionId,
+   --  for example {"approveAllReadPermissionRequests":true}.  Returns the
+   --  result's success flag.
+   function Configure_Permissions
+     (Self        : in out Copilot_Session;
+      Params_Json : String) return Boolean;
+
+   --  Host policy pre-check (experimental): register Options.On_Request for
+   --  hostPolicy.preCheck and, when session.permissions.getCapabilities
+   --  reports hostPolicyPreCheck = true, declare it with
+   --  session.permissions.configure.  Create_Session and Resume_Session do
+   --  this for Session_Config.Host_Policy_Pre_Check; call it again to
+   --  declare a new policy revision.  Does nothing when On_Request is null.
+   procedure Configure_Host_Policy_Pre_Check
+     (Self    : in out Copilot_Session;
+      Options : Host_Policy_Pre_Check_Options);
+
+   --  Ask the runtime to count this client as a consumer of Event_Type
+   --  (session.eventLog.registerInterest) and return the registration
+   --  handle.  For "mcp.oauth_required" the runtime then delegates MCP OAuth
+   --  to the session's On_Mcp_Auth_Request; Create_Session and
+   --  Resume_Session register it when On_Mcp_Auth_Request is set.
+   function Register_Event_Interest
+     (Self       : in out Copilot_Session;
+      Event_Type : String) return String;
 
    --  Property accessors.
    function Session_Id      (Self : Copilot_Session) return String;

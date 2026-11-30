@@ -65,6 +65,208 @@ for (const f of report.findings) {
 await client.stop();
 ```
 
+## Custom Tools and Permissions (SDK protocol 4)
+
+Sessions created with `client.createSession(...)` (or resumed with a config)
+run on the base `CopilotClient`. Custom tool calls and permission prompts
+arrive as broadcast session events, not requests: the base client runs your
+tool handler for `external_tool.requested` and answers with
+`session.tools.handlePendingToolCall` (a thrown error becomes the call's
+`error`), and calls your permission handler for `permission.requested` and
+answers with `session.permissions.handlePendingPermissionRequest`. Elicitations
+(`elicitation.requested`), slash commands (`command.execute`) and MCP OAuth
+(`mcp.oauth_required`) work the same way. Events for tools that another client
+registered are left to that client.
+
+Custom tools need a permission handler: `createSession` uses `approveAll`
+unless you pass `onPermissionRequest`. Return a protocol 4 decision:
+
+```typescript
+import { defineTool } from "copilot-sdk-supercharged";
+
+const session = await client.createSession({
+    tools: [
+        defineTool<{ address: string }>("erc20_metadata", {
+            description: "Look up ERC-20 token metadata",
+            parameters: { type: "object", properties: { address: { type: "string" } } },
+            handler: async ({ address }, invocation) => {
+                await invocation.reportProgress?.(`Querying ${address}`);
+                return lookupToken(address);
+            },
+        }),
+    ],
+    onPermissionRequest: (request) =>
+        request.kind === "custom-tool" || request.kind === "read"
+            ? { kind: "approve-once" }
+            : { kind: "reject", feedback: "Not allowed in this workspace" },
+});
+```
+
+The decisions are `approve-once`, `approve-for-session`, `approve-for-location`,
+`reject` (optional `feedback`), `user-not-available`, and `no-result` to leave
+the request unanswered. The legacy kinds still work as aliases: this client
+sends `approved` as `approve-once` and every `denied-*` kind (for example
+`denied-interactively-by-user`) as `reject`, because the runtime fails a tool
+whose answer uses a legacy denial kind. A handler that throws is answered with
+`user-not-available`. `onMcpAuthRequest` returns an access token string (or
+`undefined` to cancel), which is sent as `{ kind: "token", accessToken }`.
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Long-running tools can report progress, MCP servers can stay out of
+tool-search deferral, and hosts can choose where a session discovers
+extensions. Older runtimes reject the new RPCs in this section as unknown
+methods and may ignore the new session options.
+
+### Tool Progress (experimental)
+
+A tool handler can report progress for the running call with
+`invocation.reportProgress(message)` (optional on the base SDK's
+`ToolInvocation`, so call it with `?.`). The base client sends
+`session.tools.reportProgress` with the call's `requestId`, and the runtime
+emits a `tool.execution_progress` session event with the call's `toolCallId`
+and the message verbatim as `progressMessage`. Reporting is best-effort: a
+failure (including Copilot CLI 1.0.113, which does not implement the method
+yet) never fails the tool call, and calls after the handler finishes do
+nothing.
+
+```typescript
+const compile = defineTool<{ target: string }>("forge_build", {
+    description: "Build the contracts and report each stage",
+    parameters: { type: "object", properties: { target: { type: "string" } } },
+    handler: async ({ target }, invocation) => {
+        await invocation.reportProgress?.(`Installing dependencies for ${target}`);
+        await installDependencies(target);
+        await invocation.reportProgress?.("Compiling");
+        return await forgeBuild(target);
+    },
+});
+
+const session = await client.createSession({ tools: [compile] });
+const stopProgress = client.onToolProgress(session, ({ toolCallId, progressMessage }) => {
+    console.log(`[${toolCallId}] ${progressMessage}`);
+});
+```
+
+`client.reportToolProgress(session, requestId, message)` is the raw
+`session.tools.reportProgress` call for hosts that answer declaration-only
+tools themselves (it rejects on errors).
+
+### MCP Tool Deferral
+
+Set `deferTools` on a local/stdio or remote http/sse MCP server config
+(`mcpServers`). `"never"` keeps the server's tools in the model's initial tool
+list even when tool search is enabled; `"auto"` lets the runtime defer them
+behind tool search (`ToolDefer.never` / `ToolDefer.auto`). Leave it unset to
+use the runtime default; it is sent only when set.
+
+```typescript
+const session = await client.createSession({
+    toolSearch: { enabled: true },
+    mcpServers: {
+        github: { type: "http", url: "https://api.githubcopilot.com/mcp/", tools: ["*"], deferTools: "never" },
+        slither: { command: "slither-mcp", args: [], tools: ["*"], deferTools: "auto" },
+    },
+});
+```
+
+### Extension Sources and Paths
+
+`createSession` and `resumeSession` accept `extensionSources` and
+`extensionPaths`, sent as root-level keys. Neither enables extensions or grants
+trust, so keep your existing extension enablement. Both require a supporting
+runtime.
+
+```typescript
+const extensionOptions = {
+    extensionSources: { plugins: false },
+    extensionPaths: ["./extensions/audit/extension.mjs"],
+};
+const session = await client.createSession({ ...extensionOptions });
+// Re-supply both options on resume.
+await client.resumeSession(session.sessionId, extensionOptions);
+```
+
+- `extensionSources` (`ExtensionSources`) takes optional `user`, `project` and
+  `plugins` booleans, and only the ones you set are sent. `false` excludes a
+  source: `plugins: false` excludes plugin extension processes. A warm resume
+  cannot change source overrides.
+- `extensionPaths` lists standalone `extension.mjs`, `extension.cjs` or
+  `extension.js` modules supplied and trusted by the host. Relative entries
+  resolve against the session working directory. It is sent whenever you set
+  it, so `[]` on resume removes the previous explicit entries.
+
+### Host Policy Pre-check (experimental)
+
+`hostPolicyPreCheck` (grouped as `permissions.hostPolicyPreCheck`) declares a
+non-prompting callback that the runtime invokes (`hostPolicy.preCheck`) before
+the Assisted Permissions judge for eligible path, read and custom-tool
+requests. Return `"approve"` to let the request proceed without prompting, or
+`"defer"` to hand it to the normal Assisted Permissions flow.
+
+```typescript
+const session = await client.createSession({
+    hostPolicyPreCheck: {
+        policyRevision: 3,
+        onRequest: async (request, { signal }) => ({
+            decision: (await hostPolicyAllows(request.permissionRequest, signal)) ? "approve" : "defer",
+            policyRevision: request.policyRevision,
+        }),
+    },
+});
+```
+
+- Decide without prompting or side effects. `request` carries `requestId`,
+  `permissionRequest`, `promptRequest`, `policyRevision` and an optional
+  `agentMode`.
+- `policyRevision` is an integer from 0 through 2^53 - 1. The option is never
+  sent in the create/resume payload: the base client reads
+  `session.permissions.getCapabilities` and declares the pre-check with
+  `session.permissions.configure` only when the runtime reports
+  `hostPolicyPreCheck: true`. Unsupported and remote runtimes ignore it.
+  Re-supply the option on resume.
+- `client.getPermissionCapabilities(session)` and
+  `client.configurePermissions(session, params)` call those two RPCs directly.
+
+### Command Catalog and Context Board Prompt (experimental)
+
+These server-scoped RPCs need no session. `client.listCommands()` calls
+`commands.list` and returns the runtime's slash command catalog;
+`{ includeUnavailable: true }` adds the commands that need session state,
+authentication or a synced session, with their argument grammar.
+`client.getContextBoardConsolidationPrompt()` calls
+`contextBoard.getConsolidationPrompt` and returns the runtime-owned
+instructions for an agent that consolidates a session context board.
+
+```typescript
+const { commands } = await client.listCommands({ includeUnavailable: true });
+for (const command of commands) {
+    console.log(`/${command.name} [${command.kind}] ${command.description}`);
+}
+
+// Give this prompt to the consolidation agent your host launches.
+const prompt = await client.getContextBoardConsolidationPrompt();
+```
+
+Each entry has `name`, `description`, `kind` (`"builtin"`, `"skill"` or
+`"client"`) and `allowDuringAgentExecution`, plus optional fields such as
+`aliases`, `input` and `displayName`. `forgeAgentEnabled: true` shows Forge
+chronicle choices (metadata only).
+
+### Event `occurredAt`
+
+Session event envelopes can carry an optional `occurredAt` (ISO 8601,
+`SessionEventEnvelope.occurredAt`). It appears on copies of events recorded
+later, such as a sub-agent's event forwarded to its parent: `timestamp` is when
+the copy was recorded and `occurredAt` is when the event happened.
+
+```typescript
+session.on((event) => {
+    const happenedAt = event.occurredAt ?? event.timestamp;
+    console.log(`${event.type} happened at ${happenedAt}`);
+});
+```
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods
@@ -474,7 +676,10 @@ const session = await client.createSession({
 
 ### Parity notes
 
-- Host-owned external tool cancellation is N/A: this SDK runs tools on the `tool.call` request path.
+- Custom tools run on the SDK protocol 4 event path (`external_tool.requested`,
+  answered with `session.tools.handlePendingToolCall`). The base SDK's
+  `invocation.signal` aborts when the runtime completes the call without this
+  client's answer (`external_tool.completed`) or the session disconnects.
 - Experimental host-integration callbacks (skill provider, installation confirmation, extension launch
   provider, Entra/Kerberos auth callbacks) are not yet available in this SDK.
 
@@ -575,6 +780,10 @@ cd solidity
 npm install
 npm test
 ```
+
+The unit tests in `tests/` drive the client against a fake CLI. The
+`conformance/` client runs the shared real-CLI protocol conformance scenarios
+(see `conformance/README.md`).
 
 ## License
 

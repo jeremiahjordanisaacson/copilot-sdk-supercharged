@@ -161,8 +161,9 @@ System.out.println();
 
 ## Session Metadata
 
-`listSessions()` returns typed metadata for saved sessions, and `session.getMetadata()` returns the
-runtime's raw metadata, with the details under a `session` key:
+`listSessions()` returns typed metadata for saved sessions, `client.getSessionMetadata(id)` looks up
+one session (null when it doesn't exist), and `session.getMetadata()` returns the runtime's raw
+metadata, with the details under a `session` key:
 
 ```java
 CopilotSession session = client.createSession(new SessionConfig().onPermissionRequest(approveAll));
@@ -174,6 +175,9 @@ for (SessionMetadata meta : client.listSessions()) {
         System.out.println("Summary: " + meta.summary);
     }
 }
+
+SessionMetadata current = client.getSessionMetadata(session.getSessionId());
+if (current != null) System.out.println("Remote: " + current.isRemote);
 
 Map<String, Object> raw = session.getMetadata();
 System.out.println("Raw metadata: " + raw.get("session"));
@@ -217,10 +221,23 @@ com.fasterxml.jackson.databind.JsonNode result =
 System.out.println(result.get("language").asText() + ": " + result.get("rating").asInt());
 ```
 
-## Features Without a Recipe
+## Slash Commands and Elicitation
 
-These options exist in the API, but the SDK doesn't handle the runtime's callbacks for them yet, so
-a recipe wouldn't work as written:
+Register slash commands with handlers; when a user runs one, the runtime sends a `command.execute`
+event and the SDK runs your handler and reports success, or the exception message, back to the
+runtime. Elicitation handlers answer structured questions from the runtime or an MCP server with
+`accept`, `decline`, or `cancel`.
 
-- Slash commands (`SessionConfig.commands`) and elicitation (`SessionConfig.onElicitationRequest`): the SDK declares them to the runtime but doesn't call your command or elicitation handlers.
-- Custom session filesystem providers (`Types.SessionFsProvider`): `CopilotClientOptions.sessionFs` registers a session filesystem, but the SDK doesn't answer the runtime's `sessionFs.*` requests.
+```java
+SessionConfig config = new SessionConfig()
+    .commands(List.of(new CommandDefinition("deploy", "Deploy the current branch",
+        context -> System.out.println("Deploying with arguments: " + context.args))))
+    .onElicitationRequest(context -> {
+        System.out.println(context.message);
+        return new ElicitationResult("accept", Map.of("confirmed", true));
+    })
+    .onPermissionRequest(approveAll);
+```
+
+A custom session filesystem (`CopilotClientOptions.sessionFs` with a `Types.SessionFsProvider` set as
+`SessionFsConfig.provider`) is described in the [Java README](../README.md#sessionfs-persistent-session-filesystem).

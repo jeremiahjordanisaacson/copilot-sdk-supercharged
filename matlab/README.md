@@ -10,9 +10,14 @@ you programmatic access to the same agent runtime behind GitHub Copilot.
 
 | Requirement | Version |
 |-------------|---------|
-| MATLAB | R2020b or later |
+| MATLAB or GNU Octave | MATLAB R2020b or later, or GNU Octave 8.4 or later |
 | Copilot CLI | 1.0.113 or newer, SDK protocol 4 (`npm install -g @github/copilot`) |
-| Java Runtime | Bundled with MATLAB (used for process I/O) |
+| Process I/O | MATLAB: the bundled Java runtime; GNU Octave: `popen2` (no Java needed) |
+
+The same `+copilot` package runs in MATLAB and GNU Octave. Octave has no
+timers and no MATLAB events, so in Octave subscribe with `session.on(...)` and
+let the SDK pump messages (`sendAndWait`, any request, or
+`client.processEvents(seconds)`); see [Events in GNU Octave](#events-in-gnu-octave).
 
 ## Installation
 
@@ -54,6 +59,144 @@ disp(response.Content);
 session.disconnect();
 client.stop();
 ```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+v3.2 brings parity with the Microsoft Copilot SDK 2.0.3-preview.1 to
+preview.5 and fixes how custom tools and permission prompts are answered.
+
+**Custom tools and permission prompts (SDK protocol 4).** The CLI never sends
+tool-call or permission JSON-RPC requests. It broadcasts the session events
+`external_tool.requested` and `permission.requested`, and the session answers
+them with `session.tools.handlePendingToolCall` and
+`session.permissions.handlePendingPermissionRequest`. Tool definitions are sent
+with `hasHandler: true`, and `'OnPermissionRequest'` sends
+`permissions.request: true`; without a permission handler the runtime denies
+operations that need approval, including custom tools (unless the tool sets
+`'SkipPermission', true`). Elicitations (`'ElicitationHandler'`), slash commands
+(`'Commands'` with a `Handler`) and MCP OAuth (`'OnMcpAuthRequest'`) use the same
+event path. Earlier releases never answered these events, so custom tools and
+permission prompts hung.
+
+Permission handlers return a protocol 4 decision kind: `'approve-once'`,
+`'approve-for-session'`, `'approve-for-location'`, `'reject'` (optionally
+`struct('kind', 'reject', 'feedback', '...')`) or `'user-not-available'`, or
+`'no-result'` to leave the request to another client (constants:
+`copilot.Types.Permission*`). `true` / `false` approve once or reject. Legacy
+values are accepted as aliases: `'approved'` is sent as `'approve-once'` and
+every `'denied-*'` value as `'reject'`. A handler that throws answers
+`'user-not-available'`.
+
+**Tool progress (experimental).** Declare the handler with a second input to
+receive a `copilot.ToolInvocation` (`SessionId`, `ToolCallId`, `ToolName`,
+`Arguments`, `RequestId`) and call `invocation.reportProgress(message)`. It sends
+`session.tools.reportProgress`; the runtime emits a `tool.execution_progress`
+event (`data.toolCallId`, `data.progressMessage`). Reports are best-effort:
+failures (including CLIs without the method, such as 1.0.113) are ignored, and
+calls after the handler returned or the session disconnected do nothing.
+Handlers with one input keep receiving only the arguments.
+
+```matlab
+tool = copilot.DefineTool('Name', 'encrypt_string', 'Description', 'Encrypts a string', ...
+    'Parameters', struct('type', 'object', 'properties', struct('input', ...
+        struct('type', 'string')), 'required', {{'input'}}), ...
+    'Handler', @encrypt);
+
+function result = encrypt(args, invocation)
+    invocation.reportProgress('encrypting');   % best-effort
+    result = upper(args.input);
+end
+```
+
+**MCP tool deferral.** Add `DeferTools` (or the wire name `deferTools`) to an
+entry of `'McpServers'` (local/stdio and remote http/sse configs): `'never'`
+(`copilot.Types.McpDeferToolsNever`) keeps the server's tools in the model's
+initial tool list even when tool search is enabled; `'auto'`
+(`copilot.Types.McpDeferToolsAuto`) lets the runtime defer them behind tool
+search. Unset uses the runtime default.
+
+```matlab
+servers = struct('docs', struct('type', 'stdio', 'command', 'node', ...
+    'args', {{'docs-server.js'}}, 'tools', {{'*'}}, 'DeferTools', 'never'));
+config = copilot.SessionConfig('McpServers', servers);
+```
+
+**Extension sources and host extension paths.** `'ExtensionSources'` (wire
+`extensionSources`) selects extension discovery sources with optional logical
+`User`, `Project` and `Plugins` members; only the members you set are sent
+(`struct('Plugins', false)` excludes plugin extension processes).
+`'ExtensionPaths'` (wire `extensionPaths`) supplies standalone
+`extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host;
+relative paths resolve against the session working directory. It is sent
+whenever set, including `{}` (on resume an empty list removes earlier entries).
+Neither option enables extensions or grants trust, warm resumes cannot change
+source overrides, and both require a supporting runtime.
+
+```matlab
+config = copilot.SessionConfig( ...
+    'ExtensionSources', struct('Plugins', false), ...
+    'ExtensionPaths',   {'tools/extension.mjs'});
+```
+
+**Host policy pre-check (experimental).** `'HostPolicyPreCheck'` takes
+`struct('PolicyRevision', <integer>, 'OnRequest', @(request) ...)`. It is never
+sent in the create/resume payload: after the session opens the client calls
+`session.permissions.getCapabilities` and, only when it reports
+`hostPolicyPreCheck: true`, `session.permissions.configure` with
+`hostPolicyPreCheck: {enabled: true, policyRevision}`. The runtime then sends
+`hostPolicy.preCheck` requests; the callback receives a struct (`SessionId`,
+`RequestId`, `PermissionRequest`, `PromptRequest`, `AgentMode`, `PolicyRevision`)
+and returns `'approve'` (the request proceeds) or `'defer'` (it goes to the
+normal Assisted Permissions flow), or `struct('decision', ..., 'policyRevision', ...)`.
+It must decide without prompting or side effects. Re-supply the option on
+resume; unsupported and remote runtimes ignore it. The raw wrappers are
+`session.getPermissionCapabilities()` and `session.configurePermissions(params)`
+(any `PermissionsConfigureParams` members, for example
+`approveAllReadPermissionRequests`).
+
+```matlab
+config = copilot.SessionConfig('HostPolicyPreCheck', struct( ...
+    'PolicyRevision', 3, 'OnRequest', @(request) 'defer'));
+```
+
+**Runtime command catalog (experimental).** `client.listCommands()` calls the
+server-scoped `commands.list` (no session; not `session.commands.list`) and
+returns a struct whose `commands` lists `SlashCommandInfo` entries (`name`,
+`description`, `kind`, `allowDuringAgentExecution`, and optional `aliases`,
+`input`, `experimental`, ...). Commands that need session state,
+authentication or a synced session are omitted unless you pass
+`'IncludeUnavailable', true`; `'ForgeAgentEnabled'` is also accepted.
+
+```matlab
+catalog = client.listCommands('IncludeUnavailable', true);
+```
+
+**Context board consolidation prompt (experimental).**
+`client.getContextBoardConsolidationPrompt()` returns the runtime-owned
+instructions for an agent that consolidates a session context board
+(`contextBoard.getConsolidationPrompt`).
+
+**Event `occurredAt`.** Session events are structs; when the runtime sends the
+envelope's `occurredAt` (ISO 8601) it is the field `event.occurredAt`. On copies
+recorded later, such as a sub-agent's event forwarded to its parent,
+`event.timestamp` is when the copy was recorded and `occurredAt` is when the
+event happened. `copilot.CopilotSession.eventOccurredAt(event)` returns
+`occurredAt` when present and `timestamp` otherwise.
+
+### Events in GNU Octave
+
+```matlab
+unsubscribe = session.on(@(event) disp(event.type));   % MATLAB and Octave
+session.send(copilot.MessageOptions('Prompt', 'Hello'));
+client.processEvents(10);    % dispatch events (and run handlers) for up to 10 s
+unsubscribe();
+```
+
+`session.on` works in MATLAB and Octave; the MATLAB events `SessionEvent` and
+`TurnComplete` (`addlistener`) remain available in MATLAB only. Handlers run
+while the SDK pumps the connection: during any request, `sendAndWait` and
+`processEvents`, and in MATLAB also from a background timer while MATLAB is idle.
+A handler may call SDK methods; nested requests pump the same connection.
 
 ## What's New in v3.1.0
 
@@ -285,31 +428,36 @@ JSON-RPC errors (including `session.abort`, `session.delete` and
 - The runtime-supervised AHP host (`startAhpHost`, `ahp.*` / `host.*`) is not
   available: it is an experimental upstream surface that depends on the
   runtime's in-process hosting library.
-- In-process native runtime hosting is not the default connection: the MATLAB
-  SDK spawns the Copilot CLI over stdio through Java.
-- Server callbacks run on MATLAB's timer-driven reader, so they are answered
-  only while MATLAB is idle or waiting (`pause`, `sendAndWait`, requests).
-  Shell authentication prompts are answered synchronously, so
-  `shellAuthentication.cancel` is acknowledged without further action.
+- In-process native runtime hosting is not the default connection: the SDK
+  spawns the Copilot CLI over stdio (through Java in MATLAB, `popen2` in GNU
+  Octave).
+- Server callbacks and session events are handled while the SDK pumps the
+  connection (requests, `sendAndWait`, `processEvents`) and, in MATLAB, from a
+  timer while MATLAB is idle or paused. Shell authentication prompts are
+  answered synchronously, so `shellAuthentication.cancel` is acknowledged
+  without further action.
+- GNU Octave cannot load the MATLAB-only `copilot.RpcEventData` (MATLAB events)
+  or the enumeration classes `copilot.RemoteSessionMode` and
+  `copilot.ResponseFormat`; nothing else in the package depends on them.
 
 ## Architecture
 
 ```
-Your MATLAB App
+Your MATLAB / Octave App
       |
       v
 copilot.CopilotClient          (process lifecycle, session registry)
       |
       v
-copilot.JsonRpcClient           (JSON-RPC 2.0 over stdio, Java I/O)
+copilot.JsonRpcClient           (JSON-RPC 2.0 over stdio)
       |
       v
 Copilot CLI  (--headless --stdio)  (agent runtime, tool execution)
 ```
 
-The SDK uses MATLAB's bundled Java runtime to manage the child process
-and stream JSON-RPC messages through `java.io.BufferedReader` /
-`java.io.BufferedWriter`.
+In MATLAB the SDK starts the CLI with `java.lang.ProcessBuilder` and reads and
+writes its byte streams through Java; in GNU Octave it uses `popen2`. Messages
+are Content-Length framed UTF-8 JSON in both.
 
 ## API Reference
 
@@ -319,10 +467,14 @@ and stream JSON-RPC messages through `java.io.BufferedReader` /
 |--------|-------------|
 | `CopilotClient(options)` | Create a client. Accepts a `CopilotClientOptions`. |
 | `start()` | Spawn the CLI and negotiate the protocol. |
+| `start(transport)` | Advanced: connect over a caller-provided transport struct (`write`, `read`, optional `isAlive`, `close`). |
 | `stop()` | Gracefully shut down the CLI. |
 | `forceStop()` | Kill the CLI process immediately. |
 | `createSession(config)` | Open a new session. Returns `CopilotSession`. |
 | `resumeSession(id, config)` | Reconnect to a disconnected session. |
+| `processEvents(seconds)` | Dispatch incoming events and callbacks for up to `seconds` (needed in GNU Octave after `send`). |
+| `listCommands(...)` | Runtime slash command catalog (`commands.list`, experimental); `'IncludeUnavailable'`, `'ForgeAgentEnabled'`. |
+| `getContextBoardConsolidationPrompt()` | Context board consolidation prompt (`contextBoard.getConsolidationPrompt`, experimental). |
 | `getSessionMetadata(id)` | Retrieve metadata for a session. |
 | `setForegroundSessionId(id)` | Mark a session as foreground. |
 | `getForegroundSessionId()` | Get the foreground session ID. |
@@ -373,13 +525,22 @@ and stream JSON-RPC messages through `java.io.BufferedReader` /
 | `RequestHeaders` | containers.Map | empty | Custom HTTP headers. |
 | `ModelCapabilities` | struct | `struct()` | Model capability overrides. |
 | `OnUserInputRequest` | function_handle | `[]` | ask_user handler: receives a `UserInputRequest`, returns a `UserInputResponse`. |
+| `OnPermissionRequest` | function_handle | `[]` | Permission handler `@(request)` or `@(request, invocation)`; returns a protocol 4 decision kind (sends `permissions.request`). |
+| `ElicitationHandler` | function_handle | `[]` | Elicitation handler `@(context)`; returns `struct('action', ..., 'content', ...)`. |
+| `ExitPlanModeHandler` | function_handle | `[]` | Exit-plan-mode handler; returns `struct('approved', ...)`. |
+| `Commands` | cell | `{}` | Slash commands: structs with `Name`, `Description`, `Handler`. |
+| `McpServers` | struct | `struct()` | MCP servers (name -> wire config; `DeferTools` -> `deferTools`). |
+| `ExtensionSources` | struct | `[]` | Extension discovery sources (`User`, `Project`, `Plugins`). |
+| `ExtensionPaths` | cell | `[]` | Host extension paths (sent when set, including `{}`). |
+| `HostPolicyPreCheck` | struct | `[]` | Experimental host policy pre-check (`PolicyRevision`, `OnRequest`). |
 
 ### copilot.CopilotSession
 
 | Method | Description |
 |--------|-------------|
 | `send(msgOpts)` | Send a message without waiting. |
-| `sendAndWait(msgOpts)` | Send a message and block until the turn completes. |
+| `sendAndWait(msgOpts)` | Send a message and block until the turn completes (raises `copilot:sessionError` on `session.error`). |
+| `on(handler)` | Subscribe to session events (MATLAB and Octave); returns an unsubscribe function. |
 | `abort()` | Cancel the active turn. |
 | `getMessages()` | Return all collected messages. |
 | `disconnect()` | Detach from the session (ignores errors). |
@@ -387,8 +548,11 @@ and stream JSON-RPC messages through `java.io.BufferedReader` /
 | `switchAutoTier(tier)` | Request an Auto routing tier. |
 | `recheckPolicyHelper()` | Re-run the enterprise Policy Helper. |
 | `setPermissionMode(mode)` | Change the permission mode. |
+| `getPermissionCapabilities()` | `session.permissions.getCapabilities` (experimental). |
+| `configurePermissions(params)` | `session.permissions.configure` (experimental). |
+| `CopilotSession.eventOccurredAt(event)` | Static: the event's `occurredAt`, else its `timestamp`. |
 
-**Events:**
+**Events (MATLAB only; use `on` in GNU Octave):**
 
 | Event | Description |
 |-------|-------------|
@@ -410,7 +574,7 @@ and stream JSON-RPC messages through `java.io.BufferedReader` /
 | `Name` | char | `''` | Tool name (snake_case). |
 | `Description` | char | `''` | Human-readable description. |
 | `Parameters` | struct | `struct(...)` | JSON Schema for tool parameters. |
-| `Handler` | function_handle | `@(~) struct()` | Callback invoked by the agent. |
+| `Handler` | function_handle | `@(~) struct()` | `@(args)` or `@(args, invocation)` (a `copilot.ToolInvocation` with `reportProgress`). |
 | `OverridesBuiltInTool` | logical | `false` | Override a built-in tool. |
 | `SkipPermission` | logical | `false` | Skip the permission prompt. |
 
@@ -435,12 +599,18 @@ tool = copilot.DefineTool( ...
         'required', {{'directory'}}), ...
     'Handler', @(p) dir(p.directory));
 
-config = copilot.SessionConfig('Model', 'gpt-5', 'Tools', {tool});
+config = copilot.SessionConfig('Model', 'gpt-5', 'Tools', {tool}, ...
+    'OnPermissionRequest', @(request) 'approve-once');
 session = client.createSession(config);
 ```
 
-The agent can now call `list_files` during a conversation. The SDK
-invokes your handler and returns the result automatically.
+The agent can now call `list_files` during a conversation. The SDK answers the
+runtime's `external_tool.requested` event with your handler's result
+(`session.tools.handlePendingToolCall`): text is sent as is, a struct with
+`textResultForLlm` / `resultType` as a tool result object, and any other value
+JSON-encoded; an error raised by the handler is reported as the call's error.
+Custom tools need permission: register `'OnPermissionRequest'` (or define the
+tool with `'SkipPermission', true`), otherwise the runtime denies the call.
 
 ## Streaming Events
 
@@ -527,11 +697,21 @@ c = onCleanup(@() client.stop());
 
 ## Running Tests
 
+The unit tests run in GNU Octave and MATLAB against an in-process fake CLI
+(`tests/FakeCli.m`); `run_tests` raises an error when a test fails. From the
+`matlab/` directory:
+
+```bash
+octave-cli --no-gui --quiet --eval "addpath(pwd); addpath(fullfile(pwd, 'tests')); run_tests"
+```
+
 ```matlab
-cd matlab
-results = runtests('tests/TestClient.m');
+results = runtests('tests/TestClient.m');   % MATLAB unittest wrapper of the same suite
 disp(results);
 ```
+
+The real-CLI conformance client is described in
+[`conformance/README.md`](./conformance/README.md).
 
 ## Module Layout
 
@@ -540,13 +720,17 @@ matlab/
   +copilot/
     CopilotClient.m          Main client class
     CopilotClientOptions.m   Client configuration
-    CopilotSession.m         Session handle
+    CopilotSession.m         Session handle (event dispatch)
     SessionConfig.m          Session configuration
     JsonRpcClient.m          JSON-RPC 2.0 transport
     DefineTool.m             Tool definition helper
+    ToolInvocation.m         Tool call context (reportProgress)
     MessageOptions.m         Message send options
-    RpcEventData.m           Event data carrier
+    RpcEventData.m           Event data carrier (MATLAB events)
     SdkProtocolVersion.m     Protocol version constant
+  conformance/
+    conformance_client.m     Real-CLI conformance client
+    client.sh                Runs it under GNU Octave
   examples/
     basic_example.m
     tool_example.m
@@ -560,7 +744,10 @@ matlab/
     advanced-features.md
     streaming-events.md
   tests/
-    TestClient.m
+    run_tests.m              Portable test runner
+    test_*.m                 Test suites
+    FakeCli.m                Scripted fake CLI
+    TestClient.m             matlab.unittest wrapper
   info.xml                   Toolbox metadata
   README.md                  This file
 ```

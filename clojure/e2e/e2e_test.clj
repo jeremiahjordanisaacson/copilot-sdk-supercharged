@@ -334,7 +334,7 @@
                              :required   ["key"]}
                             (fn [args _invocation]
                               (reset! tool-called true)
-                              (if (= "ALPHA" (get args "key"))
+                              (if (= "ALPHA" (:key args))
                                 "54321"
                                 "unknown")))
               events      (atom [])
@@ -345,11 +345,11 @@
             ;; We expect events to have been emitted
             (is (pos? (count @events))
                 "Should have received events during tool session")
-            ;; Check if any tool-call related events appeared
+            ;; Custom tools are requested with external_tool.requested events
             (let [tool-events (filter #(re-find #"tool" (or (:type %) "")) @events)]
               (when (seq tool-events)
-                (is (some #(= "tool.call" (:type %)) tool-events)
-                    "Should see tool.call events when tool is invoked")))
+                (is (some #(= "external_tool.requested" (:type %)) tool-events)
+                    "Should see external_tool.requested events when the tool is invoked")))
             (catch Exception e
               (is (instance? Exception e)
                   "Tool test threw (proxy snapshot may be missing)"))))))))

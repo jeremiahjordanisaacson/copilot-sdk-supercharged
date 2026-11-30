@@ -31,3 +31,15 @@ NSDictionary<NSString *, id> *CPIdempotentTool(NSDictionary<NSString *, id> *too
     marked[@"idempotent"] = @YES;
     return [marked copy];
 }
+
+NSDictionary<NSString *, id> *CPDefineCommand(
+    NSString *name,
+    NSString * _Nullable description,
+    CPCommandHandler handler
+) {
+    NSMutableDictionary *command = [NSMutableDictionary dictionary];
+    command[@"name"] = name;
+    if (description) command[@"description"] = description;
+    command[@"_handler"] = [handler copy];
+    return [command copy];
+}

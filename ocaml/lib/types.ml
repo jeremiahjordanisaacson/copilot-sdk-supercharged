@@ -1045,6 +1045,162 @@ let permissions_extension_approvals_revoke_result_of_yojson (json : Yojson.Safe.
     : permissions_extension_approvals_revoke_result =
   { pear_revoked = bool_field json "revoked" }
 
+(* ========================================================================== *)
+(* Permission Types                                                           *)
+(* ========================================================================== *)
+
+type permission_decision =
+  | Approved
+  | DeniedByUser
+  | DeniedByPolicy
+
+(* The protocol 4 decision kind sent for a decision. The runtime accepts only
+   protocol 4 kinds, so the legacy approval is sent as "approve-once" and
+   every denial as "reject". *)
+let permission_decision_to_string = function
+  | Approved -> "approve-once"
+  | DeniedByUser -> "reject"
+  | DeniedByPolicy -> "reject"
+
+type permission_result = {
+  decision : permission_decision;
+  rules : Yojson.Safe.t option;
+}
+
+let permission_result_to_yojson (r : permission_result) : Yojson.Safe.t =
+  let fields =
+    [ ("kind", `String (permission_decision_to_string r.decision)) ]
+  in
+  let fields =
+    match r.rules with
+    | Some v -> ("rules", v) :: fields
+    | None -> fields
+  in
+  `Assoc fields
+
+(** Serialize a permission reply together with an opaque decision context.
+    The context is emitted under the JSON key "decisionContext". *)
+let permission_result_to_yojson_with_context (r : permission_result)
+    (decision_context : Yojson.Safe.t option) : Yojson.Safe.t =
+  match decision_context, permission_result_to_yojson r with
+  | Some ctx, `Assoc fields -> `Assoc (("decisionContext", ctx) :: fields)
+  | _, json -> json
+
+(* [handler permission_request session_id] decides a permission request. *)
+type permission_request_handler = Yojson.Safe.t -> string -> permission_result Lwt.t
+
+(* ========================================================================== *)
+(* v3.2.0 Feature Types                                                       *)
+(* ========================================================================== *)
+
+type extension_sources = {
+  es_user : bool option;
+  es_project : bool option;
+  es_plugins : bool option;
+}
+
+let make_extension_sources ?user ?project ?plugins () =
+  { es_user = user; es_project = project; es_plugins = plugins }
+
+let extension_sources_to_yojson (s : extension_sources) : Yojson.Safe.t =
+  `Assoc
+    (List.rev
+       ([]
+        |> add_bool "user" s.es_user
+        |> add_bool "project" s.es_project
+        |> add_bool "plugins" s.es_plugins))
+
+type elicitation_context = {
+  ec_session_id : string;
+  ec_request_id : string;
+  ec_message : string;
+  ec_requested_schema : Yojson.Safe.t option;
+  ec_mode : string option;
+  ec_elicitation_source : string option;
+  ec_url : string option;
+}
+
+type elicitation_result = {
+  er_action : string;
+  er_content : Yojson.Safe.t option;
+}
+
+let make_elicitation_result ?content action = { er_action = action; er_content = content }
+
+let elicitation_result_to_yojson (r : elicitation_result) : Yojson.Safe.t =
+  `Assoc
+    (("action", `String r.er_action)
+     :: (match r.er_content with Some content -> [ ("content", content) ] | None -> []))
+
+type elicitation_handler = elicitation_context -> elicitation_result Lwt.t
+
+type command_context = {
+  cc_session_id : string;
+  cc_command : string;
+  cc_command_name : string;
+  cc_args : string;
+}
+
+type command_handler = command_context -> unit Lwt.t
+
+type host_policy_pre_check_request = {
+  hpr_session_id : string;
+  hpr_request_id : string;
+  hpr_permission_request : Yojson.Safe.t;
+  hpr_prompt_request : Yojson.Safe.t;
+  hpr_agent_mode : string option;
+  hpr_policy_revision : int;
+}
+
+let host_policy_pre_check_request_of_yojson (json : Yojson.Safe.t)
+    : host_policy_pre_check_request option =
+  match
+    json_string_field json "sessionId", json_string_field json "requestId",
+    json_field json "policyRevision"
+  with
+  | Some session_id, Some request_id, Some (`Int revision) ->
+    Some
+      { hpr_session_id = session_id
+      ; hpr_request_id = request_id
+      ; hpr_permission_request = Option.value (json_field json "permissionRequest") ~default:`Null
+      ; hpr_prompt_request = Option.value (json_field json "promptRequest") ~default:`Null
+      ; hpr_agent_mode = json_string_field json "agentMode"
+      ; hpr_policy_revision = revision
+      }
+  | _ -> None
+
+type host_policy_decision = Host_policy_approve | Host_policy_defer
+
+type host_policy_pre_check_result = {
+  hpd_decision : host_policy_decision;
+  hpd_policy_revision : int;
+}
+
+let host_policy_pre_check_result_to_yojson (r : host_policy_pre_check_result) : Yojson.Safe.t =
+  `Assoc
+    [ ( "decision"
+      , `String (match r.hpd_decision with Host_policy_approve -> "approve" | Host_policy_defer -> "defer") )
+    ; ("policyRevision", `Int r.hpd_policy_revision)
+    ]
+
+type host_policy_pre_check = {
+  hp_policy_revision : int;
+  hp_on_request : host_policy_pre_check_request -> host_policy_pre_check_result Lwt.t;
+}
+
+type permissions_capabilities = {
+  pc_assisted_approval : bool;
+  pc_bypass_permissions : bool;
+  pc_host_policy_pre_check : bool option;
+}
+
+let permissions_capabilities_of_yojson (json : Yojson.Safe.t) : permissions_capabilities =
+  let flag key = match json_field json key with Some (`Bool b) -> Some b | _ -> None in
+  { pc_assisted_approval = Option.value (flag "assistedApproval") ~default:false
+  ; pc_bypass_permissions = Option.value (flag "bypassPermissions") ~default:false
+  ; pc_host_policy_pre_check = flag "hostPolicyPreCheck"
+  }
+
 type session_config = {
   model : string option;
   system_prompt : string option;
@@ -1116,6 +1272,13 @@ type session_config = {
   on_store_memory : store_memory_handler option;
   (* v3.1.0: ask_user handler (sends requestUserInput) *)
   on_user_input_request : user_input_handler option;
+  (* v3.2.0 session options *)
+  on_permission_request : permission_request_handler option;
+  elicitation_handler : elicitation_handler option;
+  extension_sources : extension_sources option;
+  extension_paths : string list option;
+  mcp_defer_tools : (string * tool_defer) list;
+  host_policy_pre_check : host_policy_pre_check option;
 }
 
 let default_session_config () =
@@ -1186,6 +1349,12 @@ let default_session_config () =
   ; on_shell_authentication_request = None
   ; on_store_memory = None
   ; on_user_input_request = None
+  ; on_permission_request = None
+  ; elicitation_handler = None
+  ; extension_sources = None
+  ; extension_paths = None
+  ; mcp_defer_tools = []
+  ; host_policy_pre_check = None
   }
 
 let session_base_fields (c : session_config) : (string * Yojson.Safe.t) list =
@@ -1210,7 +1379,14 @@ let session_base_fields (c : session_config) : (string * Yojson.Safe.t) list =
     match c.tools with
     | [] -> fields
     | ts ->
-      let tools_json = `List (List.map tool_definition_to_yojson ts) in
+      (* Every declared tool is answered by the handler registered for it
+         with Session.register_tool. *)
+      let with_handler td =
+        match tool_definition_to_yojson td with
+        | `Assoc members -> `Assoc (members @ [ ("hasHandler", `Bool true) ])
+        | other -> other
+      in
+      let tools_json = `List (List.map with_handler ts) in
       ("tools", tools_json) :: fields
   in
   let fields =
@@ -1222,7 +1398,15 @@ let session_base_fields (c : session_config) : (string * Yojson.Safe.t) list =
     match c.mcp_servers with
     | [] -> fields
     | servers ->
-      let assocs = List.map (fun (name, cfg) -> (name, mcp_server_config_to_yojson cfg)) servers in
+      let with_defer name json =
+        match json, List.assoc_opt name c.mcp_defer_tools with
+        | `Assoc members, Some defer ->
+          `Assoc (members @ [ ("deferTools", `String (tool_defer_to_string defer)) ])
+        | json, _ -> json
+      in
+      let assocs =
+        List.map (fun (name, cfg) -> (name, with_defer name (mcp_server_config_to_yojson cfg))) servers
+      in
       ("mcpServers", `Assoc assocs) :: fields
   in
   let fields =
@@ -1280,7 +1464,7 @@ let session_base_fields (c : session_config) : (string * Yojson.Safe.t) list =
       :: fields
   in
   let fields =
-    if c.on_elicitation_request then
+    if c.on_elicitation_request || Option.is_some c.elicitation_handler then
       ("requestElicitation", `Bool true) :: fields
     else fields
   in
@@ -1414,6 +1598,10 @@ let session_extra_fields ~resume (c : session_config) : (string * Yojson.Safe.t)
          (flag (Option.is_some c.on_shell_authentication_request))
     |> add_bool "hasMemoryStore" (flag (Option.is_some c.on_store_memory))
     |> add_bool "requestUserInput" (flag (Option.is_some c.on_user_input_request))
+    |> add_bool "requestPermission" (flag (Option.is_some c.on_permission_request))
+    (* Root-level keys: extensionPaths is sent whenever set, even when empty. *)
+    |> add_json "extensionSources" (Option.map extension_sources_to_yojson c.extension_sources)
+    |> add_json "extensionPaths" (Option.map string_list c.extension_paths)
   in
   let fields =
     if resume then
@@ -1479,6 +1667,18 @@ type session_event = {
   data : Yojson.Safe.t;
 }
 
+(* The envelope's occurredAt of parsed events, keyed by the event value
+   itself (physical identity) and dropped with it. Keeping it out of the
+   record leaves existing code that builds session_event values compiling. *)
+module Occurred_at = Ephemeron.K1.Make (struct
+  type t = session_event
+
+  let equal = ( == )
+  let hash (event : session_event) = Hashtbl.hash event.id
+end)
+
+let occurred_at_table : string Occurred_at.t = Occurred_at.create 64
+
 let session_event_of_yojson (json : Yojson.Safe.t) : (session_event, string) result =
   try
     let etype = json |> member "type" |> to_string in
@@ -1488,46 +1688,17 @@ let session_event_of_yojson (json : Yojson.Safe.t) : (session_event, string) res
     let parent_id = try Some (json |> member "parentId" |> to_string) with _ -> None in
     let agent_id = try Some (json |> member "agentId" |> to_string) with _ -> None in
     let ephemeral = try Some (json |> member "ephemeral" |> to_bool) with _ -> None in
-    Ok { event_type = session_event_type_of_string etype; id; timestamp; parent_id; agent_id; ephemeral; data }
+    let event =
+      { event_type = session_event_type_of_string etype; id; timestamp; parent_id; agent_id; ephemeral; data }
+    in
+    (match json_string_field json "occurredAt" with
+     | Some occurred_at -> Occurred_at.replace occurred_at_table event occurred_at
+     | None -> ());
+    Ok event
   with exn -> Error (Printexc.to_string exn)
 
-(* ========================================================================== *)
-(* Permission Types                                                           *)
-(* ========================================================================== *)
-
-type permission_decision =
-  | Approved
-  | DeniedByUser
-  | DeniedByPolicy
-
-let permission_decision_to_string = function
-  | Approved -> "approved"
-  | DeniedByUser -> "deniedInteractivelyByUser"
-  | DeniedByPolicy -> "deniedByPolicy"
-
-type permission_result = {
-  decision : permission_decision;
-  rules : Yojson.Safe.t option;
-}
-
-let permission_result_to_yojson (r : permission_result) : Yojson.Safe.t =
-  let fields =
-    [ ("kind", `String (permission_decision_to_string r.decision)) ]
-  in
-  let fields =
-    match r.rules with
-    | Some v -> ("rules", v) :: fields
-    | None -> fields
-  in
-  `Assoc fields
-
-(** Serialize a permission reply together with an opaque decision context.
-    The context is emitted under the JSON key "decisionContext". *)
-let permission_result_to_yojson_with_context (r : permission_result)
-    (decision_context : Yojson.Safe.t option) : Yojson.Safe.t =
-  match decision_context, permission_result_to_yojson r with
-  | Some ctx, `Assoc fields -> `Assoc (("decisionContext", ctx) :: fields)
-  | _, json -> json
+let session_event_occurred_at (event : session_event) : string option =
+  Occurred_at.find_opt occurred_at_table event
 
 (* ========================================================================== *)
 (* Exit Plan Mode                                                             *)

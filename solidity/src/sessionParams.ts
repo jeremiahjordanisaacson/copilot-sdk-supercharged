@@ -175,6 +175,7 @@ const FLAT_SESSION_KEYS: Readonly<Record<string, readonly [SessionOptionGroup, s
     // the callbacks client-side and emits the matching wire flags
     // (permissions.request, interaction.requestUserInput, github.tokenProviderRegistrationId, ...).
     onPermissionRequest: ["permissions", "onRequest"],
+    hostPolicyPreCheck: ["permissions", "hostPolicyPreCheck"],
     onUserInputRequest: ["interaction", "onUserInputRequest"],
     onElicitationRequest: ["interaction", "onElicitationRequest"],
     onExitPlanModeRequest: ["interaction", "onExitPlanModeRequest"],

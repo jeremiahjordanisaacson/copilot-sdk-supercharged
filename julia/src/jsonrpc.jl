@@ -205,6 +205,9 @@ function _read_message(client::JsonRpcClient)
     # Read Content-Length header
     content_length = -1
     while true
+        # At the end of the stream readline returns "" without waiting: stop there instead of
+        # spinning (a spinning reader task starves every other task of the process).
+        eof(client.output) && throw(EOFError())
         line = readline(client.output)
         isempty(line) && content_length >= 0 && break
         if startswith(line, "Content-Length:")
@@ -216,6 +219,7 @@ function _read_message(client::JsonRpcClient)
     content_length < 0 && return nothing
 
     body = read(client.output, content_length)
+    length(body) < content_length && throw(EOFError())
     return JSON3.read(String(body), Dict{String, Any})
 end
 

@@ -38,7 +38,9 @@ val stop : t -> unit Lwt.t
 val send_request :
   t -> string -> Yojson.Safe.t -> Yojson.Safe.t Lwt.t
 (** [send_request t method_ params] sends a JSON-RPC request and returns
-    the result. Raises [Jsonrpc_error] on error responses. *)
+    the result. Raises [Jsonrpc_error] on error responses, and
+    [Process_exited] when the connection ends (end of input, a read or
+    framing failure, or {!stop}) before the response arrives. *)
 
 val send_notification : t -> string -> Yojson.Safe.t -> unit Lwt.t
 (** [send_notification t method_ params] sends a one-way JSON-RPC
@@ -46,7 +48,9 @@ val send_notification : t -> string -> Yojson.Safe.t -> unit Lwt.t
 
 val register_handler : t -> string -> request_handler -> unit
 (** [register_handler t method_ handler] registers a handler for incoming
-    requests with the given method name. *)
+    requests with the given method name. A handler that raises
+    [Jsonrpc_error] answers with that error's code and message; any other
+    exception answers [-32603]. *)
 
 val set_notification_handler :
   t -> (string -> Yojson.Safe.t -> unit Lwt.t) -> unit

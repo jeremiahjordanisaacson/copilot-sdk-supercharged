@@ -80,7 +80,7 @@ import scala.concurrent.duration.*
         tools = List(weatherTool),
         onPermissionRequest = Some { (request, invocation) =>
           println(s"  [Permission] ${request.kind} requested")
-          Future.successful(PermissionRequestResult(kind = PermissionRequestResult.Approved))
+          Future.successful(PermissionRequestResult(kind = PermissionRequestResult.ApproveOnce))
         }
       )),
       30.seconds

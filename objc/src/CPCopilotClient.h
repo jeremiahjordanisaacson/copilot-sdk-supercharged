@@ -108,6 +108,24 @@ NS_ASSUME_NONNULL_BEGIN
 /// session fetches them again.
 - (void)clearManagedSettingsCacheWithCompletion:(void (^)(NSError * _Nullable error))completion;
 
+#pragma mark - Runtime Command Catalog / Context Board (experimental)
+
+/// Lists the runtime's built-in slash command catalog (`commands.list`, server scoped; not the
+/// session's commands). `includeUnavailable` (`@YES` to include commands unavailable before
+/// session creation) and `forgeAgentEnabled` are sent only when non-nil. The completion
+/// receives the `SlashCommandInfo` objects (`name`, `description`, `kind`,
+/// `allowDuringAgentExecution`, optional `aliases`, `input`, ...).
+- (void)listCommandsIncludingUnavailable:(nullable NSNumber *)includeUnavailable
+                       forgeAgentEnabled:(nullable NSNumber *)forgeAgentEnabled
+                              completion:(void (^)(NSArray<NSDictionary<NSString *, id> *> * _Nullable commands,
+                                                   NSError * _Nullable error))completion;
+
+/// Returns the runtime-owned instructions for an agent that consolidates a session context
+/// board (`contextBoard.getConsolidationPrompt`). Runtimes without the method fail with a
+/// method-not-found error.
+- (void)getContextBoardConsolidationPromptWithCompletion:(void (^)(NSString * _Nullable prompt,
+                                                                   NSError * _Nullable error))completion;
+
 #pragma mark - MCP Secrets / Plugin Extension Approvals (Copilot CLI 1.0.116 or newer)
 
 /// Saves a legacy MCP configuration credential in the runtime-owned secret store

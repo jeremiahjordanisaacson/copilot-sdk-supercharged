@@ -106,6 +106,10 @@ type
 
   ToolHandler* = proc(params: JsonNode): string {.closure.}
 
+  ToolInvocationHandler* = proc(params: JsonNode; invocation: ToolInvocation): string {.closure.}
+    ## Tool handler that also receives the `ToolInvocation` (session, tool call and
+    ## request IDs, and `reportProgress`).
+
   Tool* = object
     name*: string
     description*: string
@@ -113,15 +117,40 @@ type
     handler*: ToolHandler
     idempotent*: bool
       ## Marks the tool as safe to retry; sent as `idempotent` in the tool definition.
+    invocationHandler*: ToolInvocationHandler
+      ## Used instead of `handler` when set. See `newTool` and `reportProgress`.
 
   ToolInvocation* = object
+    ## One call of a custom tool (`external_tool.requested`).
     callId*: string
+      ## The tool call ID (same as `toolCallId`).
     toolName*: string
     parameters*: JsonNode
+      ## The call arguments (same as `arguments`).
+    sessionId*: string
+    toolCallId*: string
+    requestId*: string
+      ## The runtime's pending request ID for this call.
+    arguments*: JsonNode
+    progressReporter*: proc(message: string) {.closure.}
+      ## Set by the SDK while the handler runs; call `reportProgress` instead.
 
   ToolResult* = object
     callId*: string
     result*: string
+
+proc hasHandler*(tool: Tool): bool =
+  ## Whether the tool has a handler (`handler` or `invocationHandler`).
+  not tool.handler.isNil or not tool.invocationHandler.isNil
+
+proc reportProgress*(invocation: ToolInvocation; message: string) =
+  ## Reports progress for this tool call (experimental): sends
+  ## `session.tools.reportProgress`, which the runtime turns into a
+  ## `tool.execution_progress` session event. Best effort: delivery failures,
+  ## including runtimes without the method, are ignored and never fail the call.
+  ## Calls do nothing once the handler has returned or the session disconnected.
+  if not invocation.progressReporter.isNil:
+    invocation.progressReporter(message)
 
 # ---------------------------------------------------------------------------
 # SDK protocol 4 / v3.0.0 feature types
@@ -654,6 +683,202 @@ proc parsePermissionsExtensionApprovalsRevokeResult*(node: JsonNode): Permission
   PermissionsExtensionApprovalsRevokeResult(revoked: node{"revoked"}.getBool())
 
 # ---------------------------------------------------------------------------
+# v3.2.0 feature types (parity with the Microsoft Copilot SDK 2.0.3-preview.5)
+# ---------------------------------------------------------------------------
+
+type
+  PermissionResultKind* = enum
+    ## SDK protocol 4 permission decisions for `SessionConfig.onPermissionRequest`.
+    prkApproveOnce = "approve-once"
+      ## Approve this request only.
+    prkApproveForSession = "approve-for-session"
+      ## Approve and remember for the rest of the session.
+    prkReject = "reject"
+      ## Reject the request (optional `feedback`).
+    prkUserNotAvailable = "user-not-available"
+      ## No user is available to decide.
+    prkNoResult = "no-result"
+      ## Do not answer the request (for example, let another client answer it).
+
+  PermissionResult* = object
+    ## Answer of a `PermissionRequestHandler`.
+    kind*: PermissionResultKind
+    feedback*: string
+      ## Optional rejection feedback, sent only with `prkReject` when not empty.
+    decisionContext*: JsonNode
+      ## Optional opaque decision context, sent as `decisionContext` when not nil.
+
+  ExtensionSources* = object
+    ## Extension discovery sources (`extensionSources`); only the sources that are
+    ## set are sent. `plugins: some(false)` excludes plugin extension processes.
+    user*: Option[bool]
+    project*: Option[bool]
+    plugins*: Option[bool]
+
+  McpDeferTools* = enum
+    ## Whether an MCP server's tools may be deferred behind tool search (`deferTools`).
+    mdtDefault = ""
+      ## Not sent: the runtime default.
+    mdtAuto = "auto"
+      ## Let the runtime defer the server's tools behind tool search.
+    mdtNever = "never"
+      ## Keep the server's tools in the model's initial tool list, even when tool
+      ## search is enabled.
+
+  McpServerOptions* = object
+    ## Options merged into one `mcpServersJson` entry (local or remote) by name.
+    deferTools*: McpDeferTools
+
+  HostPolicyDecision* = enum
+    hpdApprove = "approve"
+      ## Host policy approves the request; it proceeds without prompting.
+    hpdDefer = "defer"
+      ## Hand the request to the normal Assisted Permissions flow.
+
+  HostPolicyPreCheckRequest* = object
+    ## One non-prompting host policy decision requested by the runtime
+    ## (`hostPolicy.preCheck`). Experimental.
+    sessionId*: string
+    requestId*: string
+    permissionRequest*: JsonNode
+      ## Same shape as `permission.requested` `permissionRequest`.
+    promptRequest*: JsonNode
+    agentMode*: string
+    policyRevision*: int64
+
+  HostPolicyPreCheckResult* = object
+    decision*: HostPolicyDecision
+    policyRevision*: int64
+      ## The policy revision used for the decision.
+
+  HostPolicyPreCheckHandler* = proc(req: HostPolicyPreCheckRequest): HostPolicyPreCheckResult {.closure.}
+    ## Must decide without prompting and without side effects. Raise to fail the request.
+
+  HostPolicyPreCheckOptions* = object
+    ## Non-prompting host policy pre-check (experimental), never sent in the create
+    ## or resume payload. After the session opens, the SDK calls
+    ## `session.permissions.getCapabilities` and, only when the runtime reports
+    ## `hostPolicyPreCheck: true`, declares it with `session.permissions.configure`.
+    policyRevision*: int64
+      ## Host policy revision, 0 through 2^53 - 1.
+    onRequest*: HostPolicyPreCheckHandler
+
+  PermissionsCapabilities* = object
+    ## Result of `session.permissions.getCapabilities`.
+    assistedApproval*: bool
+    bypassPermissions*: bool
+    hostPolicyPreCheck*: Option[bool]
+
+  ElicitationContext* = object
+    ## An `elicitation.requested` event passed to `SessionConfig.onElicitationRequest`.
+    sessionId*: string
+    requestId*: string
+    message*: string
+    requestedSchema*: JsonNode
+    mode*: string
+      ## "form" or "url".
+    elicitationSource*: string
+    url*: string
+    meta*: JsonNode
+      ## Opaque `_meta`, nil when absent.
+
+  ElicitationResult* = object
+    ## Answer of an `ElicitationRequestHandler`.
+    action*: string
+      ## "accept", "decline", or "cancel".
+    content*: JsonNode
+      ## Form values for "accept"; nil to omit.
+    meta*: JsonNode
+      ## Optional `_meta`; nil to omit.
+
+  ElicitationRequestHandler* = proc(ctx: ElicitationContext): ElicitationResult {.closure.}
+    ## Raise to answer `cancel`.
+
+  CommandContext* = object
+    ## A `command.execute` event passed to a `CommandHandler`.
+    sessionId*: string
+    command*: string
+    commandName*: string
+    args*: string
+
+  CommandHandler* = proc(ctx: CommandContext) {.closure.}
+    ## Raise to report the command as failed.
+
+  CommandDefinition* = object
+    ## A slash command declared as `interaction.commands` with its handler.
+    name*: string
+      ## Command name without the leading slash.
+    description*: string
+    handler*: CommandHandler
+
+proc parsePermissionsCapabilities*(node: JsonNode): PermissionsCapabilities =
+  ## Decodes a `session.permissions.getCapabilities` result.
+  result = PermissionsCapabilities(
+    assistedApproval: node{"assistedApproval"}.getBool(),
+    bypassPermissions: node{"bypassPermissions"}.getBool(),
+  )
+  let preCheck = node{"hostPolicyPreCheck"}
+  if not preCheck.isNil and preCheck.kind == JBool:
+    result.hostPolicyPreCheck = some(preCheck.getBool())
+
+proc toWireJson*(sources: ExtensionSources): JsonNode =
+  ## The `extensionSources` object with only the sources that are set.
+  result = newJObject()
+  if sources.user.isSome: result["user"] = %sources.user.get()
+  if sources.project.isSome: result["project"] = %sources.project.get()
+  if sources.plugins.isSome: result["plugins"] = %sources.plugins.get()
+
+# ---------------------------------------------------------------------------
+# Permission and UI handler types
+# ---------------------------------------------------------------------------
+
+type
+  PermissionRequest* = object
+    id*: string
+    toolName*: string
+    description*: string
+    ## Opaque decision context echoed back on the permission reply (`decisionContext`).
+    decisionContextJson*: string
+    kind*: string
+      ## `permissionRequest.kind`, for example "custom-tool", "read", "write",
+      ## "shell", "url", or "mcp".
+    requestId*: string
+      ## The runtime's pending permission request ID.
+    sessionId*: string
+    toolCallId*: string
+    data*: JsonNode
+      ## The full `permissionRequest` object with the kind-specific fields.
+
+  PermissionDecision* = enum
+    pdAllow = "allow"
+    pdDeny = "deny"
+
+  PermissionHandler* = proc(req: PermissionRequest): PermissionDecision {.closure.}
+    ## Client-wide permission handler. `pdAllow` is answered as `approve-once` and
+    ## `pdDeny` as `reject`. Prefer `SessionConfig.onPermissionRequest`.
+
+  PermissionRequestHandler* = proc(req: PermissionRequest): PermissionResult {.closure.}
+    ## Answers the session's `permission.requested` events with SDK protocol 4
+    ## decisions (`SessionConfig.onPermissionRequest`). Raise to answer
+    ## `user-not-available`.
+
+  UserInputHandler* = proc(req: UserInputRequest): string {.closure.}
+    ## Client-wide user input handler answered with a plain string. Prefer
+    ## `SessionConfig.onUserInputRequest`, which can also answer with images.
+
+  ElicitationRequest* = object
+    id*: string
+    message*: string
+    options*: seq[string]
+    requestId*: string
+      ## Runtime id of the pending elicitation, when the runtime sends it.
+    meta*: JsonNode
+      ## Opaque negotiated-extension metadata (`_meta`), forwarded unchanged;
+      ## nil when absent.
+
+  ElicitationHandler* = proc(req: ElicitationRequest): string {.closure.}
+
+# ---------------------------------------------------------------------------
 # Client configuration
 # ---------------------------------------------------------------------------
 
@@ -766,6 +991,28 @@ type
     onUserInputRequest*: UserInputRequestHandler
       ## Answers the agent's ask_user questions, including image answers
       ## (`userInput.request`; sends `interaction.requestUserInput`).
+    # --- v3.2.0 session options (protocol 4 conformance, parity with @github/copilot-sdk) ---
+    onPermissionRequest*: PermissionRequestHandler
+      ## Answers `permission.requested` events; sends `permissions.request: true`.
+      ## Without a permission handler (this or `CopilotClient.permissionHandler`)
+      ## the runtime denies custom tools.
+    onElicitationRequest*: ElicitationRequestHandler
+      ## Answers `elicitation.requested` events; sends `interaction.requestElicitation`.
+    commands*: seq[CommandDefinition]
+      ## Slash commands with handlers, declared as `interaction.commands`.
+    extensionSources*: Option[ExtensionSources]
+      ## Extension discovery sources (`extensionSources`).
+    extensionPaths*: Option[seq[string]]
+      ## Standalone extension modules trusted by the host (`extensionPaths`); sent
+      ## whenever set, including an empty list.
+    mcpServerOptions*: Table[string, McpServerOptions]
+      ## Per-server MCP options (for example `deferTools`) merged into the
+      ## `mcpServersJson` entry with the same name.
+    hostPolicyPreCheck*: Option[HostPolicyPreCheckOptions]
+      ## Non-prompting host policy pre-check (experimental).
+    workingDirectory*: string
+      ## Working directory of the session (`workingDirectory`); empty uses the
+      ## CLI's working directory.
 
   ResumeSessionConfig* = object
     sessionId*: string
@@ -826,17 +1073,24 @@ proc agentMessageSource*(agentId: string): string =
 
 type
   SessionEventKind* = enum
+    ## Known session event types. Events of other types arrive as `sekUnknown`;
+    ## `SessionEvent.eventType` always holds the type string.
     sekAssistantMessage = "assistant.message"
     sekAssistantMessageDelta = "assistant.message_delta"
     sekAssistantReasoning = "assistant.reasoning"
     sekAssistantReasoningDelta = "assistant.reasoning_delta"
     sekSessionIdle = "session.idle"
-    sekToolCall = "tool.call"
-    sekToolResult = "tool.result"
-    sekPermissionRequest = "permission.request"
-    sekUserInputRequest = "userInput.request"
+    sekToolCall = "external_tool.requested"
+      ## A custom tool call for this client (answered by the SDK).
+    sekToolResult = "tool.execution_complete"
+      ## A tool call finished.
+    sekPermissionRequest = "permission.requested"
+      ## A permission prompt (answered by the SDK when a handler is set).
+    sekUserInputRequest = "user_input.requested"
+      ## An ask_user question (answered through `userInput.request`).
     sekHooksInvoke = "hooks.invoke"
-    sekElicitationRequest = "elicitation.request"
+    sekElicitationRequest = "elicitation.requested"
+      ## An elicitation request (answered by the SDK when a handler is set).
     sekSessionCompactionStart = "session.compaction_start"
     sekSessionCompactionComplete = "session.compaction_complete"
     sekToolShellOutput = "tool.shell_output"
@@ -847,9 +1101,17 @@ type
     data*: JsonNode
     id*: string
     timestamp*: string
+      ## When this copy of the event was recorded.
     parentId*: string
     agentId*: string
     ephemeral*: bool
+    eventType*: string
+      ## The event type string (`type`), also for `sekUnknown` events, for example
+      ## "tool.execution_progress".
+    occurredAt*: string
+      ## When the event originally happened (`occurredAt`, ISO 8601), set on copies
+      ## recorded later such as a sub-agent's event forwarded to its parent; empty
+      ## when the runtime does not send it.
 
   SendResult* = object
     message*: string
@@ -875,39 +1137,21 @@ proc parseShellOutputData*(data: JsonNode): ShellOutputData =
     stream: data{"stream"}.getStr(),
   )
 
-# ---------------------------------------------------------------------------
-# Permission and UI handler types
-# ---------------------------------------------------------------------------
-
 type
-  PermissionRequest* = object
-    id*: string
-    toolName*: string
-    description*: string
-    ## Opaque decision context echoed back on the permission reply (`decisionContext`).
-    decisionContextJson*: string
+  ToolExecutionProgressData* = object
+    ## Payload of a `tool.execution_progress` event: one progress report of a tool.
+    toolCallId*: string
+    progressMessage*: string
+      ## The reported message, verbatim.
 
-  PermissionDecision* = enum
-    pdAllow = "allow"
-    pdDeny = "deny"
-
-  PermissionHandler* = proc(req: PermissionRequest): PermissionDecision {.closure.}
-
-  UserInputHandler* = proc(req: UserInputRequest): string {.closure.}
-    ## Client-wide user input handler answered with a plain string. Prefer
-    ## `SessionConfig.onUserInputRequest`, which can also answer with images.
-
-  ElicitationRequest* = object
-    id*: string
-    message*: string
-    options*: seq[string]
-    requestId*: string
-      ## Runtime id of the pending elicitation, when the runtime sends it.
-    meta*: JsonNode
-      ## Opaque negotiated-extension metadata (`_meta`), forwarded unchanged;
-      ## nil when absent.
-
-  ElicitationHandler* = proc(req: ElicitationRequest): string {.closure.}
+proc parseToolExecutionProgressData*(data: JsonNode): ToolExecutionProgressData =
+  ## Decode the data of a `tool.execution_progress` event.
+  if data.isNil or data.kind != JObject:
+    return ToolExecutionProgressData()
+  ToolExecutionProgressData(
+    toolCallId: data{"toolCallId"}.getStr(),
+    progressMessage: data{"progressMessage"}.getStr(),
+  )
 
 # ---------------------------------------------------------------------------
 # Connection state
@@ -998,7 +1242,15 @@ proc newSessionConfig*(systemPrompt = ""; githubToken = "";
                        capi = none(CapiConfig);
                        onShellAuthenticationRequest: ShellAuthenticationHandler = nil;
                        onStoreMemory: StoreMemoryHandler = nil;
-                       onUserInputRequest: UserInputRequestHandler = nil): SessionConfig =
+                       onUserInputRequest: UserInputRequestHandler = nil;
+                       onPermissionRequest: PermissionRequestHandler = nil;
+                       onElicitationRequest: ElicitationRequestHandler = nil;
+                       commands: seq[CommandDefinition] = @[];
+                       extensionSources = none(ExtensionSources);
+                       extensionPaths = none(seq[string]);
+                       mcpServerOptions = initTable[string, McpServerOptions]();
+                       hostPolicyPreCheck = none(HostPolicyPreCheckOptions);
+                       workingDirectory = ""): SessionConfig =
   SessionConfig(
     systemPrompt: systemPrompt,
     githubToken: githubToken,
@@ -1061,6 +1313,14 @@ proc newSessionConfig*(systemPrompt = ""; githubToken = "";
     onShellAuthenticationRequest: onShellAuthenticationRequest,
     onStoreMemory: onStoreMemory,
     onUserInputRequest: onUserInputRequest,
+    onPermissionRequest: onPermissionRequest,
+    onElicitationRequest: onElicitationRequest,
+    commands: commands,
+    extensionSources: extensionSources,
+    extensionPaths: extensionPaths,
+    mcpServerOptions: mcpServerOptions,
+    hostPolicyPreCheck: hostPolicyPreCheck,
+    workingDirectory: workingDirectory,
   )
 
 proc newResumeSessionConfig*(sessionId: string; systemPrompt = "";

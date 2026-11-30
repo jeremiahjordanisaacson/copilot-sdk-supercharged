@@ -63,6 +63,7 @@ static int write_all(int fd, const char *buf, size_t len)
 
 /**
  * Send a JSON-RPC message with Content-Length framing.
+ * Never writes once the client is stopping: the owner may close the pipe then.
  */
 static int send_message(json_rpc_client_t *client, cJSON *message)
 {
@@ -77,9 +78,12 @@ static int send_message(json_rpc_client_t *client, cJSON *message)
                               "Content-Length: %zu\r\n\r\n", json_len);
 
     pthread_mutex_lock(&client->write_mutex);
-    int rc = write_all(client->write_fd, header, (size_t)header_len);
-    if (rc == 0) {
-        rc = write_all(client->write_fd, json_str, json_len);
+    int rc = -1;
+    if (!client->stopping) {
+        rc = write_all(client->write_fd, header, (size_t)header_len);
+        if (rc == 0) {
+            rc = write_all(client->write_fd, json_str, json_len);
+        }
     }
     pthread_mutex_unlock(&client->write_mutex);
 
@@ -157,11 +161,39 @@ static void pending_request_free(pending_request_t *pr)
     free(pr);
 }
 
-static void add_pending(json_rpc_client_t *client, pending_request_t *pr)
+/*
+ * Links a pending request unless the client is stopping or the connection closed
+ * (returns false then). Checked under pending_mutex, so a concurrent stop or EOF either
+ * fails this request or refuses it here: it never waits for a response that cannot come.
+ */
+static bool add_pending_if_open(json_rpc_client_t *client, pending_request_t *pr)
 {
     pthread_mutex_lock(&client->pending_mutex);
-    pr->next = client->pending_requests;
-    client->pending_requests = pr;
+    bool open = !client->stopping && !client->closed;
+    if (open) {
+        pr->next = client->pending_requests;
+        client->pending_requests = pr;
+    }
+    pthread_mutex_unlock(&client->pending_mutex);
+    return open;
+}
+
+/* Completes every pending request with an error (stop or connection loss). */
+static void fail_pending_requests(json_rpc_client_t *client, const char *message)
+{
+    pthread_mutex_lock(&client->pending_mutex);
+    pending_request_t *pr = client->pending_requests;
+    while (pr) {
+        pthread_mutex_lock(&pr->mutex);
+        if (!pr->completed) {
+            pr->completed = true;
+            pr->error_code = -32000;
+            pr->error_message = strdup(message);
+            pthread_cond_signal(&pr->cond);
+        }
+        pthread_mutex_unlock(&pr->mutex);
+        pr = pr->next;
+    }
     pthread_mutex_unlock(&client->pending_mutex);
 }
 
@@ -403,22 +435,11 @@ static void *reader_thread_fn(void *arg)
     }
 
 done:
-    client->reader_running = false;
-    /* Wake up any pending requests */
+    /* Nothing can answer the pending requests any more; new ones must fail at once */
     pthread_mutex_lock(&client->pending_mutex);
-    pending_request_t *pr = client->pending_requests;
-    while (pr) {
-        pthread_mutex_lock(&pr->mutex);
-        if (!pr->completed) {
-            pr->completed = true;
-            pr->error_code = -32000;
-            pr->error_message = strdup("Connection closed");
-            pthread_cond_signal(&pr->cond);
-        }
-        pthread_mutex_unlock(&pr->mutex);
-        pr = pr->next;
-    }
+    client->closed = true;
     pthread_mutex_unlock(&client->pending_mutex);
+    fail_pending_requests(client, "Connection closed");
 
     return NULL;
 }
@@ -436,15 +457,18 @@ json_rpc_client_t *json_rpc_client_create(int write_fd, int read_fd)
     client->read_fd = read_fd;
     client->reader_running = false;
     client->stopping = false;
+    client->closed = false;
     client->pending_requests = NULL;
     client->request_handlers = NULL;
     client->notification_handlers = NULL;
     client->next_id = 1;
+    client->refcount = 1;
 
     pthread_mutex_init(&client->write_mutex, NULL);
     pthread_mutex_init(&client->pending_mutex, NULL);
     pthread_mutex_init(&client->handlers_mutex, NULL);
     pthread_mutex_init(&client->id_mutex, NULL);
+    pthread_mutex_init(&client->ref_mutex, NULL);
 
     return client;
 }
@@ -453,6 +477,7 @@ int json_rpc_client_start(json_rpc_client_t *client)
 {
     if (!client || client->reader_running) return -1;
 
+    /* reader_running stays true until json_rpc_client_stop() joins the thread */
     client->reader_running = true;
     client->stopping = false;
 
@@ -465,13 +490,36 @@ int json_rpc_client_start(json_rpc_client_t *client)
     return 0;
 }
 
+void json_rpc_client_begin_stop(json_rpc_client_t *client)
+{
+    if (!client) return;
+
+    /* Wait for a write in progress; later writes see stopping == true */
+    pthread_mutex_lock(&client->write_mutex);
+    pthread_mutex_lock(&client->pending_mutex);
+    client->stopping = true;
+    pthread_mutex_unlock(&client->pending_mutex);
+    pthread_mutex_unlock(&client->write_mutex);
+
+    fail_pending_requests(client, "Client stopped");
+}
+
 void json_rpc_client_stop(json_rpc_client_t *client)
 {
     if (!client) return;
 
-    client->stopping = true;
+    json_rpc_client_begin_stop(client);
 
-    /* Close read fd to unblock the reader thread */
+    /* The reader exits at EOF, which the owner causes by ending the transport first */
+    if (client->reader_running) {
+        if (pthread_equal(client->reader_thread, pthread_self())) {
+            pthread_detach(client->reader_thread);  /* stop() called from a callback */
+        } else {
+            pthread_join(client->reader_thread, NULL);
+        }
+        client->reader_running = false;
+    }
+
     if (client->read_fd >= 0) {
 #ifdef _WIN32
         _close(client->read_fd);
@@ -480,16 +528,24 @@ void json_rpc_client_stop(json_rpc_client_t *client)
 #endif
         client->read_fd = -1;
     }
+}
 
-    if (client->reader_running) {
-        pthread_join(client->reader_thread, NULL);
-        client->reader_running = false;
-    }
+void json_rpc_client_retain(json_rpc_client_t *client)
+{
+    if (!client) return;
+    pthread_mutex_lock(&client->ref_mutex);
+    client->refcount++;
+    pthread_mutex_unlock(&client->ref_mutex);
 }
 
 void json_rpc_client_free(json_rpc_client_t *client)
 {
     if (!client) return;
+
+    pthread_mutex_lock(&client->ref_mutex);
+    int remaining = --client->refcount;
+    pthread_mutex_unlock(&client->ref_mutex);
+    if (remaining > 0) return;
 
     /* Free pending requests */
     pending_request_t *pr = client->pending_requests;
@@ -521,6 +577,7 @@ void json_rpc_client_free(json_rpc_client_t *client)
     pthread_mutex_destroy(&client->pending_mutex);
     pthread_mutex_destroy(&client->handlers_mutex);
     pthread_mutex_destroy(&client->id_mutex);
+    pthread_mutex_destroy(&client->ref_mutex);
 
     free(client);
 }
@@ -563,7 +620,13 @@ cJSON *json_rpc_client_request_ex(
         free(id);
         return NULL;
     }
-    add_pending(client, pr);
+    if (!add_pending_if_open(client, pr)) {
+        pending_request_free(pr);
+        free(id);
+        if (out_error_code) *out_error_code = -32000;
+        if (out_error_message) *out_error_message = strdup("Connection closed");
+        return NULL;
+    }
 
     /* Build JSON-RPC request */
     cJSON *request = cJSON_CreateObject();
@@ -643,6 +706,29 @@ cJSON *json_rpc_client_request_ex(
     free(err_msg);
     if (err_data) cJSON_Delete(err_data);
     return result;
+}
+
+int json_rpc_client_request_no_wait(
+    json_rpc_client_t *client,
+    const char *method,
+    cJSON *params)
+{
+    if (!client || !method) return -1;
+
+    /* No pending entry: handle_response() drops the response */
+    char *id = generate_request_id(client);
+    if (!id) return -1;
+
+    cJSON *request = cJSON_CreateObject();
+    cJSON_AddStringToObject(request, "jsonrpc", "2.0");
+    cJSON_AddStringToObject(request, "id", id);
+    cJSON_AddStringToObject(request, "method", method);
+    cJSON_AddItemToObject(request, "params",
+                          params ? cJSON_Duplicate(params, 1) : cJSON_CreateObject());
+    int rc = send_message(client, request);
+    cJSON_Delete(request);
+    free(id);
+    return rc;
 }
 
 int json_rpc_client_notify(

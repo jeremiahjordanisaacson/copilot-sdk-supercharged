@@ -6,9 +6,11 @@
 !! Manages the CLI process lifecycle, JSON-RPC transport, and session creation.
 module copilot_client_module
   use iso_fortran_env, only: error_unit, int64
+  use iso_c_binding, only: c_intptr_t
   use copilot_types
   use copilot_json
   use copilot_jsonrpc
+  use copilot_process, only: process_spawn
   use copilot_session_module
   use copilot_session_wire
   use copilot_version
@@ -30,6 +32,7 @@ module copilot_client_module
   public :: copilot_mcp_secrets_save, copilot_mcp_secrets_delete, copilot_mcp_secrets_delete_server
   public :: copilot_extension_approvals_grant, copilot_extension_approvals_list
   public :: copilot_extension_approvals_revoke
+  public :: copilot_list_commands, copilot_get_context_board_consolidation_prompt
 
   integer, parameter :: MAX_SESSIONS = 32
 
@@ -73,6 +76,8 @@ module copilot_client_module
     procedure :: extension_approvals_grant => client_extension_approvals_grant
     procedure :: extension_approvals_list => client_extension_approvals_list
     procedure :: extension_approvals_revoke => client_extension_approvals_revoke
+    procedure :: list_commands => client_list_commands
+    procedure :: get_context_board_consolidation_prompt => client_get_context_board_consolidation_prompt
     procedure :: handle_server_request => client_handle_server_request
   end type copilot_client
 
@@ -120,26 +125,44 @@ contains
   ! ==========================================================================
 
   !> Start the CLI process and establish the JSON-RPC connection.
+  !! The CLI is options%cli_path, else the COPILOT_CLI_PATH environment variable, else
+  !! 'copilot' on PATH (a .js entry point runs with node). It runs in options%cwd with this
+  !! program's environment, as copilot --headless --no-auto-update --stdio --log-level <level>.
+  !! On failure the state is COPILOT_STATE_ERROR and client%last_error says why.
   subroutine client_start(self)
     class(copilot_client), intent(inout) :: self
-    character(len=:), allocatable :: cli_cmd
-    integer :: ios
+    character(len=4096) :: argv(8)
+    character(len=:), allocatable :: cwd, message
+    integer(c_intptr_t) :: handle
+    integer :: ios, argc
 
     if (self%state%value == COPILOT_STATE_CONNECTED) return
     if (.not. resolve_client_mode(self)) then
       self%state%value = COPILOT_STATE_ERROR
       return
     end if
+    if (allocated(self%options%cli_url)) then
+      if (len_trim(self%options%cli_url) > 0) then
+        self%state%value = COPILOT_STATE_ERROR
+        self%last_error = 'cli_url (an external CLI server) is not supported by the Fortran SDK; ' // &
+                          'set cli_path or COPILOT_CLI_PATH so the SDK spawns the CLI over stdio'
+        write(error_unit, '(A)') 'copilot_client: ' // self%last_error
+        return
+      end if
+    end if
 
     self%state%value = COPILOT_STATE_CONNECTING
-
-    ! Build the CLI command
-    cli_cmd = build_cli_command(self%options)
-
-    ! Spawn the CLI process using execute_command_line (blocking placeholder).
-    ! In production a pipe-based spawn via ISO_C_BINDING would be used.
-    ! For now, we set up the RPC client with placeholder units.
-    call jsonrpc_create(self%rpc, 5, 6)  ! stdin=5, stdout=6 as placeholders
+    call cli_arguments(self%options, argv, argc)
+    cwd = ''
+    if (allocated(self%options%cwd)) cwd = trim(self%options%cwd)
+    handle = process_spawn(argv(1:argc), cwd, message)
+    if (handle == 0) then
+      self%state%value = COPILOT_STATE_ERROR
+      self%last_error = message // ': ' // trim(argv(1))
+      write(error_unit, '(A)') 'copilot_client: ' // self%last_error
+      return
+    end if
+    call jsonrpc_create_process(self%rpc, handle)
 
     self%state%value = COPILOT_STATE_CONNECTED
     self%cli_process_running = .true.
@@ -222,7 +245,7 @@ contains
     end if
     call self%rpc%send_request('connect', '{"clientInfo":' // info // '}', req_id, iostat)
     if (iostat /= 0) return
-    call self%rpc%read_message(response, iostat)
+    call client_await_response(self, req_id, response, iostat)
     if (iostat /= 0) return
     call jsonrpc_response_error(response, error_json, is_error)
     if (is_error) then
@@ -300,6 +323,8 @@ contains
 
   !> Create a new session on the server and return a session object.
   !! The flat options are translated to the grouped SDK protocol 4 payload before sending.
+  !! The session id is config%session_id, or a new UUID; the session is registered before
+  !! session.create, so requests the runtime sends while creating it reach its callbacks.
   !! A failure is reported through iostat: client%last_error holds the message and
   !! client%last_policy_helper_failure the Policy Helper failure when the error carried one.
   subroutine client_create_session(self, config, session, iostat)
@@ -307,27 +332,40 @@ contains
     type(session_config), intent(in), optional :: config
     type(copilot_session_type), intent(out) :: session
     integer, intent(out) :: iostat
-    character(len=:), allocatable :: params, response, sid, registration_id
+    character(len=:), allocatable :: params, response, sid, returned, registration_id
+    type(copilot_session_type) :: blank
 
-    call prepare_session_params(self, config, .false., '', registration_id, params, iostat)
-    if (iostat /= 0) return
-
-    call client_request(self, 'session.create', params, response, iostat)
-    if (iostat /= 0) return
-
-    sid = extract_session_id(response)
-    if (len_trim(sid) == 0) then
-      sid = 'session-' // char(ichar('0') + mod(self%rpc%next_id - 1, 10))
+    sid = ''
+    if (present(config)) then
+      if (allocated(config%session_id)) sid = trim(config%session_id)
     end if
+    if (len(sid) == 0) sid = new_registration_id()
+    call prepare_session_params(self, config, .false., sid, registration_id, params, iostat)
+    if (iostat /= 0) return
 
     call copilot_session_create(session, sid, self%rpc)
     call session%configure(config, self%options%network, registration_id)
     call track_session(self, session)
+
+    call client_request(self, 'session.create', params, response, iostat)
+    if (iostat == 0) then
+      returned = result_session_id(response)
+      if (len(returned) > 0 .and. returned /= sid) then
+        self%last_error = 'session.create returned sessionId ' // returned // ' but the caller requested ' // sid
+        iostat = COPILOT_IOSTAT_RPC_ERROR
+      end if
+    end if
+    if (iostat == 0) call finish_session_setup(self, session, config, iostat)
+    if (iostat /= 0) then
+      call untrack_session(self, sid)
+      session = blank
+    end if
   end subroutine client_create_session
 
   !> Resume an existing session by ID. The optional config carries the options to apply on
   !! resume, including the resume-only suppress_resume_event, allow_transcript_recovery, and
-  !! clear_default_provider.
+  !! clear_default_provider. Re-supply handlers (tools, permission handler, host policy
+  !! pre-check) on resume.
   subroutine client_resume_session(self, session_id, session, iostat, config)
     class(copilot_client), intent(inout) :: self
     character(len=*), intent(in) :: session_id
@@ -335,17 +373,66 @@ contains
     integer, intent(out) :: iostat
     type(session_config), intent(in), optional :: config
     character(len=:), allocatable :: params, response, registration_id
+    type(copilot_session_type) :: blank
 
     call prepare_session_params(self, config, .true., session_id, registration_id, params, iostat)
-    if (iostat /= 0) return
-
-    call client_request(self, 'session.resume', params, response, iostat)
     if (iostat /= 0) return
 
     call copilot_session_create(session, session_id, self%rpc)
     call session%configure(config, self%options%network, registration_id)
     call track_session(self, session)
+
+    call client_request(self, 'session.resume', params, response, iostat)
+    if (iostat == 0) call finish_session_setup(self, session, config, iostat)
+    if (iostat /= 0) then
+      call untrack_session(self, session_id)
+      session = blank
+    end if
   end subroutine client_resume_session
+
+  !> After session.create or session.resume: enable the host policy pre-check when the
+  !! runtime supports it (session.permissions.getCapabilities, then
+  !! session.permissions.configure), and register interest in mcp.oauth_required events when
+  !! an MCP auth handler is set. Errors are reported like session creation errors.
+  subroutine finish_session_setup(self, session, config, iostat)
+    class(copilot_client), intent(inout) :: self
+    type(copilot_session_type), intent(inout) :: session
+    type(session_config), intent(in), optional :: config
+    integer, intent(out) :: iostat
+    type(permissions_capabilities) :: capabilities
+    character(len=:), allocatable :: response, error_json
+    character(len=24) :: buf
+    integer :: req_id
+    logical :: is_error
+
+    iostat = 0
+    if (.not. present(config)) return
+    if (allocated(config%host_policy_pre_check)) then
+      if (associated(config%host_policy_pre_check%on_request)) then
+        call session%get_permission_capabilities(capabilities, iostat)
+        if (iostat == 0 .and. allocated(capabilities%host_policy_pre_check)) then
+          if (capabilities%host_policy_pre_check) then
+            write(buf, '(I0)') config%host_policy_pre_check%policy_revision
+            call session%configure_permissions('{"hostPolicyPreCheck":{"enabled":true,"policyRevision":' // &
+                                               trim(buf) // '}}', iostat)
+          end if
+        end if
+        if (iostat /= 0) then
+          self%last_error = session%last_error
+          return
+        end if
+      end if
+    end if
+    if (associated(config%on_mcp_auth_request)) then
+      call self%rpc%send_request('session.eventLog.registerInterest', '{"sessionId":' // &
+                                 json_quote(session%session_id) // ',"eventType":"mcp.oauth_required"}', req_id, iostat)
+      if (iostat /= 0) return
+      call client_await_response(self, req_id, response, iostat)
+      if (iostat /= 0) return
+      call jsonrpc_response_error(response, error_json, is_error)
+      if (is_error) call record_rpc_error(self, error_json, iostat)
+    end if
+  end subroutine finish_session_setup
 
   !> Validate the session options and build the grouped create / resume params.
   subroutine prepare_session_params(self, config, is_resume, session_id, registration_id, params, iostat)
@@ -420,7 +507,7 @@ contains
     type(session_config), intent(in) :: config
     logical, intent(in) :: is_resume
     character(len=:), allocatable :: members
-    character(len=:), allocatable :: capi, capabilities
+    character(len=:), allocatable :: capi, capabilities, commands
 
     members = ''
     call add_string(members, 'model', config%model)
@@ -526,7 +613,52 @@ contains
     call add_true(members, 'hasMemoryStore', associated(config%on_store_memory))
     ! --- v3.1.0 options ---
     call add_true(members, 'requestUserInput', associated(config%on_user_input_request))
+    ! --- v3.2.0 options (protocol 4 event dispatch, extension discovery) ---
+    call add_true(members, 'requestPermission', associated(config%on_permission_request))
+    call add_true(members, 'requestElicitation', associated(config%on_elicitation_request))
+    if (allocated(config%commands)) then
+      commands = command_definitions_json(config%commands)
+      if (len(commands) > 0) members = members // '"commands":' // commands // ','
+    end if
+    call add_string(members, 'workingDirectory', config%working_directory)
+    if (allocated(config%extension_sources)) then
+      members = members // '"extensionSources":' // extension_sources_json(config%extension_sources) // ','
+    end if
+    call add_string_list(members, 'extensionPaths', config%extension_paths)
   end function flat_session_options
+
+  !> interaction.commands for the commands that have a handler ('' when none has one).
+  function command_definitions_json(commands) result(json)
+    type(command_definition), intent(in) :: commands(:)
+    character(len=:), allocatable :: json
+    integer :: i
+
+    json = ''
+    do i = 1, size(commands)
+      if (.not. associated(commands(i)%handler)) cycle
+      if (.not. allocated(commands(i)%name)) cycle
+      json = json // ',{"name":' // json_quote(trim(commands(i)%name)) // ',"description":'
+      if (allocated(commands(i)%description)) then
+        json = json // json_quote(commands(i)%description) // '}'
+      else
+        json = json // '""}'
+      end if
+    end do
+    if (len(json) > 0) json = '[' // json(2:) // ']'
+  end function command_definitions_json
+
+  !> extensionSources object with only the sources that are set.
+  function extension_sources_json(sources) result(json)
+    type(extension_sources_config), intent(in) :: sources
+    character(len=:), allocatable :: json
+    character(len=:), allocatable :: members
+
+    members = ''
+    if (allocated(sources%user)) members = members // '"user":' // json_logical(sources%user) // ','
+    if (allocated(sources%project)) members = members // '"project":' // json_logical(sources%project) // ','
+    if (allocated(sources%plugins)) members = members // '"plugins":' // json_logical(sources%plugins) // ','
+    json = object_from_members(members)
+  end function extension_sources_json
 
   !> True when any hook handler answered through hooks.invoke is registered.
   function has_hook_handlers(config) result(has_handlers)
@@ -556,6 +688,8 @@ contains
       end if
       call add_string(members, 'description', tools(i)%description)
       call add_raw(members, 'parameters', tools(i)%input_schema_json)
+      ! The runtime sends external_tool.requested only to a connection that has the handler.
+      call add_true(members, 'hasHandler', associated(tools(i)%callback))
       call add_string(members, 'defer', tools(i)%defer)
       call add_true(members, 'idempotent', tools(i)%idempotent)
       json = json // object_from_members(members)
@@ -709,18 +843,55 @@ contains
     json = json // ']'
   end function provider_models_json
 
-  !> Remember a session so server-to-client requests can be routed to it.
+  !> Remember a session so server-to-client requests can be routed to it. A session with the
+  !! same id is replaced.
   subroutine track_session(self, session)
     class(copilot_client), intent(inout) :: self
     type(copilot_session_type), intent(in) :: session
-    integer :: idx
+    integer :: idx, i
 
     idx = self%session_count + 1
+    do i = 1, self%session_count
+      if (.not. allocated(self%sessions(i)%session_id)) cycle
+      if (self%sessions(i)%session_id == session%session_id) then
+        idx = i
+        exit
+      end if
+    end do
     if (idx <= MAX_SESSIONS) then
       self%sessions(idx) = session
-      self%session_count = idx
+      self%session_count = max(self%session_count, idx)
     end if
   end subroutine track_session
+
+  !> Forget a session (after a failed create or resume).
+  subroutine untrack_session(self, session_id)
+    class(copilot_client), intent(inout) :: self
+    character(len=*), intent(in) :: session_id
+    integer :: i, j
+
+    do i = 1, self%session_count
+      if (.not. allocated(self%sessions(i)%session_id)) cycle
+      if (self%sessions(i)%session_id /= session_id) cycle
+      do j = i, self%session_count - 1
+        self%sessions(j) = self%sessions(j + 1)
+      end do
+      self%session_count = self%session_count - 1
+      return
+    end do
+  end subroutine untrack_session
+
+  !> result.sessionId of a session.create response ('' when absent).
+  function result_session_id(response) result(sid)
+    character(len=*), intent(in) :: response
+    character(len=:), allocatable :: sid
+    character(len=:), allocatable :: result_json
+    logical :: found
+
+    sid = ''
+    call json_get_raw(response, 'result', result_json, found)
+    if (found) sid = json_get_string(result_json, 'sessionId')
+  end function result_session_id
 
   !> Module-level wrappers
   subroutine copilot_start(client)
@@ -768,6 +939,65 @@ contains
     integer, intent(out) :: iostat
     call client%clear_managed_settings_cache(iostat)
   end subroutine copilot_clear_managed_settings_cache
+
+  !> The runtime's slash-command catalog (commands.list, experimental), without a session.
+  !! commands_json is the result object, {"commands":[SlashCommandInfo...]} where each entry
+  !! has name, description, kind and allowDuringAgentExecution plus optional displayName,
+  !! source, aliases, input, experimental, schedulable, ... include_unavailable also lists
+  !! commands that are unavailable before session creation; forge_agent_enabled shows Forge
+  !! chronicle choices. Each parameter is sent only when present.
+  subroutine client_list_commands(self, commands_json, iostat, include_unavailable, forge_agent_enabled)
+    class(copilot_client), intent(inout) :: self
+    character(len=:), allocatable, intent(out) :: commands_json
+    integer, intent(out) :: iostat
+    logical, intent(in), optional :: include_unavailable, forge_agent_enabled
+    character(len=:), allocatable :: members, response
+    logical :: found
+
+    commands_json = ''
+    members = ''
+    if (present(include_unavailable)) then
+      members = members // '"includeUnavailable":' // json_logical(include_unavailable) // ','
+    end if
+    if (present(forge_agent_enabled)) then
+      members = members // '"forgeAgentEnabled":' // json_logical(forge_agent_enabled) // ','
+    end if
+    call client_request(self, 'commands.list', object_from_members(members), response, iostat)
+    if (iostat /= 0) return
+    call json_get_raw(response, 'result', commands_json, found)
+    if (.not. found) commands_json = ''
+  end subroutine client_list_commands
+
+  subroutine copilot_list_commands(client, commands_json, iostat, include_unavailable, forge_agent_enabled)
+    type(copilot_client), intent(inout) :: client
+    character(len=:), allocatable, intent(out) :: commands_json
+    integer, intent(out) :: iostat
+    logical, intent(in), optional :: include_unavailable, forge_agent_enabled
+    call client%list_commands(commands_json, iostat, include_unavailable, forge_agent_enabled)
+  end subroutine copilot_list_commands
+
+  !> The runtime-owned instructions for an agent that consolidates a session context board
+  !! (contextBoard.getConsolidationPrompt, experimental).
+  subroutine client_get_context_board_consolidation_prompt(self, prompt, iostat)
+    class(copilot_client), intent(inout) :: self
+    character(len=:), allocatable, intent(out) :: prompt
+    integer, intent(out) :: iostat
+    character(len=:), allocatable :: response, result_json
+    logical :: found
+
+    prompt = ''
+    call client_request(self, 'contextBoard.getConsolidationPrompt', '{}', response, iostat)
+    if (iostat /= 0) return
+    call json_get_raw(response, 'result', result_json, found)
+    if (found) prompt = json_get_string(result_json, 'prompt')
+  end subroutine client_get_context_board_consolidation_prompt
+
+  subroutine copilot_get_context_board_consolidation_prompt(client, prompt, iostat)
+    type(copilot_client), intent(inout) :: client
+    character(len=:), allocatable, intent(out) :: prompt
+    integer, intent(out) :: iostat
+    call client%get_context_board_consolidation_prompt(prompt, iostat)
+  end subroutine copilot_get_context_board_consolidation_prompt
 
   ! ==========================================================================
   ! MCP secret store and plugin extension approvals (Copilot CLI 1.0.116+)
@@ -955,9 +1185,11 @@ contains
 
   !> Answer one server-to-client JSON-RPC request read from the connection.
   !! gitHubToken.getToken is routed by registration id, hooks.invoke,
-  !! shellAuthentication.*, memoryStore.store, and userInput.request by sessionId, and network.*
-  !! to the client's network callbacks. Unknown methods get a method-not-found error
-  !! (handled = .false.).
+  !! shellAuthentication.*, memoryStore.store, userInput.request, exitPlanMode.request, and
+  !! hostPolicy.preCheck by sessionId, and network.* to the client's network callbacks.
+  !! A hostPolicy.preCheck for an unknown session, or one without a pre-check callback, gets
+  !! JSON-RPC error -32600 "Host policy pre-check owner is unavailable". Unknown methods get a
+  !! method-not-found error (handled = .false.).
   subroutine client_handle_server_request(self, message, handled, iostat)
     class(copilot_client), intent(inout) :: self
     character(len=*), intent(in) :: message
@@ -965,11 +1197,12 @@ contains
     integer, intent(out) :: iostat
     character(len=:), allocatable :: method, params, id_json, result_json, error_text
     character(len=:), allocatable :: registration_id, session_id
-    integer :: i, owner
+    integer :: i, owner, error_code
     logical :: found
 
     handled = .false.
     iostat = 0
+    error_code = JSONRPC_INTERNAL_ERROR
     method = json_get_string(message, 'method', found)
     if (.not. found) return
     id_json = jsonrpc_extract_raw_id(message)
@@ -1002,11 +1235,16 @@ contains
     end if
 
     if (owner > 0) then
-      call self%sessions(owner)%answer_request(method, params, handled, result_json, error_text)
+      call self%sessions(owner)%answer_request(method, params, handled, result_json, error_text, error_code)
     else if (method == 'gitHubToken.getToken') then
       handled = .true.
       result_json = 'null'
       error_text = 'No GitHub token provider registered for registration ID "' // registration_id // '"'
+    else if (method == 'hostPolicy.preCheck') then
+      handled = .true.
+      result_json = 'null'
+      error_text = 'Host policy pre-check owner is unavailable'
+      error_code = JSONRPC_INVALID_REQUEST
     else
       call network_request_result(self%options%network, method, params, handled, result_json, error_text)
     end if
@@ -1014,7 +1252,7 @@ contains
     if (.not. handled) then
       call self%rpc%send_error_response(id_json, JSONRPC_METHOD_NOT_FOUND, 'Method not found: ' // method, iostat)
     else if (len(error_text) > 0) then
-      call self%rpc%send_error_response(id_json, JSONRPC_INTERNAL_ERROR, error_text, iostat)
+      call self%rpc%send_error_response(id_json, error_code, error_text, iostat)
     else
       call self%rpc%send_response(id_json, result_json, iostat)
     end if
@@ -1072,7 +1310,7 @@ contains
 
     call self%rpc%send_request('status.get', '', req_id, iostat)
     if (iostat /= 0) return
-    call self%rpc%read_message(status_json, iostat)
+    call client_await_response(self, req_id, status_json, iostat)
   end subroutine client_get_status
 
   subroutine copilot_get_status(client, status_json, iostat)
@@ -1091,7 +1329,7 @@ contains
 
     call self%rpc%send_request('auth.getStatus', '', req_id, iostat)
     if (iostat /= 0) return
-    call self%rpc%read_message(auth_json, iostat)
+    call client_await_response(self, req_id, auth_json, iostat)
   end subroutine client_get_auth_status
 
   subroutine copilot_get_auth_status(client, auth_json, iostat)
@@ -1110,7 +1348,7 @@ contains
 
     call self%rpc%send_request('models.list', '', req_id, iostat)
     if (iostat /= 0) return
-    call self%rpc%read_message(models_json, iostat)
+    call client_await_response(self, req_id, models_json, iostat)
   end subroutine client_list_models
 
   subroutine copilot_list_models(client, models_json, iostat)
@@ -1129,7 +1367,7 @@ contains
 
     call self%rpc%send_request('session.list', '', req_id, iostat)
     if (iostat /= 0) return
-    call self%rpc%read_message(sessions_json, iostat)
+    call client_await_response(self, req_id, sessions_json, iostat)
   end subroutine client_list_sessions
 
   subroutine copilot_list_sessions(client, sessions_json, iostat)
@@ -1149,7 +1387,7 @@ contains
 
     call self%rpc%send_request('session.getLastId', '{}', req_id, iostat)
     if (iostat /= 0) return
-    call self%rpc%read_message(response, iostat)
+    call client_await_response(self, req_id, response, iostat)
     if (iostat /= 0) return
 
     session_id = extract_session_id(response)
@@ -1206,7 +1444,7 @@ contains
 
     call self%rpc%send_request('session.getForeground', '{}', req_id, iostat)
     if (iostat /= 0) return
-    call self%rpc%read_message(response, iostat)
+    call client_await_response(self, req_id, response, iostat)
     if (iostat /= 0) return
 
     session_id = extract_session_id(response)
@@ -1242,33 +1480,51 @@ contains
   ! Internal helpers
   ! ==========================================================================
 
-  !> Build the CLI command string from client options.
-  !! A .js entry point (such as npm-loader.js) runs with node; other paths run directly.
-  function build_cli_command(opts) result(cmd)
+  !> The CLI command line (argv) for the client options. The CLI is options%cli_path, else
+  !! the COPILOT_CLI_PATH environment variable, else 'copilot'; a .js entry point (such as
+  !! npm-loader.js) runs with node.
+  subroutine cli_arguments(opts, argv, argc)
     type(copilot_client_options), intent(in) :: opts
-    character(len=:), allocatable :: cmd
-    integer :: n
+    character(len=*), intent(out) :: argv(:)
+    integer, intent(out) :: argc
+    character(len=4096) :: env_path
+    character(len=:), allocatable :: path
+    integer :: n, length, status
 
-    if (allocated(opts%cli_path)) then
-      cmd = trim(opts%cli_path)
-      n = len(cmd)
-      if (n > 3) then
-        if (cmd(n - 2:n) == '.js') cmd = 'node ' // cmd
-      end if
-    else
-      cmd = 'copilot'
+    path = ''
+    if (allocated(opts%cli_path)) path = trim(opts%cli_path)
+    if (len(path) == 0) then
+      call get_environment_variable('COPILOT_CLI_PATH', env_path, length, status)
+      if (status == 0 .and. length > 0) path = trim(env_path)
     end if
+    if (len(path) == 0) path = 'copilot'
 
-    cmd = cmd // ' --headless --no-auto-update --stdio'
-
+    argc = 0
+    n = len(path)
+    if (n > 3) then
+      if (path(n - 2:n) == '.js') call push('node')
+    end if
+    call push(path)
+    call push('--headless')
+    call push('--no-auto-update')
+    call push('--stdio')
     if (allocated(opts%log_level)) then
-      cmd = cmd // ' --log-level ' // opts%log_level
+      if (len_trim(opts%log_level) > 0) then
+        call push('--log-level')
+        call push(trim(opts%log_level))
+      end if
     end if
+    if (opts%remote) call push('--remote')
 
-    if (opts%remote) then
-      cmd = cmd // ' --remote'
-    end if
-  end function build_cli_command
+  contains
+
+    subroutine push(arg)
+      character(len=*), intent(in) :: arg
+      argc = argc + 1
+      argv(argc) = arg
+    end subroutine push
+
+  end subroutine cli_arguments
 
   !> Extract session ID from a JSON-RPC response.
   function extract_session_id(json) result(sid)
@@ -1285,7 +1541,7 @@ contains
     sid = json(pos:pos+end_pos-2)
   end function extract_session_id
 
-  !> Send a request, read its response, and report a JSON-RPC error as
+  !> Send a request, wait for its response, and report a JSON-RPC error as
   !! iostat = COPILOT_IOSTAT_RPC_ERROR (message in self%last_error).
   subroutine client_request(self, method, params, response, iostat)
     class(copilot_client), intent(inout) :: self
@@ -1298,13 +1554,48 @@ contains
 
     response = ''
     call self%rpc%send_request(method, params, req_id, iostat)
-    if (iostat /= 0) return
-    call self%rpc%read_message(response, iostat)
-    if (.not. allocated(response)) response = ''
-    if (iostat /= 0) return
+    if (iostat /= 0) then
+      self%last_error = 'Could not send ' // method // ' to the Copilot CLI'
+      return
+    end if
+    call client_await_response(self, req_id, response, iostat)
+    if (iostat /= 0) then
+      self%last_error = 'Connection to the Copilot CLI closed while waiting for ' // method
+      return
+    end if
     call jsonrpc_response_error(response, error_json, is_error)
     if (is_error) call record_rpc_error(self, error_json, iostat)
   end subroutine client_request
+
+  !> Read messages until the response with id awaited_id arrives. Server requests are
+  !! answered (routed to the owning session), session.event notifications are queued for the
+  !! sessions' event loops, and responses nobody waits for are skipped.
+  subroutine client_await_response(self, awaited_id, response, iostat)
+    class(copilot_client), intent(inout) :: self
+    integer, intent(in) :: awaited_id
+    character(len=:), allocatable, intent(out) :: response
+    integer, intent(out) :: iostat
+    character(len=:), allocatable :: msg
+    logical :: handled
+    integer :: ios
+
+    response = ''
+    do
+      call self%rpc%read_message(msg, iostat)
+      if (iostat /= 0) return
+      select case (jsonrpc_message_kind(msg))
+      case (JSONRPC_KIND_RESPONSE)
+        if (jsonrpc_response_id(msg) == awaited_id) then
+          response = msg
+          return
+        end if
+      case (JSONRPC_KIND_REQUEST)
+        call self%handle_server_request(msg, handled, ios)
+      case (JSONRPC_KIND_NOTIFICATION)
+        if (json_get_string(msg, 'method') == 'session.event') call self%rpc%queue_event(msg)
+      end select
+    end do
+  end subroutine client_await_response
 
   !> Record a JSON-RPC error, including a Policy Helper failure carried in its data.
   subroutine record_rpc_error(self, error_json, iostat)

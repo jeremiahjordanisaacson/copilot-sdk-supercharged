@@ -155,6 +155,9 @@ This release moves the SDK to **SDK protocol 4** (the protocol of upstream SDK 2
 - **Protocol 4 tool and permission flow.** Custom tools and `onPermissionRequest` are served
   through the runtime's `external_tool.requested` and `permission.requested` events, answered
   with `session.tools.handlePendingToolCall` and `session.permissions.handlePendingPermissionRequest`.
+  Since v3.2.0 `onElicitationRequest`, `commands` and `onMcpAuthRequest` are served the same way
+  (`elicitation.requested`, `command.execute`, `mcp.oauth_required`), and `ResumeSessionConfig`
+  also accepts `onMcpAuthRequest` (re-supply it on every resume).
 
 ### New in v3.0.0
 
@@ -293,8 +296,8 @@ CLI Process    (stdin/stdout pipes or TCP socket)
 
 ### Key Components
 
-- **`CopilotClient`** - Main entry point. Spawns the CLI process, connects via stdio/TCP, manages sessions, and handles server requests (tool calls, permissions, user input, hooks).
-- **`CopilotSession`** - Represents a conversation. Send messages, subscribe to events, register tools.
+- **`CopilotClient`** - Main entry point. Spawns the CLI process, connects via stdio/TCP, manages sessions, and serves the server's requests (user input, hooks, host policy pre-check, shell authentication, memory store, network, session filesystem).
+- **`CopilotSession`** - Represents a conversation. Send messages, subscribe to events, and answer the runtime's broadcast requests (custom tools, permissions, elicitation, slash commands, MCP OAuth) with session RPCs.
 - **`JsonRpcClient`** - Low-level JSON-RPC 2.0 transport layer using Content-Length header framing, coroutines for async I/O, and `CompletableDeferred` for pending requests.
 
 ## Client Options
@@ -454,19 +457,33 @@ handler = { args, _ ->
 
 ## Permission Handling
 
+Permission prompts arrive as `permission.requested` session events; the SDK calls
+`onPermissionRequest` off the transport thread and answers with
+`session.permissions.handlePendingPermissionRequest`. Return one of the protocol 4 decisions in
+`PermissionDecisionKind`: `APPROVE_ONCE` (`"approve-once"`), `APPROVE_FOR_SESSION`,
+`APPROVE_FOR_LOCATION` (with `approval` and `locationKey`), `REJECT` (optional `feedback`) or
+`USER_NOT_AVAILABLE`. `NO_RESULT` leaves the request for another client. A handler that throws is
+answered with `user-not-available`. Requests already settled by a permission hook
+(`resolvedByHook`) are not passed to the handler.
+
 ```kotlin
 val session = client.createSession(SessionConfig(
     onPermissionRequest = { request, sessionId ->
-        println("Permission requested: ${request.kind}")
-        // Approve all shell commands for this example
+        // request.kind: "custom-tool", "read", "write", "shell", "url", "mcp", ...
+        // request.extra: the full request (for example toolName for custom-tool, path for read)
+        println("Permission requested: ${request.kind} (${request.requestId})")
         if (request.kind == "shell") {
-            PermissionRequestResult(kind = "approved")
+            PermissionRequestResult(kind = PermissionDecisionKind.APPROVE_ONCE)
         } else {
-            PermissionRequestResult(kind = "denied-interactively-by-user")
+            PermissionRequestResult(kind = PermissionDecisionKind.REJECT, feedback = "Only shell commands are allowed")
         }
     }
 ))
 ```
+
+The legacy result values still work as aliases: `"approved"` is sent as `approve-once`, and the
+denial values (`"denied-interactively-by-user"`, `"denied-by-rules"`,
+`"denied-no-approval-rule-and-could-not-request-from-user"`) are sent as `reject`.
 
 ## User Input Handling
 
@@ -553,7 +570,9 @@ val unsub2 = client.onLifecycle("session.created") { event ->
 
 ### Session Idle Timeout
 
-Configure automatic session cleanup after a period of inactivity:
+Configure automatic session cleanup after a period of inactivity. The SDK passes the value to the
+CLI it spawns as `--session-idle-timeout`; it applies to every session of that CLI (there is no
+per-session idle timeout, so `SessionConfig.idleTimeout` is not sent).
 
 ```kotlin
 val client = CopilotClient(CopilotClientOptions(sessionIdleTimeoutSeconds = 300))
@@ -593,6 +612,119 @@ val session = client.createSession(SessionConfig(
 - `disabledSkills` - Skills to exclude from the session
 - `includeSubAgentStreamingEvents` - When `true`, receive streaming events from sub-agents
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.5. The experimental RPCs need a runtime that
+implements them; older CLIs answer with a JSON-RPC method-not-found error, thrown as a
+`JsonRpcException` (except tool progress, which is best-effort).
+
+### Tool progress (experimental)
+
+A tool handler can report progress through its `ToolInvocation`. The SDK sends
+`session.tools.reportProgress` with the call's `requestId` (from `external_tool.requested`), and
+the runtime emits a `tool.execution_progress` event whose `progressMessage` is the message
+verbatim. Reporting is best-effort: a failed report (for example CLI 1.0.113, which lacks the
+method) is ignored and never fails the tool call, and calls after the handler returned, after the
+session or client disconnected, or on a `copy()` of the invocation do nothing.
+
+```kotlin
+val tool = defineTool("encrypt_string") {
+    description = "Encrypts a string"
+    handler = { args, invocation ->
+        invocation.reportProgress("encrypting")   // suspend; never throws
+        "HELLO"
+    }
+}
+
+session.on("tool.execution_progress") { event ->
+    println("${event.data?.get("toolCallId")}: ${event.data?.get("progressMessage")}")
+}
+```
+
+`ToolInvocation` also carries `requestId`, `agentId` (set for sub-agent calls), `traceparent` and
+`tracestate`.
+
+### MCP tool deferral
+
+`MCPServerConfig(deferTools = ...)` applies to local/stdio and remote http/sse servers and is sent
+as `deferTools` only when set. `ToolDefer.NEVER` keeps the server's tools in the model's initial
+tool list even when tool search is enabled; `ToolDefer.AUTO` lets the runtime defer them behind
+tool search; null uses the runtime default.
+
+```kotlin
+SessionConfig(mcpServers = mapOf(
+    "files" to MCPServerConfig(tools = listOf("*"), command = "node", args = listOf("server.js"), deferTools = ToolDefer.NEVER),
+    "docs" to MCPServerConfig(tools = listOf("*"), type = "http", url = "https://example.com/mcp", deferTools = ToolDefer.AUTO)
+))
+```
+
+### Extension sources and host extension paths
+
+`SessionConfig` and `ResumeSessionConfig` take two root-level options. `extensionSources`
+(`ExtensionSources(user, project, plugins)`) selects extension discovery sources and sends only the
+members you set; for example `plugins = false` excludes plugin extension processes.
+`extensionPaths` supplies standalone `extension.mjs`/`extension.cjs`/`extension.js` modules
+trusted by the host; it is sent whenever you set it, and on resume an empty list removes the
+previously supplied entries. Neither option enables extensions or grants trust, relative paths
+resolve against the session working directory, warm resumes cannot change source overrides, and
+both need a supporting runtime.
+
+```kotlin
+client.createSession(SessionConfig(
+    extensionSources = ExtensionSources(plugins = false),
+    extensionPaths = listOf("./extensions/audit/extension.mjs")
+))
+client.resumeSession(sessionId, ResumeSessionConfig(extensionPaths = emptyList()))
+```
+
+### Host policy pre-check (experimental)
+
+`hostPolicyPreCheck = HostPolicyPreCheckOptions(policyRevision, onRequest)` (create and resume)
+registers a non-prompting callback that the runtime may call (`hostPolicy.preCheck`) before the
+Assisted Permissions judge for eligible path, read, and custom-tool requests. It is never sent in
+the session payload: after the session opens, the SDK calls `session.permissions.getCapabilities`
+and, only when the runtime reports `hostPolicyPreCheck`, declares the callback with
+`session.permissions.configure`. The callback must decide without prompting or side effects:
+`HostPolicyPreCheckDecision.APPROVE` lets the request proceed and `DEFER` hands it to the normal
+Assisted Permissions flow. Re-supply the option on every resume; unsupported and remote runtimes
+ignore it. A pre-check for a session without a callback is answered with JSON-RPC error -32600.
+
+```kotlin
+SessionConfig(hostPolicyPreCheck = HostPolicyPreCheckOptions(policyRevision = 3) { request ->
+    // myPolicy is your own non-interactive policy; request.permissionRequest is the raw request JSON
+    val decision = if (myPolicy.allows(request.permissionRequest)) HostPolicyPreCheckDecision.APPROVE else HostPolicyPreCheckDecision.DEFER
+    HostPolicyPreCheckResult(decision, request.policyRevision)
+})
+```
+
+The two RPCs are also public: `session.getPermissionCapabilities()` returns
+`PermissionsCapabilities(assistedApproval, bypassPermissions, hostPolicyPreCheck)`, and
+`session.configurePermissions(PermissionsConfigureParams(...))` (or a raw `JsonObject`) sends only
+the fields you set and returns `success`.
+
+### Runtime command catalog (experimental)
+
+`client.listRuntimeCommands(includeUnavailable = true)` calls the server-scoped `commands.list` and
+returns `SlashCommandInfo` entries (`name`, `description`, `kind` of "builtin", "skill" or
+"client", `allowDuringAgentExecution`, `aliases`, `input`, and more). `includeUnavailable` adds
+commands that are unavailable before a session exists; `forgeAgentEnabled` is also accepted.
+
+```kotlin
+client.listRuntimeCommands(includeUnavailable = true).forEach { println("/${it.name}: ${it.description}") }
+```
+
+### Context board consolidation prompt (experimental)
+
+`client.getContextBoardConsolidationPrompt()` returns the runtime-owned instructions for an agent
+that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+
+### Event `occurredAt`
+
+`SessionEvent.occurredAt` (ISO 8601) is set when the runtime sends it. For copies of events
+recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy
+was recorded and `occurredAt` is when the event originally happened. Events also expose `id`,
+`parentId`, `agentId` and `ephemeral`.
+
 ## Custom Provider (BYOK)
 
 ```kotlin
@@ -631,14 +763,24 @@ val session = client.createSession(SessionConfig(
 
 1. Client spawns CLI with `--headless --no-auto-update --log-level info --stdio`
 2. Client verifies protocol version via `ping` response
-3. Client creates sessions via `session.create` request
+3. Client creates sessions via `session.create` request (the SDK routes the session before the
+   response arrives, generating the session ID when you do not set one)
 4. Client sends messages via `session.send` request
 5. Server sends `session.event` notifications with events
-6. Server sends `tool.call` requests for custom tool execution
-7. Server sends `permission.request` requests for permission decisions
-8. Server sends `userInput.request` requests for user input
-9. Server sends `hooks.invoke` requests for hook execution
+6. Custom tools arrive as `external_tool.requested` events; the SDK runs the tool handler and
+   answers with `session.tools.handlePendingToolCall` (`external_tool.completed` releases a call
+   that is still running)
+7. Permission prompts arrive as `permission.requested` events, answered with
+   `session.permissions.handlePendingPermissionRequest`
+8. Elicitation (`elicitation.requested`), slash commands (`command.execute`) and MCP OAuth
+   (`mcp.oauth_required`) events are answered with `session.ui.handlePendingElicitation`,
+   `session.commands.handlePendingCommand` and `session.mcp.oauth.handlePendingRequest`
+9. Server sends `userInput.request`, `hooks.invoke` and `hostPolicy.preCheck` requests
 10. Server sends `session.lifecycle` notifications for session state changes
+
+Tool, permission, elicitation, command, user input, hook and host policy handlers run off the
+transport's reader thread, so they may call session RPCs. `session.on` subscribers run on that
+thread in event order and must not block on an RPC.
 
 ## Image Generation
 

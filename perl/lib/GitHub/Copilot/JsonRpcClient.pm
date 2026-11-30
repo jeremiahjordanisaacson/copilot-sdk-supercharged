@@ -379,12 +379,37 @@ sub _dispatch_incoming {
                 $self->_send_response($id, $result);
             }
         };
-        if ($@) {
-            $self->_send_error_response($id, -32603, "$@", undef);
+        if (my $err = $@) {
+            if (blessed($err) && $err->isa('GitHub::Copilot::JsonRpcClient::HandlerError')) {
+                # A handler that needs a specific JSON-RPC error code.
+                $self->_send_error_response($id, $err->code, $err->message, undef);
+            } else {
+                $self->_send_error_response($id, -32603, "$err", undef);
+            }
         }
         return;
     }
 }
+
+# --------------------------------------------------------------------------
+# GitHub::Copilot::JsonRpcClient::HandlerError - die with this from a request
+# handler to answer with a specific JSON-RPC error code (internal). Any other
+# error answers -32603 with the error text.
+# --------------------------------------------------------------------------
+package GitHub::Copilot::JsonRpcClient::HandlerError;
+
+use overload
+    '""'     => sub { $_[0]->{message} },
+    'bool'   => sub { 1 },
+    fallback => 1;
+
+sub new {
+    my ($class, %args) = @_;
+    return bless { code => $args{code} // -32603, message => $args{message} // 'Internal error' }, $class;
+}
+
+sub code    { return $_[0]->{code} }
+sub message { return $_[0]->{message} }
 
 # --------------------------------------------------------------------------
 # GitHub::Copilot::JsonRpcError - raised by request() for JSON-RPC error

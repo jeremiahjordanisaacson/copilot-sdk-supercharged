@@ -36,7 +36,7 @@ We are generally **not** looking for:
 - Refactors or architectural changes
 - Integrations with external tools or services
 - Additional documentation
-- **SDKs for other languages** — if you want to create a Copilot SDK for another language, we'd love to hear from you and may offer to link to your SDK from our repo. However we do not plan to add further language-specific SDKs to this repo in the short term, since we need to retain our maintenance capacity for moving forwards quickly with the existing language set. For other languages, please consider running your own external project.
+- **New language SDKs without prior discussion**: this repository already ships SDKs for 40 languages, and every one of them must keep full feature parity and pass CI against the real Copilot CLI. Open an issue to propose a new language before writing code.
 
 ## Prerequisites for Running and Testing Code
 
@@ -70,11 +70,11 @@ ones CI installs, or the minimum the SDK's manifest declares.
 | Haskell | GHC and cabal (CI uses GHC 9.6.6 and cabal 3.12.1.0) |
 | Clojure | A JDK and the [Clojure CLI](https://clojure.org/guides/install_clojure) |
 | Visual Basic | .NET 8 (the projects target `net8.0`; CI installs the .NET 8 SDK) |
-| Delphi | Free Pascal (CI installs `fp-compiler`) |
+| Delphi | Free Pascal 3.2 (CI installs the full `fpc` package), or Delphi |
 | Fortran | A Fortran compiler and [fpm](https://fpm.fortran-lang.org/) (CI uses fpm 0.10.1) |
-| MATLAB | MATLAB, or GNU Octave for the load check that CI runs |
+| MATLAB | MATLAB, or GNU Octave (CI runs the unit tests under Octave) |
 | Ada | GNAT |
-| Objective-C | Xcode (macOS) |
+| Objective-C | Xcode or the Swift toolchain on macOS (CI runs `swift test`) |
 | F# | .NET 8 (the projects target `net8.0`; CI installs the .NET 8 SDK) |
 | Groovy | JDK 17+ (CI uses Temurin 21) and a local Gradle install; there's no Gradle wrapper |
 | Julia | Julia 1.x |
@@ -190,8 +190,7 @@ Install the shared harness and CLI first (see above), and set `COPILOT_CLI_PATH`
 Each line runs from the repository root.
 
 ```bash
-# Java (there's no src/test, so `mvn test` only compiles; the end-to-end suite is the separate Maven
-# project in java/e2e, which CI doesn't run. The second command builds the release artifacts, as maven-publish.yml does)
+# Java (unit tests, then the release artifacts as maven-publish.yml builds them)
 cd java && mvn test -q && mvn -q -B package source:jar javadoc:jar -DskipTests -Dcheckstyle.skip=true
 
 # Rust
@@ -209,10 +208,10 @@ cd swift && swift test
 # Kotlin (local Gradle; there's no ./gradlew)
 cd kotlin && gradle test
 
-# C++ (ctest currently finds no registered tests, so the build is the check)
+# C++
 cd cpp && cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure
 
-# C (ctest currently finds no registered tests, so the build is the check)
+# C
 cd c && cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure
 
 # Dart
@@ -230,8 +229,8 @@ cd perl && cpanm --notest Type::Tiny Moo File::Which Test::Exception HTTP::Tiny 
 # Lua
 cd lua && luarocks install lua-cjson && luarocks install busted && busted
 
-# Shell/Bash (checks every file; CI's `bash -n lib/*.sh` checks only the first one)
-cd shell && bash -c 'for f in lib/*.sh; do bash -n "$f" || exit 1; done'
+# Shell/Bash (syntax-checks every file, then runs the unit tests; needs jq and node)
+cd shell && bash -c 'for f in lib/*.sh; do bash -n "$f" || exit 1; done' && bash tests/unit_test.sh
 
 # Elixir
 cd elixir && mix deps.get && mix test
@@ -239,20 +238,20 @@ cd elixir && mix deps.get && mix test
 # Haskell
 cd haskell && cabal update && cabal test
 
-# Clojure (CI currently reports 0 tests: the test runner looks in test/, and the suite is in e2e/)
+# Clojure
 cd clojure && clojure -X:test
 
-# Visual Basic (CI's plain `dotnet test` picks up the library project and runs no tests; this runs the test project)
+# Visual Basic (run the test project; a plain `dotnet test` picks up the library project)
 cd visualbasic && dotnet test tests/CopilotSDK.Supercharged.VB.Tests.vbproj
 
 # Fortran
 cd fortran && fpm test
 
-# MATLAB (a load check through GNU Octave; it doesn't run tests/TestClient.m)
-cd matlab && octave --eval "addpath(genpath('.')); disp('MATLAB SDK loaded successfully')"
+# MATLAB (the unit tests under GNU Octave; run_tests raises when any test fails)
+cd matlab && octave-cli --no-gui --quiet --eval "addpath(pwd); addpath(fullfile(pwd, 'tests')); run_tests"
 
-# Ada (CI only compiles the sources; the rest of the line builds and runs the unit tests)
-cd ada && gnatmake -c src/*.adb && cd tests && gnatmake test_client.adb -I../src -aI../src && ./test_client
+# Ada (strict compile of every source, then the unit tests)
+cd ada && mkdir -p obj && gnatmake -c -gnat2012 -D obj src/*.adb && cd tests && gnatmake test_client.adb -I../src -aI../src && ./test_client
 
 # F#
 cd fsharp && dotnet test tests/CopilotSDK.Supercharged.FSharp.Tests.fsproj
@@ -281,22 +280,41 @@ cd erlang && rebar3 ct
 # Crystal
 cd crystal && shards install --without-development --skip-postinstall && crystal spec
 
-# Tcl (runs tests/client_test.tcl; CI's step points at tests/run_tests.tcl, which doesn't exist)
-cd tcl && make test
+# Tcl (tests/client_test.tcl exits 1 when a test fails)
+cd tcl && tclsh tests/client_test.tcl
 
 # Solidity (builds the local Node SDK first, because the Solidity SDK depends on it)
 cd nodejs && npm install --ignore-scripts && npm run build && cd ../solidity && npm install --legacy-peer-deps && npm test
 
-# V (CI only attempts `v src/*.v`, which V rejects; this runs the unit tests)
+# V
 cd vlang && v test src/
+
+# Objective-C (macOS; the Swift package's targets are CopilotObjCSDK and CopilotObjCSDKTests)
+cd objc && swift test
+
+# COBOL (GnuCOBOL 3.x plus a C compiler: syntax-check every source, then build and run the unit tests)
+cd cobol && cobc -fsyntax-only -I src src/*.cob && cobc -fsyntax-only -I src examples/*.cob && cobc -fsyntax-only -I src -I tests tests/*.cob && make test
+
+# Delphi (Free Pascal 3.2 in Delphi mode; install the full fpc package, which includes fcl-process)
+cd delphi/tests && mkdir -p obj && fpc -Sd -Fu../src -FUobj -FEobj ProtocolTests.dpr && ./obj/ProtocolTests
 ```
 
-These SDKs have no working automated check yet. CI runs a step for each, but the step can't fail the
-build, and it currently fails:
+#### Protocol conformance against the real CLI
 
-- **COBOL**: `cobc -fsyntax-only src/*.cob` can't find the copybooks, and the sources don't compile with GnuCOBOL 3.2 even with `-I src`, so `make check` and `make test` fail too.
-- **Delphi**: the Free Pascal syntax check (`fpc -Sd -v0 src/*.pas`) fails, and the tests are a DUnitX unit (`tests/TestClient.pas`) with no runner project.
-- **Objective-C**: `xcodebuild test -scheme CopilotSDK` fails because the package has no `CopilotSDK` scheme (its targets are `CopilotObjCSDK` and `CopilotObjCSDKTests`).
+Unit tests use fake transports, so every SDK also has a conformance client in `<sdk>/conformance/` that
+CI runs against the real Copilot CLI through the replaying proxy. It proves that custom tools, permission
+prompts, tool progress and ask-user requests work end to end. See
+[`test/conformance/README.md`](test/conformance/README.md) for the client contract. From an SDK directory:
+
+```bash
+bash conformance/build.sh   # when the SDK has one; it builds the client once
+node ../test/conformance/run.mjs --scenario all -- bash conformance/client.sh
+```
+
+`COPILOT_CLI_PATH` must point at the CLI (CI uses `nodejs/node_modules/.bin/copilot`), and
+`test/harness` needs its dependencies (`npm install --ignore-scripts`). On Windows the runner starts
+`bash` from Git for Windows. A change that fixes or adds protocol handling in an SDK must keep its
+conformance run passing.
 
 Here are a few things you can do that will increase the likelihood of your pull request being accepted:
 

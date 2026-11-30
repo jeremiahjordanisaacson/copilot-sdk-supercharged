@@ -217,6 +217,81 @@ package body Copilot.Client is
       return (if Length (R) > 0 then "[" & To_String (R) & "]" else "");
    end Models_Json;
 
+   --  Tools_Json with "hasHandler":true added to every tool that has a
+   --  handler in Handlers (tools that already carry hasHandler are kept).
+   function Tools_With_Handlers
+     (Tools_Json : String;
+      Handlers   : Tool_Handler_List) return String
+   is
+      R : Unbounded_String;
+
+      function Has_Handler (Name : String) return Boolean is
+      begin
+         for Binding of Handlers loop
+            if To_String (Binding.Name) = Name
+              and then (Binding.Handler /= null
+                        or else Binding.Invocation_Handler /= null)
+            then
+               return True;
+            end if;
+         end loop;
+         return False;
+      end Has_Handler;
+
+      procedure Add (Tool : String) is
+         Body_Text : constant String :=
+           (if Tool'Length >= 2 then Tool (Tool'First + 1 .. Tool'Last - 1)
+            else "");
+      begin
+         if Length (R) > 0 then
+            Append (R, ",");
+         end if;
+         if Tool'Length >= 2
+           and then Tool (Tool'First) = '{'
+           and then Copilot.Wire.Member (Tool, "hasHandler")'Length = 0
+           and then Has_Handler (Copilot.Wire.String_Member (Tool, "name"))
+         then
+            Append (R, "{" & Body_Text
+                    & (if Trim (Body_Text, Ada.Strings.Both)'Length > 0
+                       then "," else "")
+                    & """hasHandler"":true}");
+         else
+            Append (R, Tool);
+         end if;
+      end Add;
+   begin
+      if Tools_Json'Length = 0 or else Handlers.Is_Empty then
+         return Tools_Json;
+      end if;
+      Copilot.Wire.For_Each_Element (Tools_Json, Add'Access);
+      return "[" & To_String (R) & "]";
+   end Tools_With_Handlers;
+
+   --  interaction.commands declared from Command_Handlers.
+   function Command_Declarations_Json (List : Command_Binding_List) return String is
+      R : Unbounded_String;
+   begin
+      for C of List loop
+         if Length (R) > 0 then
+            Append (R, ",");
+         end if;
+         Append (R, "{""name"":" & Copilot.Wire.Quote (To_String (C.Name))
+                    & ",""description"":"
+                    & Copilot.Wire.Quote (To_String (C.Description)) & "}");
+      end loop;
+      return (if Length (R) > 0 then "[" & To_String (R) & "]" else "");
+   end Command_Declarations_Json;
+
+   function Extension_Sources_Json (S : Extension_Sources_Config) return String
+   is
+      F : Unbounded_String;
+   begin
+      Add_Field (F, "user", Tri (S.User));
+      Add_Field (F, "project", Tri (S.Project));
+      Add_Field (F, "plugins", Tri (S.Plugins));
+      return Object (F);
+   end Extension_Sources_Json;
+
    --  Build the flat (v1-style) session payload body, without braces.
    --  Copilot.Wire.Group_Session_Params converts it into the SDK protocol 4
    --  grouped payload right before session.create / session.resume.
@@ -251,16 +326,35 @@ package body Copilot.Client is
       Add ("workspacePath", Text (Config.Workspace_Path));
       Add ("gitHubToken", Text (Config.Github_Token));
       Add ("sessionIdleTimeoutSeconds", Count (Config.Session_Idle_Timeout));
-      Add ("tools", To_String (Config.Tools_Json));
+      Add ("tools",
+           Tools_With_Handlers
+             (To_String (Config.Tools_Json), Config.Tool_Handlers));
       Add ("availableTools", To_String (Config.Available_Tools_Json));
       Add ("mcpServers", To_String (Config.Mcp_Servers_Json));
-      Add ("commands", To_String (Config.Commands_Json));
+      if Length (Config.Commands_Json) > 0 then
+         Add ("commands", To_String (Config.Commands_Json));
+      else
+         Add ("commands", Command_Declarations_Json (Config.Command_Handlers));
+      end if;
       Add ("instructionDirectories",
            To_String (Config.Instruction_Directories_Json));
       Add_Flag ("includeSubAgentStreamingEvents",
                 Config.Include_Sub_Agent_Streaming);
       Add_Flag ("enableConfigDiscovery", Config.Enable_Config_Discovery);
-      Add_Flag ("requestElicitation", Config.Elicitation_Handler_Set);
+      Add_Flag ("requestElicitation",
+                Config.Elicitation_Handler_Set
+                  or else Config.On_Elicitation_Request /= null);
+      --  permissions.request: the runtime only sends permission requests
+      --  (and allows custom tools) when a handler answers them.
+      Add_Flag ("requestPermission",
+                Config.On_Permission_Request /= null
+                  or else Config.On_Permission_Decision /= null);
+      Add_Flag ("requestExitPlanMode",
+                Config.On_Exit_Plan_Mode_Request /= null);
+      --  Root-level extension discovery options (v3.2.0).
+      Add ("extensionSources",
+           Extension_Sources_Json (Config.Extension_Sources));
+      Add ("extensionPaths", To_String (Config.Extension_Paths_Json));
 
       --  --- Upstream-sync session config passthroughs (camelCase wire keys) ---
       Add_Flag ("enableCitations", Config.Enable_Citations);
@@ -297,8 +391,6 @@ package body Copilot.Client is
       Add_Flag ("inProcess", Config.In_Process);
       Add_Flag ("experimentalMode", Config.Experimental_Mode);
       Add_Flag ("contentExclusion", Config.Content_Exclusion);
-      --  MCP OAuth host token handler: signal the runtime that a handler exists.
-      Add_Flag ("mcpAuthHandler", Config.On_Mcp_Auth_Request /= null);
 
       --  --- SDK protocol 4 / v3.0.0 options ---
       Add ("workingDirectory", Text (Config.Working_Directory));
@@ -368,15 +460,40 @@ package body Copilot.Client is
      (Session_Id : String;
       Config     : Session_Config) is
    begin
-      Copilot.Callbacks.Register_Session
-        (Session_Id        => Session_Id,
-         Shell_Auth        => Config.On_Shell_Authentication,
-         Store_Memory      => Config.On_Store_Memory,
-         On_Subagent_Start => Config.On_Subagent_Start,
-         On_Subagent_Stop  => Config.On_Subagent_Stop,
-         User_Input        => Config.On_User_Input_Request,
-         User_Input_Image  => Config.On_User_Input_Image_Request);
+      Copilot.Callbacks.Register_Session_Config (Session_Id, Config);
    end Register_Session_Callbacks;
+
+   --  Finish a created or resumed session: declare the host policy
+   --  pre-check when it was supplied, then register interest in
+   --  mcp.oauth_required when an MCP auth handler is set (the runtime only
+   --  delegates MCP OAuth to a registered consumer).  On failure the
+   --  session's callbacks and token provider registration are released and
+   --  the error propagates like any other session-creation error.
+   function Finish_Session
+     (New_Session : Copilot_Session;
+      Config      : Session_Config;
+      Reg_Id      : String) return Copilot_Session
+   is
+      Result : Copilot_Session := New_Session;
+   begin
+      Configure_Host_Policy_Pre_Check (Result, Config.Host_Policy_Pre_Check);
+      if Config.On_Mcp_Auth_Request /= null then
+         declare
+            Ignore : constant String :=
+              Register_Event_Interest (Result, "mcp.oauth_required");
+         begin
+            null;
+         end;
+      end if;
+      return Result;
+   exception
+      when others =>
+         Copilot.Callbacks.Unregister_Session (Session_Id (New_Session));
+         if Reg_Id'Length > 0 then
+            Copilot.Callbacks.Unregister_Token_Provider (Reg_Id);
+         end if;
+         raise;
+   end Finish_Session;
 
    --  Decode error.data.policyHelperFailure from a JSON-RPC error object.
    function Parse_Policy_Helper_Failure
@@ -682,8 +799,9 @@ package body Copilot.Client is
            Copilot.Wire.String_Member (Result, "workspacePath");
       begin
          Register_Session_Callbacks (Sid, Config);
-         return Create_Internal
-           (Self.Conn'Access, Sid, Ws, Token_Reg_Id => Reg_Id);
+         return Finish_Session
+           (Create_Internal (Self.Conn'Access, Sid, Ws, Token_Reg_Id => Reg_Id),
+            Config, Reg_Id);
       end;
    end Create_Session;
 
@@ -758,8 +876,10 @@ package body Copilot.Client is
            (if Sid'Length > 0 then Sid else To_String (Config.Session_Id));
       begin
          Register_Session_Callbacks (Final_Sid, Options);
-         return Create_Internal
-           (Self.Conn'Access, Final_Sid, Ws, Token_Reg_Id => Reg_Id);
+         return Finish_Session
+           (Create_Internal
+              (Self.Conn'Access, Final_Sid, Ws, Token_Reg_Id => Reg_Id),
+            Options, Reg_Id);
       end;
    end Resume_Session;
 
@@ -1045,5 +1165,65 @@ package body Copilot.Client is
    begin
       return Self.Last_Failure;
    end Last_Policy_Helper_Failure;
+
+   function List_Commands
+     (Self    : in out Copilot_Client;
+      Options : Command_Catalog_Options := (others => Unset))
+      return Slash_Command_List
+   is
+      Params   : Unbounded_String;
+      Commands : Slash_Command_List;
+
+      procedure Add (Value : String) is
+         function S (Key : String) return UString is
+           (To_Unbounded_String (Copilot.Wire.String_Member (Value, Key)));
+      begin
+         if Value'Length = 0 or else Value (Value'First) /= '{' then
+            return;
+         end if;
+         Commands.Append
+           (Slash_Command_Info'
+             (Name                         => S ("name"),
+             Description                  => S ("description"),
+             Kind                         => S ("kind"),
+             Allow_During_Agent_Execution =>
+               Copilot.Wire.Bool_Member (Value, "allowDuringAgentExecution"),
+             Display_Name                 => S ("displayName"),
+             Source                       => S ("source"),
+             Aliases_Json                 =>
+               To_Unbounded_String (Copilot.Wire.Member (Value, "aliases")),
+             Input_Json                   =>
+               To_Unbounded_String (Copilot.Wire.Member (Value, "input")),
+             Experimental                 =>
+               Copilot.Wire.Bool_Member (Value, "experimental"),
+             Schedulable                  =>
+               Copilot.Wire.Bool_Member (Value, "schedulable"),
+             Raw_Json                     => To_Unbounded_String (Value)));
+      end Add;
+   begin
+      Add_Field (Params, "includeUnavailable", Tri (Options.Include_Unavailable));
+      Add_Field (Params, "forgeAgentEnabled", Tri (Options.Forge_Agent_Enabled));
+      declare
+         Resp : constant String :=
+           Send_Request
+             (Self.Conn, "commands.list", "{" & To_String (Params) & "}");
+      begin
+         Copilot.Wire.For_Each_Element
+           (Copilot.Wire.Member
+              (Copilot.Wire.Member (Resp, "result"), "commands"),
+            Add'Access);
+      end;
+      return Commands;
+   end List_Commands;
+
+   function Get_Context_Board_Consolidation_Prompt
+     (Self : in out Copilot_Client) return String
+   is
+      Resp : constant String :=
+        Send_Request (Self.Conn, "contextBoard.getConsolidationPrompt", "{}");
+   begin
+      return Copilot.Wire.String_Member
+        (Copilot.Wire.Member (Resp, "result"), "prompt");
+   end Get_Context_Board_Consolidation_Prompt;
 
 end Copilot.Client;

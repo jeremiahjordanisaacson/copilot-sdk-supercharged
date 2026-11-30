@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Conformance client for test/conformance (see conformance/README.md). Not packaged. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>conformance-client</AssemblyName>
+    <RootNamespace></RootNamespace>
+    <IsPackable>false</IsPackable>
+    <OptionStrict>Off</OptionStrict>
+    <OptionExplicit>On</OptionExplicit>
+    <OptionInfer>On</OptionInfer>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CopilotSDK.Supercharged.VB.vbproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,21 @@
+# Conformance snapshot for the `permission-reject` scenario.
+# Verbatim copy of test/snapshots/tools/denies_custom_tool_when_permission_denied.yaml
+# (never edit the original; the conformance runner replays only files in this directory).
+# Only one model exchange is recorded: after the permission handler rejects the call, the
+# runtime ends the turn without asking the model again, so the turn's final assistant message is
+# the tool-call message itself, whose content is empty.
+models:
+  - claude-sonnet-4.5
+conversations:
+  - messages:
+      - role: system
+        content: ${system}
+      - role: user
+        content: "Use encrypt_string to encrypt this string: Hello"
+      - role: assistant
+        tool_calls:
+          - id: toolcall_0
+            type: function
+            function:
+              name: encrypt_string
+              arguments: '{"input":"Hello"}'

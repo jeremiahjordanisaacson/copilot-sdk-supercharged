@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(copilot_sdk_fortran
   VERSION 3.1.1
-  LANGUAGES Fortran
+  LANGUAGES Fortran C
 )
 
 # -------------------------------------------------------------------
@@ -27,11 +27,13 @@ endif()
 # SDK library
 # -------------------------------------------------------------------
 add_library(copilot_sdk_fortran
+  src/copilot_spawn.c
   src/copilot_version.f90
   src/copilot_json.f90
+  src/copilot_process.f90
+  src/copilot_jsonrpc.f90
   src/copilot_types.f90
   src/copilot_session_wire.f90
-  src/copilot_jsonrpc.f90
   src/copilot_session.f90
   src/copilot_tools.f90
   src/copilot_client.f90

@@ -18,7 +18,7 @@ def session = client.createSession(
     systemMessage: 'You are a Groovy expert. Always provide idiomatic Groovy code.',
     workingDirectory: System.getProperty('user.dir'),
     onPermissionRequest: { req, sessionId ->
-        new PermissionRequestResult('approved')
+        new PermissionRequestResult(PermissionResultKind.APPROVE_ONCE)
     }
 )
 ```
@@ -40,7 +40,7 @@ session.on { event ->
         case 'assistant.reasoning':
             println "[Thinking] ${reasoning}"
             break
-        case 'tool.call':
+        case 'tool.execution_start':
             println "Calling tool: ${toolName}"
             break
     }

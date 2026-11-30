@@ -58,6 +58,120 @@ $session->destroy();
 $client->stop();
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Custom tools, permission prompts, elicitations and slash commands reach the client as protocol 4 session events (`external_tool.requested`, `permission.requested`, `elicitation.requested`, `command.execute`); the SDK runs your handler and answers with the matching session RPC. Tool handlers receive the `GitHub::Copilot::Types::ToolInvocation` with `sessionId`, `toolCallId`, `toolName`, `arguments`, `requestId`, `traceparent` and `tracestate`. A handler that dies answers the call with the error message.
+
+### Tool progress (experimental)
+
+Call `$invocation->report_progress($message)` from a tool handler to show progress while it runs. The runtime turns each report into a `tool.execution_progress` session event (`data->{toolCallId}`, `data->{progressMessage}`). Reporting is best-effort: failures, including runtimes without `session.tools.reportProgress` (Copilot CLI 1.0.113 answers method-not-found), are ignored and never fail the tool, and calls made after the handler returned or the session was destroyed do nothing.
+
+```perl
+my $tool = define_tool(
+    name        => 'index_repository',
+    description => 'Index the repository',
+    parameters  => { type => 'object', properties => {} },
+    handler     => sub {
+        my ($args, $invocation) = @_;
+        $invocation->report_progress('scanning files');
+        my $count = index_files();
+        $invocation->report_progress("indexed $count files");
+        return "Indexed $count files";
+    },
+);
+
+$session->on(sub {
+    my ($event) = @_;
+    print 'progress: ' . $event->data->{progressMessage} . "\n" if $event->type eq 'tool.execution_progress';
+});
+```
+
+### MCP tool deferral
+
+`GitHub::Copilot::Types::MCPLocalServerConfig` and `MCPRemoteServerConfig` accept `defer_tools` (sent as `deferTools`): `'never'` keeps the server's tools in the model's initial tool list even when tool search is enabled, `'auto'` lets the runtime defer them behind tool search, and leaving it unset uses the runtime default. `GitHub::Copilot::Types::ToolDefer::NEVER` and `::AUTO` hold the values. Plain hashref server configs take the wire key `deferTools`.
+
+```perl
+mcp_servers => {
+    github => GitHub::Copilot::Types::MCPRemoteServerConfig->new(
+        type => 'http', url => 'https://api.githubcopilot.com/mcp/', defer_tools => 'never',
+    ),
+},
+```
+
+### Extension sources and host extension paths
+
+`SessionConfig` accepts `extension_sources` (a hashref with optional booleans `user`, `project` and `plugins`; only the keys you set are sent) to select extension discovery sources, for example `{ plugins => 0 }` excludes plugin extension processes, and `extension_paths` (an arrayref of standalone `extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host). `extension_paths` is sent whenever you supply it, including `[]`: on resume an empty arrayref removes previously supplied entries. Neither option enables extensions or grants trust; relative paths resolve against the session working directory; warm resumes cannot change source overrides; both require a supporting runtime.
+
+```perl
+my $session = $client->create_session(
+    GitHub::Copilot::Types::SessionConfig->new(
+        extension_sources => { plugins => 0 },
+        extension_paths   => ['tools/extension.mjs'],
+    ),
+);
+```
+
+### Host policy pre-check (experimental)
+
+`host_policy_pre_check` (a `GitHub::Copilot::Types::HostPolicyPreCheckOptions` or a hashref with `policy_revision` and `on_request`) lets the host settle eligible path, read and custom-tool permission requests before the Assisted Permissions judge runs. It is never sent in the session payload: after `session.create` / `session.resume` the SDK calls `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck`, `session.permissions.configure`. The callback receives a `GitHub::Copilot::Types::HostPolicyPreCheckRequest` (`request_id`, `permission_request`, `prompt_request`, `agent_mode`, `policy_revision`) and returns `'approve'` (the request proceeds) or `'defer'` (the normal Assisted Permissions flow handles it), or `{ decision => ..., policyRevision => ... }` (`GitHub::Copilot::Types::HostPolicyPreCheckDecision` holds the values; `policyRevision` defaults to `policy_revision`). It must decide without prompting or side effects. Re-supply the option on resume; unsupported and remote runtimes ignore it. `$session->get_permission_capabilities` and `$session->configure_permissions(\%params)` expose the two session RPCs directly.
+
+```perl
+host_policy_pre_check => {
+    policy_revision => 3,
+    on_request      => sub {
+        my ($request) = @_;
+        return $request->permission_request->{kind} eq 'read' ? 'approve' : 'defer';
+    },
+},
+```
+
+### Runtime command catalog (experimental)
+
+`$client->list_commands(include_unavailable => 1)` lists the runtime's built-in slash commands without a session (`commands.list`). By default commands that need session state, authentication or a synced session are omitted; `include_unavailable` also returns them with their argument grammar (`forge_agent_enabled` is the other optional flag). The result is `{ commands => [ { name, description, kind, allowDuringAgentExecution, aliases, input, ... } ] }`. This server-scoped catalog is separate from a session's command list.
+
+### Context board consolidation prompt (experimental)
+
+`$client->get_context_board_consolidation_prompt` returns `{ prompt => ... }`, the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`). Older runtimes answer method-not-found, raised as a `GitHub::Copilot::JsonRpcError`.
+
+### Event `occurredAt`
+
+`GitHub::Copilot::Types::SessionEvent` exposes `occurred_at` (the envelope's `occurredAt`, ISO 8601) next to `id`, `timestamp`, `parent_id`, `agent_id` and `ephemeral`. For copies of events recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was recorded and `occurred_at` is when the event originally happened; it is `undef` otherwise.
+
+### Slash commands, elicitation and MCP OAuth
+
+```perl
+my $session = $client->create_session(
+    GitHub::Copilot::Types::SessionConfig->new(
+        # Declared in interaction.commands; a command.execute event runs the handler
+        commands => [
+            GitHub::Copilot::Types::CommandDefinition->new(
+                name        => 'deploy',
+                description => 'Deploy the current project',
+                handler     => sub {
+                    my ($ctx) = @_;   # CommandContext: session_id, command, command_name, args
+                    deploy($ctx->args);
+                },
+            ),
+        ],
+        # Declares requestElicitation; answers elicitation.requested events
+        on_elicitation_request => sub {
+            my ($ctx) = @_;   # ElicitationContext: message, requested_schema, mode, request_id, ...
+            return GitHub::Copilot::Types::ElicitationResult->new(
+                action  => 'accept',            # 'accept', 'decline' or 'cancel'
+                content => { environment => 'staging' },
+            );
+        },
+        # Answers mcp.oauth_required events with an access token (or { kind => 'cancelled' })
+        on_mcp_auth_request => sub {
+            my ($request, $ctx) = @_;           # serverName, serverUrl, reason, ...
+            return { accessToken => fetch_token($request->{serverUrl}), expiresIn => 3600 };
+        },
+    ),
+);
+```
+
+A command handler that dies answers with its error, and a command without a handler answers `Unknown command: <name>`. An elicitation handler that dies answers `cancel`; an MCP OAuth handler that dies answers `cancelled`.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call server-scoped RPCs that require **Copilot CLI 1.0.116 or newer**; older CLIs answer with a JSON-RPC method-not-found error, raised as a `GitHub::Copilot::JsonRpcError` like any other RPC error.
@@ -313,8 +427,8 @@ my $session = $client->create_session(
         system_message    => { mode => 'append', content => 'Be concise.' },
         available_tools   => ['read_file', 'write_file', 'get_weather'],
         on_permission_request => sub {
-            my ($request, $ctx) = @_;
-            return { kind => 'approved' };
+            my ($request, $ctx) = @_;   # permission request hashref; $ctx->{session_id}, $ctx->{request_id}
+            return { kind => 'approve-once' };
         },
         on_user_input_request => sub {
             my ($request, $ctx) = @_;
@@ -334,6 +448,21 @@ my $session = $client->create_session(
     ),
 );
 ```
+
+### Permission results
+
+The permission handler receives the request hashref (`kind` such as `custom-tool`, `read`, `write`, `shell`, `url` or `mcp`, plus kind-specific fields) and a context hashref with `session_id`, `request_id` and, when the runtime sends them, `prompt_request`, `agent_mode`, `permission_mode`, `owner_session_id`, `assisted_approval_assessment` and `program_tool_call_id`. Return a hashref (or a `GitHub::Copilot::Types::PermissionRequestResult`) whose `kind` is one of the protocol 4 decisions, or just the kind string (`GitHub::Copilot::Types::PermissionDecisionKind` holds the values):
+
+| `kind` | Meaning |
+|--------|---------|
+| `approve-once` | Approve this request |
+| `approve-for-session` | Approve and remember for the session (optional `approval`) |
+| `approve-for-location` | Approve and persist for the project location (`approval`, `locationKey`) |
+| `reject` | Reject (optional `feedback` string) |
+| `user-not-available` | No user can answer |
+| `no-result` | Leave the request unanswered (another client answers it) |
+
+The legacy values stay accepted as aliases: `approved` (and `approve` / `allow`) is sent as `approve-once`, and every denied kind (`denied-interactively-by-user`, `denied-by-rules`, `denied-no-approval-rule-and-could-not-request-from-user`, `deny`) is sent as `reject` with its `feedback`. A handler that dies answers `user-not-available`. Requests already resolved by a permission hook are not passed to the handler.
 
 ## Defining Tools
 
@@ -356,7 +485,7 @@ my $tool = define_tool(
     handler => sub {
         my ($args, $invocation) = @_;
         # $args->{pattern} contains the search pattern
-        # $invocation->sessionId, ->toolCallId, ->toolName available
+        # $invocation->sessionId, ->toolCallId, ->toolName, ->requestId available
         my @results = search($args->{pattern});
         return join("\n", @results);
     },
@@ -366,13 +495,15 @@ my $tool = define_tool(
 Tool handlers receive:
 
 1. `$args` - Parsed arguments hashref
-2. `$invocation` - A `GitHub::Copilot::Types::ToolInvocation` object
+2. `$invocation` - A `GitHub::Copilot::Types::ToolInvocation` object (with `report_progress`, see [Tool progress](#tool-progress-experimental))
 
 Handlers can return:
 - A plain string (wrapped as success)
 - A hashref (JSON-encoded as success)
 - A `GitHub::Copilot::Types::ToolResultObject` (passed through)
 - `undef` (treated as failure)
+
+A handler that dies answers the tool call with the error message. Tools are declared with `hasHandler`, so the runtime sends their calls to this client as `external_tool.requested` events.
 
 ## Event Handling
 
@@ -588,16 +719,18 @@ Key JSON-RPC methods:
 - `models.list` - List available models
 
 Server-initiated requests handled by the SDK:
-- `tool.call` - Execute a custom tool
-- `permission.request` - Request permission for an operation
 - `userInput.request` - Request user input (ask_user)
+- `exitPlanMode.request` - Exit plan mode
 - `hooks.invoke` - Invoke a session hook
+- `gitHubToken.getToken` - GitHub token provider
+- `hostPolicy.preCheck` - Host policy pre-check (experimental)
 - `shellAuthentication.request` / `shellAuthentication.cancel` - Shell credential prompts
 - `memoryStore.store` - Store a memory through `store_memory`
 - `network.resolveProxy` / `network.authenticateNegotiate` / `network.authenticateBasic` - Network callbacks
+- `sessionFs.*` - Session filesystem provider
 
 Server-initiated notifications:
-- `session.event` - Session events (assistant.message, session.idle, etc.)
+- `session.event` - Session events (assistant.message, session.idle, etc.). Custom tool calls, permission prompts, elicitations, slash commands and MCP OAuth requests arrive as the broadcast events `external_tool.requested`, `permission.requested`, `elicitation.requested`, `command.execute` and `mcp.oauth_required`; the SDK answers them with `session.tools.handlePendingToolCall`, `session.permissions.handlePendingPermissionRequest`, `session.ui.handlePendingElicitation`, `session.commands.handlePendingCommand` and `session.mcp.oauth.handlePendingRequest`.
 
 ## Examples
 

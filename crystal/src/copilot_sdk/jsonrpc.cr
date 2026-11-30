@@ -35,6 +35,16 @@ module CopilotSDK
     end
   end
 
+  # Raised by a server-to-client request handler to answer the request with a
+  # specific JSON-RPC error code (other exceptions answer with -32603).
+  class JsonRpcHandlerError < Exception
+    getter code : Int32
+
+    def initialize(message : String, @code : Int32)
+      super(message)
+    end
+  end
+
   # A pending request waiting for its response.
   private record PendingRequest,
     channel : Channel(JSON::Any | Exception)
@@ -240,13 +250,14 @@ module CopilotSDK
                        end
                      end
                    rescue ex
+                     code = ex.is_a?(JsonRpcHandlerError) ? ex.code : -32603
                      JSON.build do |json|
                        json.object do
                          json.field "jsonrpc", "2.0"
                          json.field "id", id
                          json.field "error" do
                            json.object do
-                             json.field "code", -32603
+                             json.field "code", code
                              json.field "message", ex.message || "Internal error"
                            end
                          end

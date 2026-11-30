@@ -238,11 +238,40 @@ val result = session.sendAndWaitStructured("Name one JVM language and rate it fr
 println("${result["language"]?.jsonPrimitive?.contentOrNull}: ${result["rating"]?.jsonPrimitive?.intOrNull}")
 ```
 
+## Slash Commands and Elicitation
+
+Slash commands arrive as `command.execute` events and elicitation prompts as `elicitation.requested`
+events; the SDK runs your handlers and answers the runtime (an unknown command is answered with
+`Unknown command: <name>`, and a failing elicitation handler with `cancel`):
+
+```kotlin
+val session = client.createSession(SessionConfig(
+    commands = listOf(
+        CommandDefinition("deploy", "Deploy the current branch") { context ->
+            println("Deploying with args '${context.args}'")   // throw to report a failure
+        }
+    ),
+    onElicitationRequest = { context ->
+        println("Form request: ${context.message}")
+        ElicitationResult(action = "accept", content = mapOf("environment" to "staging"))
+    },
+    onPermissionRequest = approveAll,
+))
+```
+
+## Session Idle Timeout
+
+The client passes the timeout to the CLI it spawns (`--session-idle-timeout`); it applies to every
+session of that CLI:
+
+```kotlin
+val idleClient = CopilotClient(CopilotClientOptions(sessionIdleTimeoutSeconds = 600))
+```
+
 ## Features Without a Recipe
 
 These options exist in the API, but the SDK doesn't act on them yet, so a recipe wouldn't work as
 written:
 
-- Session idle timeout (`CopilotClientOptions.sessionIdleTimeoutSeconds`, `SessionConfig.idleTimeout`): the SDK accepts the values but doesn't pass them to the CLI.
-- Slash commands (`SessionConfig.commands`) and elicitation (`SessionConfig.onElicitationRequest`): the SDK declares them to the runtime, but it doesn't run command handlers, and it calls the elicitation handler only for the legacy `elicitation.request` callback, not for the `elicitation.requested` events that protocol 4 runtimes send.
+- Per-session idle timeout (`SessionConfig.idleTimeout`): the runtime has no per-session idle timeout, so the SDK doesn't send it. Use `CopilotClientOptions.sessionIdleTimeoutSeconds`.
 - Custom session filesystem providers (`SessionFsProvider`): with `CopilotClientOptions.sessionFs` set, the SDK answers the runtime's `sessionFs.*` requests from the local disk itself; there's no way to plug in your own provider.

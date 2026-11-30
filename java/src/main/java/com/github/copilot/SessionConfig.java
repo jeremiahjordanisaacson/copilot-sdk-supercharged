@@ -44,9 +44,13 @@ public class SessionConfig {
     private ElicitationHandler onElicitationRequest;
     /** Per-session auth token. When set, overrides the client-level token for this session only. Alias for gitHubToken. */
     private String authToken;
-    /** Additional HTTP headers sent with each model request. */
+    /**
+     * Default HTTP headers for this session's model requests: sent with every message
+     * ({@code session.send}) and merged under {@link MessageOptions#requestHeaders(Map)}, whose
+     * values win. Protocol 4 has no session-level header option.
+     */
     private Map<String, String> requestHeaders;
-    /** Response format for image generation ("text", "image", "json_object"). */
+    /** Legacy session-level response format; ignored (see {@link #responseFormat(String)}). */
     private String responseFormat;
     /** Custom instruction directory paths. */
     private List<String> instructionDirectories;
@@ -58,7 +62,7 @@ public class SessionConfig {
     private SessionLimitsConfig sessionLimits;
     /** Opt-in persistent session memory configuration. */
     private MemoryConfiguration memory;
-    /** OTLP telemetry export protocol ("grpc" or "http/protobuf"). */
+    /** Legacy session-level OTLP export protocol; ignored (see {@link #otlpProtocol(String)}). */
     private String otlpProtocol;
     /** Stream model responses over a WebSocket transport when true. */
     private Boolean enableWebSocketResponses;
@@ -138,6 +142,14 @@ public class SessionConfig {
     private Boolean continuePendingWork;
     /** Initial permission mode ({@code "manual"}, {@code "assisted"}, {@code "allow-all"}). */
     private String permissionMode;
+    /** Handler for exit-plan-mode requests ({@code exitPlanMode.request}). */
+    private ExitPlanModeHandler onExitPlanModeRequest;
+    /** Extension discovery sources (root-level {@code extensionSources}). */
+    private ExtensionSources extensionSources;
+    /** Standalone extension modules trusted by the host (root-level {@code extensionPaths}). */
+    private List<String> extensionPaths;
+    /** Client-side host policy pre-check (never sent in the create/resume payload). */
+    private HostPolicyPreCheckOptions hostPolicyPreCheck;
 
     public SessionConfig() {}
 
@@ -169,12 +181,33 @@ public class SessionConfig {
     public SessionConfig onElicitationRequest(ElicitationHandler handler) { this.onElicitationRequest = handler; return this; }
     public SessionConfig authToken(String token) { this.authToken = token; return this; }
     public SessionConfig requestHeaders(Map<String, String> headers) { this.requestHeaders = headers; return this; }
+
+    /**
+     * Legacy session-level response format. Protocol 4 has no session-level response format, so
+     * this value is not sent; use {@link MessageOptions#responseSchema(Map)} for structured output
+     * and {@link #imageGeneration(ImageGenerationConfig)} for images.
+     *
+     * @param format ignored
+     * @return this configuration
+     * @deprecated not sent to the runtime; see above
+     */
+    @Deprecated
     public SessionConfig responseFormat(String format) { this.responseFormat = format; return this; }
     public SessionConfig instructionDirectories(List<String> dirs) { this.instructionDirectories = dirs; return this; }
     public SessionConfig enableCitations(boolean enable) { this.enableCitations = enable; return this; }
     public SessionConfig excludedBuiltinAgents(List<String> agents) { this.excludedBuiltinAgents = agents; return this; }
     public SessionConfig sessionLimits(SessionLimitsConfig limits) { this.sessionLimits = limits; return this; }
     public SessionConfig memory(MemoryConfiguration memory) { this.memory = memory; return this; }
+    /**
+     * Legacy session-level OTLP export protocol. The runtime reads the OTLP protocol from its
+     * process environment, so this value is not sent; use
+     * {@link CopilotClientOptions#otlpProtocol(String)} instead.
+     *
+     * @param protocol ignored
+     * @return this configuration
+     * @deprecated not sent to the runtime; use {@link CopilotClientOptions#otlpProtocol(String)}
+     */
+    @Deprecated
     public SessionConfig otlpProtocol(String protocol) { this.otlpProtocol = protocol; return this; }
     public SessionConfig enableWebSocketResponses(boolean enable) { this.enableWebSocketResponses = enable; return this; }
     public SessionConfig expAssignments(Map<String, Object> assignments) { this.expAssignments = assignments; return this; }
@@ -216,6 +249,52 @@ public class SessionConfig {
     public SessionConfig continuePendingWork(boolean continuePending) { this.continuePendingWork = continuePending; return this; }
     public SessionConfig permissionMode(String mode) { this.permissionMode = mode; return this; }
 
+    /**
+     * Sets the handler for exit-plan-mode requests; without one the runtime's request is
+     * approved automatically.
+     *
+     * @param handler the handler
+     * @return this configuration
+     */
+    public SessionConfig onExitPlanModeRequest(ExitPlanModeHandler handler) { this.onExitPlanModeRequest = handler; return this; }
+
+    /**
+     * Selects extension discovery sources (sent as the root-level {@code extensionSources}; only
+     * the sources that are set). For example {@code new ExtensionSources().plugins(false)}
+     * excludes plugin extension processes. This neither enables extensions nor grants trust; warm
+     * resumes cannot change source overrides; requires a supporting runtime.
+     *
+     * @param sources the sources, or null to leave the runtime default
+     * @return this configuration
+     */
+    public SessionConfig extensionSources(ExtensionSources sources) { this.extensionSources = sources; return this; }
+
+    /**
+     * Supplies standalone {@code extension.mjs}, {@code extension.cjs} or {@code extension.js}
+     * modules trusted by the host (sent as the root-level {@code extensionPaths} whenever supplied,
+     * including an empty list, which on resume removes previously supplied entries). Relative paths
+     * resolve against the session working directory. This neither enables extensions nor grants
+     * trust; requires a supporting runtime.
+     *
+     * @param paths the module paths, or null to omit the key
+     * @return this configuration
+     */
+    public SessionConfig extensionPaths(List<String> paths) { this.extensionPaths = paths; return this; }
+
+    /**
+     * Sets the client-side host policy pre-check (experimental). The callback must decide without
+     * prompting or side effects: {@code "approve"} lets the request proceed and {@code "defer"}
+     * hands it to the normal Assisted Permissions flow. It is never sent in the create/resume
+     * payload; after the session opens the client calls {@code session.permissions.getCapabilities}
+     * and, when the runtime reports {@code hostPolicyPreCheck: true}, declares it with
+     * {@code session.permissions.configure}. Re-supply it on resume; unsupported and remote
+     * runtimes ignore it.
+     *
+     * @param options the pre-check (policy revision from 0 through 2^53 - 1, and the handler)
+     * @return this configuration
+     */
+    public SessionConfig hostPolicyPreCheck(HostPolicyPreCheckOptions options) { this.hostPolicyPreCheck = options; return this; }
+
     // Getters
     public String getSessionId() { return sessionId; }
     public String getModel() { return model; }
@@ -244,12 +323,26 @@ public class SessionConfig {
     public ElicitationHandler getOnElicitationRequest() { return onElicitationRequest; }
     public String getAuthToken() { return authToken; }
     public Map<String, String> getRequestHeaders() { return requestHeaders; }
+    /**
+     * Returns the legacy session-level response format.
+     *
+     * @return the value set with {@link #responseFormat(String)}
+     * @deprecated not sent to the runtime
+     */
+    @Deprecated
     public String getResponseFormat() { return responseFormat; }
     public List<String> getInstructionDirectories() { return instructionDirectories; }
     public Boolean getEnableCitations() { return enableCitations; }
     public List<String> getExcludedBuiltinAgents() { return excludedBuiltinAgents; }
     public SessionLimitsConfig getSessionLimits() { return sessionLimits; }
     public MemoryConfiguration getMemory() { return memory; }
+    /**
+     * Returns the legacy session-level OTLP export protocol.
+     *
+     * @return the value set with {@link #otlpProtocol(String)}
+     * @deprecated not sent to the runtime; use {@link CopilotClientOptions#otlpProtocol(String)}
+     */
+    @Deprecated
     public String getOtlpProtocol() { return otlpProtocol; }
     public Boolean getEnableWebSocketResponses() { return enableWebSocketResponses; }
     public Map<String, Object> getExpAssignments() { return expAssignments; }
@@ -290,4 +383,8 @@ public class SessionConfig {
     public Boolean getSuppressResumeEvent() { return suppressResumeEvent; }
     public Boolean getContinuePendingWork() { return continuePendingWork; }
     public String getPermissionMode() { return permissionMode; }
+    public ExitPlanModeHandler getOnExitPlanModeRequest() { return onExitPlanModeRequest; }
+    public ExtensionSources getExtensionSources() { return extensionSources; }
+    public List<String> getExtensionPaths() { return extensionPaths; }
+    public HostPolicyPreCheckOptions getHostPolicyPreCheck() { return hostPolicyPreCheck; }
 }

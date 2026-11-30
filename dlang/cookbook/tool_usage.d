@@ -7,7 +7,7 @@ module cookbook.tool_usage;
 import copilot;
 import copilot.tools;
 import std.stdio : writeln, writefln;
-import std.json : JSONValue, parseJSON;
+import std.json : JSONType, JSONValue, parseJSON;
 import std.conv : to;
 import std.datetime : Clock;
 
@@ -51,13 +51,17 @@ void main()
         },
     );
 
-    // Create a session with both tools registered.
+    // Create a session with both tools registered. Custom tools ask for
+    // permission first, so register a permission handler.
     auto cfg = SessionConfig.init;
     cfg.systemMessage = "You have access to a calculator and clock. Use them when asked.";
+    cfg.onPermissionRequest = (PermissionRequest request, PermissionInvocation invocation) =>
+        PermissionResult.approveOnce();
 
     auto session = client.createSession(cfg, [calculator, timeTool]);
 
-    // Listen for responses.
+    // Listen for responses. The SDK answers tool calls itself; the
+    // `externalToolRequested` event is only observed here.
     session.addEventListener((SessionEvent ev) {
         if (ev.type == SessionEventType.assistantMessage)
         {
@@ -65,10 +69,10 @@ void main()
             if (!c.isNull)
                 writeln("Assistant: ", c.get);
         }
-        else if (ev.type == SessionEventType.toolCall)
+        else if (ev.type == SessionEventType.externalToolRequested)
         {
-            auto name = ev.stringField("name");
-            writeln("[tool called: ", name.isNull ? "?" : name.get, "]");
+            auto name = ev.data()["toolName"];
+            writeln("[tool called: ", name.type == JSONType.string ? name.str : "?", "]");
         }
     });
 

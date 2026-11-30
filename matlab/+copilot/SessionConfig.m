@@ -45,10 +45,19 @@ classdef SessionConfig
         % Include sub-agent streaming events.
         IncludeSubAgentStreamingEvents (1,1) logical = false
 
-        % MCP server configurations (struct or containers.Map).
+        % MCP server configurations: struct (or containers.Map) of server name
+        % -> wire config struct (type, command, args, tools, url, headers, ...).
+        % A DeferTools (or deferTools) member, 'auto' or 'never'
+        % (copilot.Types.McpDeferTools*), is sent as deferTools: 'never' keeps
+        % the server's tools in the model's initial tool list even when tool
+        % search is enabled, 'auto' lets the runtime defer them behind tool
+        % search; unset uses the runtime default.
         McpServers
 
-        % Slash commands (cell array of structs with Name and Description).
+        % Slash commands: cell array of structs with Name, Description and
+        % Handler.  The handler is called with a context struct (SessionId,
+        % Command, CommandName, Args) when the command runs (command.execute);
+        % an error it raises is reported to the runtime.
         Commands (1,:) cell = {}
 
         % Response format: 'text', 'image', or 'json_object'.
@@ -57,7 +66,12 @@ classdef SessionConfig
         % Image generation options (struct with Size, Quality, Style).
         ImageOptions
 
-        % Handler for elicitation requests (function handle or empty).
+        % Elicitation handler (function handle).  Called with a context struct
+        % (SessionId, RequestId, Message, RequestedSchema, Mode,
+        % ElicitationSource, Url, Meta) for elicitation.requested; return a
+        % struct with action ('accept', 'decline' or 'cancel') and optional
+        % content, or the action char.  A failing handler cancels.  Setting
+        % it sends interaction.requestElicitation = true.
         ElicitationHandler
 
         % Directories containing instruction files (cell array of char).
@@ -86,7 +100,11 @@ classdef SessionConfig
         % Experiment assignment overrides (containers.Map) (wire: expAssignments).
         ExpAssignments
 
-        % Handler for MCP OAuth token requests (function handle or empty).
+        % MCP OAuth handler (function handle).  Called with the
+        % mcp.oauth_required event data (requestId, serverName, ...); return
+        % an access token char, a struct with accessToken (and optional
+        % tokenType, expiresIn, refreshToken), struct('kind', 'runtimeRefresh')
+        % when the request allows it, or [] to cancel.
         OnMcpAuthRequest
 
         % BYOK bearer-token provider (function handle or empty).
@@ -236,6 +254,48 @@ classdef SessionConfig
 
         % Resume only: rebuild a damaged session from its transcript.
         AllowTranscriptRecovery (1,1) logical = false
+
+        % Permission handler (function handle).  Called with the permission
+        % request struct (kind, toolName, ...) and, when it declares a second
+        % input, an invocation struct (SessionId, RequestId, and PromptRequest,
+        % PermissionMode, ... when sent).  Return a decision kind char
+        % ('approve-once', 'approve-for-session', 'approve-for-location',
+        % 'reject', 'user-not-available', 'no-result' to leave the request
+        % unanswered), a struct with kind (and optional feedback), or a
+        % logical.  Legacy values are aliases: 'approved' maps to
+        % 'approve-once' and 'denied-*' to 'reject'.  Setting it sends
+        % permissions.request = true; without it the runtime denies
+        % operations that need approval, including custom tools.
+        OnPermissionRequest
+
+        % Exit-plan-mode handler (function handle).  Called with the
+        % exitPlanMode.request struct; return a struct with approved (and
+        % optional selectedAction / feedback) or a logical.  Setting it sends
+        % interaction.requestExitPlanMode = true.
+        ExitPlanModeHandler
+
+        % Extension discovery sources (wire: extensionSources): struct with
+        % optional logical User, Project and Plugins (for example
+        % struct('Plugins', false) excludes plugin extension processes).  Only
+        % the members you set are sent.  Requires a supporting runtime.
+        ExtensionSources = []
+
+        % Standalone extension.mjs / extension.cjs / extension.js modules
+        % trusted by the host (cell of char) (wire: extensionPaths).  Relative
+        % paths resolve against the session working directory.  Sent whenever
+        % set, including an empty cell {} (on resume it removes earlier
+        % entries); [] leaves it unset.
+        ExtensionPaths = []
+
+        % Experimental host policy pre-check: struct('PolicyRevision', <integer>,
+        % 'OnRequest', @(request) ...).  The callback receives a struct
+        % (SessionId, RequestId, PermissionRequest, PromptRequest, AgentMode,
+        % PolicyRevision) and returns 'approve' or 'defer' (or a struct with
+        % decision and optional policyRevision) without prompting or side
+        % effects.  Never sent in the payload: after create/resume the client
+        % enables it with session.permissions.configure when
+        % session.permissions.getCapabilities reports support.
+        HostPolicyPreCheck = []
     end
 
     methods
@@ -320,6 +380,11 @@ classdef SessionConfig
             p.addParameter('DisableResume',            obj.DisableResume);
             p.addParameter('ContinuePendingWork',      obj.ContinuePendingWork);
             p.addParameter('AllowTranscriptRecovery',  obj.AllowTranscriptRecovery);
+            p.addParameter('OnPermissionRequest',      []);
+            p.addParameter('ExitPlanModeHandler',      []);
+            p.addParameter('ExtensionSources',         []);
+            p.addParameter('ExtensionPaths',           []);
+            p.addParameter('HostPolicyPreCheck',       []);
             p.parse(varargin{:});
 
             obj.Model              = p.Results.Model;
@@ -396,6 +461,11 @@ classdef SessionConfig
             obj.DisableResume            = p.Results.DisableResume;
             obj.ContinuePendingWork      = p.Results.ContinuePendingWork;
             obj.AllowTranscriptRecovery  = p.Results.AllowTranscriptRecovery;
+            obj.OnPermissionRequest      = p.Results.OnPermissionRequest;
+            obj.ExitPlanModeHandler      = p.Results.ExitPlanModeHandler;
+            obj.ExtensionSources         = p.Results.ExtensionSources;
+            obj.ExtensionPaths           = p.Results.ExtensionPaths;
+            obj.HostPolicyPreCheck       = p.Results.HostPolicyPreCheck;
         end
 
         function s = toStruct(obj)
@@ -592,10 +662,106 @@ classdef SessionConfig
             if ~isempty(obj.StoreMemory)
                 s.hasMemoryStore = true;
             end
+
+            % --- SDK protocol 4 event-path handlers and v3.2 options ---
+            if ~isempty(obj.OnPermissionRequest)
+                s.requestPermission = true;  % permissions.request
+            end
+            if ~isempty(obj.ElicitationHandler)
+                s.requestElicitation = true;
+            end
+            if ~isempty(obj.ExitPlanModeHandler)
+                s.requestExitPlanMode = true;
+            end
+            if ~isempty(obj.Commands)
+                commands = cell(1, numel(obj.Commands));
+                for i = 1:numel(obj.Commands)
+                    command = obj.Commands{i};
+                    commands{i} = struct( ...
+                        'name', char(copilot.SessionConfig.member(command, 'Name', 'name', '')), ...
+                        'description', char(copilot.SessionConfig.member(command, ...
+                            'Description', 'description', '')));
+                end
+                s.commands = commands;
+            end
+            servers = copilot.SessionConfig.mcpServersToWire(obj.McpServers);
+            if ~isempty(servers)
+                s.mcpServers = servers;
+            end
+            sources = copilot.SessionConfig.extensionSourcesToWire(obj.ExtensionSources);
+            if ~isempty(sources)
+                s.extensionSources = sources;
+            end
+            if iscell(obj.ExtensionPaths)
+                s.extensionPaths = obj.ExtensionPaths;  % sent even when empty
+            elseif ischar(obj.ExtensionPaths) || isstring(obj.ExtensionPaths)
+                s.extensionPaths = cellstr(obj.ExtensionPaths);
+            end
         end
     end
 
     methods (Static, Access = private)
+        function value = member(source, name, wireName, default)
+            %member  Field NAME (or WIRENAME) of a struct, otherwise DEFAULT.
+            value = default;
+            if isstruct(source) && isscalar(source)
+                if isfield(source, name)
+                    value = source.(name);
+                elseif isfield(source, wireName)
+                    value = source.(wireName);
+                end
+            end
+        end
+
+        function servers = mcpServersToWire(value)
+            %mcpServersToWire  Server map with DeferTools sent as deferTools.
+            servers = [];
+            if isa(value, 'containers.Map')
+                if value.Count == 0
+                    return;
+                end
+                names = value.keys();
+                entries = value.values();
+            elseif isstruct(value) && isscalar(value) && ~isempty(fieldnames(value))
+                names = fieldnames(value);
+                entries = struct2cell(value);
+            else
+                return;
+            end
+            servers = containers.Map('KeyType', 'char', 'ValueType', 'any');
+            for i = 1:numel(names)
+                entry = entries{i};
+                if isobject(entry) && ismethod(entry, 'toStruct')
+                    entry = entry.toStruct();
+                end
+                if isstruct(entry) && isfield(entry, 'DeferTools')
+                    if ~isempty(entry.DeferTools) && ~isfield(entry, 'deferTools')
+                        entry.deferTools = char(entry.DeferTools);
+                    end
+                    entry = rmfield(entry, 'DeferTools');
+                end
+                servers(names{i}) = entry;
+            end
+        end
+
+        function sources = extensionSourcesToWire(value)
+            %extensionSourcesToWire  extensionSources with only the set members.
+            sources = [];
+            if ~(isstruct(value) && isscalar(value))
+                return;
+            end
+            names = {'User', 'user'; 'Project', 'project'; 'Plugins', 'plugins'};
+            wire = struct();
+            for i = 1:size(names, 1)
+                member = copilot.SessionConfig.member(value, names{i, 1}, names{i, 2}, []);
+                if ~isempty(member)
+                    wire.(names{i, 2}) = logical(member);
+                end
+            end
+            if ~isempty(fieldnames(wire))
+                sources = wire;
+            end
+        end
         function value = wireValue(value)
             %wireValue  Serialize SDK option objects that define toStruct().
             if isobject(value) && ismethod(value, 'toStruct')

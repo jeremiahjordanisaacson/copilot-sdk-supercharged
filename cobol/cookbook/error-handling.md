@@ -49,8 +49,7 @@ Your COBOL application needs to handle CLI process failures, network errors, and
            MOVE "Do something risky" TO WS-SEND-MESSAGE
            MOVE 30000 TO WS-SEND-TIMEOUT-MS
 
-           CALL "COPILOT-SESSION" USING WS-SEND-OPTIONS
-               WS-SEND-RESULT WS-RETURN-CODE
+           PERFORM SEND-MESSAGE THRU SEND-MESSAGE-EXIT
 
            EVALUATE TRUE
                WHEN RESULT-HAS-ERROR

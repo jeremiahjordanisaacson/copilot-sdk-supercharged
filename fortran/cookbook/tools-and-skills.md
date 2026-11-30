@@ -35,6 +35,8 @@ program tool_example
   ! Attach to session config
   allocate(config%tools(1))
   config%tools(1) = time_tool
+  ! The runtime asks for permission before it runs a custom tool
+  config%on_permission_request => approve_tools
 
   call copilot_client_create(client)
   call client%create_session(config, session, ios)
@@ -54,12 +56,24 @@ contains
     type(tool_result) :: res
     character(len=8) :: time_str
 
+    call invocation%report_progress('reading the clock')   ! optional, best-effort
     call date_and_time(time=time_str)
     res = tool_success(time_str(1:2) // ':' // time_str(3:4) // ':' // time_str(5:6))
   end function
 
+  function approve_tools(request) result(answer)
+    type(permission_request), intent(in) :: request
+    type(permission_result) :: answer
+
+    answer%kind = PERMISSION_KIND_REJECT
+    if (request%kind == 'custom-tool') answer%kind = PERMISSION_KIND_APPROVE_ONCE
+  end function
+
 end program
 ```
+
+The CLI calls the tool through an `external_tool.requested` session event, which the session
+answers with `session.tools.handlePendingToolCall` while `send_and_wait` waits.
 
 ## Defining a Tool with Parameters
 

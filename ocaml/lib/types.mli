@@ -555,6 +555,121 @@ type permissions_extension_approvals_revoke_result = { pear_revoked : bool }
 val permissions_extension_approvals_revoke_result_of_yojson :
   Yojson.Safe.t -> permissions_extension_approvals_revoke_result
 
+(** {1 Permission Types} *)
+
+type permission_decision =
+  | Approved  (** Sent as the protocol 4 kind ["approve-once"]. *)
+  | DeniedByUser  (** Sent as ["reject"]. *)
+  | DeniedByPolicy  (** Sent as ["reject"]. *)
+
+val permission_decision_to_string : permission_decision -> string
+(** The protocol 4 decision kind sent for a decision: ["approve-once"] for
+    [Approved] and ["reject"] for both denials. *)
+
+type permission_result = {
+  decision : permission_decision;
+  rules : Yojson.Safe.t option;  (** Legacy; not sent with protocol 4 answers. *)
+}
+
+val permission_result_to_yojson : permission_result -> Yojson.Safe.t
+
+(** Serialize a permission reply together with an opaque decision context,
+    emitted under the JSON key "decisionContext". *)
+val permission_result_to_yojson_with_context :
+  permission_result -> Yojson.Safe.t option -> Yojson.Safe.t
+
+type permission_request_handler = Yojson.Safe.t -> string -> permission_result Lwt.t
+(** [handler permission_request session_id] decides the [permissionRequest]
+    object of a [permission.requested] event (it has a [kind], for example
+    ["custom-tool"], ["read"], ["write"], ["shell"], ["url"] or ["mcp"]). *)
+
+(** {1 v3.2.0 Feature Types} *)
+
+type extension_sources = {
+  es_user : bool option;
+  es_project : bool option;
+  es_plugins : bool option;
+}
+(** Extension discovery sources (the root-level [extensionSources]); only the
+    members that are set are sent. *)
+
+val make_extension_sources : ?user:bool -> ?project:bool -> ?plugins:bool -> unit -> extension_sources
+val extension_sources_to_yojson : extension_sources -> Yojson.Safe.t
+
+type elicitation_context = {
+  ec_session_id : string;
+  ec_request_id : string;
+  ec_message : string;
+  ec_requested_schema : Yojson.Safe.t option;
+  ec_mode : string option;
+  ec_elicitation_source : string option;
+  ec_url : string option;
+}
+(** An [elicitation.requested] event, passed to an {!elicitation_handler}. *)
+
+type elicitation_result = {
+  er_action : string;  (** ["accept"], ["decline"] or ["cancel"]. *)
+  er_content : Yojson.Safe.t option;  (** The form values for ["accept"]. *)
+}
+
+val make_elicitation_result : ?content:Yojson.Safe.t -> string -> elicitation_result
+val elicitation_result_to_yojson : elicitation_result -> Yojson.Safe.t
+
+type elicitation_handler = elicitation_context -> elicitation_result Lwt.t
+
+type command_context = {
+  cc_session_id : string;
+  cc_command : string;  (** The full command text, for example ["/deploy prod"]. *)
+  cc_command_name : string;
+  cc_args : string;
+}
+(** A [command.execute] event for a slash command declared in
+    [session_config.commands]. *)
+
+type command_handler = command_context -> unit Lwt.t
+(** Runs a slash command; raising reports the error to the runtime. *)
+
+type host_policy_pre_check_request = {
+  hpr_session_id : string;
+  hpr_request_id : string;
+  hpr_permission_request : Yojson.Safe.t;
+  hpr_prompt_request : Yojson.Safe.t;
+  hpr_agent_mode : string option;
+  hpr_policy_revision : int;
+}
+(** A [hostPolicy.preCheck] request (experimental). [hpr_permission_request]
+    and [hpr_prompt_request] have the shapes of the [permission.requested]
+    event's [permissionRequest] and [promptRequest]. *)
+
+val host_policy_pre_check_request_of_yojson : Yojson.Safe.t -> host_policy_pre_check_request option
+
+type host_policy_decision =
+  | Host_policy_approve  (** The request proceeds. *)
+  | Host_policy_defer  (** The normal Assisted Permissions flow decides. *)
+
+type host_policy_pre_check_result = {
+  hpd_decision : host_policy_decision;
+  hpd_policy_revision : int;
+}
+
+val host_policy_pre_check_result_to_yojson : host_policy_pre_check_result -> Yojson.Safe.t
+
+type host_policy_pre_check = {
+  hp_policy_revision : int;  (** 0 to 2^53-1. *)
+  hp_on_request : host_policy_pre_check_request -> host_policy_pre_check_result Lwt.t;
+      (** Decides without prompting or side effects. *)
+}
+(** Experimental host policy pre-check ([session_config.host_policy_pre_check]). *)
+
+type permissions_capabilities = {
+  pc_assisted_approval : bool;
+  pc_bypass_permissions : bool;
+  pc_host_policy_pre_check : bool option;
+}
+(** Result of [session.permissions.getCapabilities]. *)
+
+val permissions_capabilities_of_yojson : Yojson.Safe.t -> permissions_capabilities
+
 type session_config = {
   model : string option;
   system_prompt : string option;
@@ -623,6 +738,21 @@ type session_config = {
   on_shell_authentication_request : shell_authentication_handler option;
   on_store_memory : store_memory_handler option;
   on_user_input_request : user_input_handler option;
+  on_permission_request : permission_request_handler option;
+      (** Answers [permission.requested] events; setting it sends
+          [permissions.request: true], without which the runtime denies
+          custom tools. *)
+  elicitation_handler : elicitation_handler option;
+      (** Answers [elicitation.requested] events; setting it sends
+          [requestElicitation]. *)
+  extension_sources : extension_sources option;
+      (** Root-level [extensionSources]; omitted when [None]. *)
+  extension_paths : string list option;
+      (** Root-level [extensionPaths]; sent whenever [Some], even empty. *)
+  mcp_defer_tools : (string * tool_defer) list;
+      (** [deferTools] for servers in [mcp_servers], by server name. *)
+  host_policy_pre_check : host_policy_pre_check option;
+      (** Experimental; never sent in the create or resume payload. *)
 }
 
 val default_session_config : unit -> session_config
@@ -664,26 +794,12 @@ type session_event = {
 
 val session_event_of_yojson : Yojson.Safe.t -> (session_event, string) result
 
-(** {1 Permission Types} *)
-
-type permission_decision =
-  | Approved
-  | DeniedByUser
-  | DeniedByPolicy
-
-val permission_decision_to_string : permission_decision -> string
-
-type permission_result = {
-  decision : permission_decision;
-  rules : Yojson.Safe.t option;
-}
-
-val permission_result_to_yojson : permission_result -> Yojson.Safe.t
-
-(** Serialize a permission reply together with an opaque decision context,
-    emitted under the JSON key "decisionContext". *)
-val permission_result_to_yojson_with_context :
-  permission_result -> Yojson.Safe.t option -> Yojson.Safe.t
+val session_event_occurred_at : session_event -> string option
+(** [session_event_occurred_at event] is the envelope's [occurredAt] (ISO
+    8601) of an event the SDK parsed, when the runtime sent one. For copies
+    recorded later, such as a sub-agent's event forwarded to its parent,
+    [timestamp] is when the copy was recorded and this is when the event
+    happened. [None] for events without it, including events built in code. *)
 
 (** {1 Exit Plan Mode} *)
 

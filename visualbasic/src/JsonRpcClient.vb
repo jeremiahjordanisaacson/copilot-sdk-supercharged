@@ -9,7 +9,8 @@ Imports System.Threading
 Namespace GitHub.Copilot.SDK
 
     ''' <summary>
-    ''' JSON-RPC 2.0 client that communicates over stdin/stdout streams.
+    ''' JSON-RPC 2.0 client that communicates over streams with Content-Length (LSP-style) framing,
+    ''' the framing the Copilot CLI uses on stdio and TCP.
     ''' </summary>
     Public Class JsonRpcClient
         Implements IDisposable
@@ -19,12 +20,15 @@ Namespace GitHub.Copilot.SDK
         Private ReadOnly _requestHandlers As New ConcurrentDictionary(Of String, Func(Of JsonElement, Task(Of Object)))
         Private ReadOnly _inputStream As Stream
         Private ReadOnly _outputStream As Stream
-        Private ReadOnly _reader As StreamReader
-        Private ReadOnly _writer As StreamWriter
         Private ReadOnly _writeLock As New SemaphoreSlim(1, 1)
+        ' Content-Length counts bytes, so frames are read from the raw stream, not through a text reader.
+        Private ReadOnly _readBuffer(8191) As Byte
+        Private _readPos As Integer = 0
+        Private _readLen As Integer = 0
         Private _nextId As Integer = 0
         Private _readTask As Task
         Private _disposed As Boolean = False
+        Private _closed As Boolean = False
         Private _cts As New CancellationTokenSource()
 
         ''' <summary>
@@ -35,10 +39,6 @@ Namespace GitHub.Copilot.SDK
         Public Sub New(inputStream As Stream, outputStream As Stream)
             _inputStream = inputStream
             _outputStream = outputStream
-            _reader = New StreamReader(inputStream, Encoding.UTF8)
-            _writer = New StreamWriter(outputStream, New UTF8Encoding(False)) With {
-                .AutoFlush = True
-            }
         End Sub
 
         ''' <summary>
@@ -63,6 +63,7 @@ Namespace GitHub.Copilot.SDK
             _pendingRequests.TryAdd(id, tcs)
 
             Try
+                If _closed Then Throw New IOException("The JSON-RPC connection was closed.")
                 Dim request = New Dictionary(Of String, Object) From {
                     {"jsonrpc", "2.0"},
                     {"id", id},
@@ -134,23 +135,81 @@ Namespace GitHub.Copilot.SDK
         ' ----- internal helpers -----
 
         Private Async Function WriteMessageAsync(json As String) As Task
+            Dim body = Encoding.UTF8.GetBytes(json)
+            Dim header = Encoding.ASCII.GetBytes($"Content-Length: {body.Length}" & vbCrLf & vbCrLf)
             Await _writeLock.WaitAsync()
             Try
-                Await _writer.WriteLineAsync(json)
+                Await _outputStream.WriteAsync(header, 0, header.Length)
+                Await _outputStream.WriteAsync(body, 0, body.Length)
+                Await _outputStream.FlushAsync()
             Finally
                 _writeLock.Release()
             End Try
         End Function
 
+        Private Async Function ReadByteAsync(ct As CancellationToken) As Task(Of Integer)
+            If _readPos < _readLen Then
+                Dim b = _readBuffer(_readPos)
+                _readPos += 1
+                Return b
+            End If
+            Dim n = Await _inputStream.ReadAsync(_readBuffer, 0, _readBuffer.Length, ct)
+            If n <= 0 Then Return -1
+            _readPos = 1
+            _readLen = n
+            Return _readBuffer(0)
+        End Function
+
+        ''' <summary>Reads one ASCII header line (CRLF or LF terminated); Nothing at end of stream.</summary>
+        Private Async Function ReadHeaderLineAsync(ct As CancellationToken) As Task(Of String)
+            Dim bytes As New List(Of Byte)
+            Do
+                Dim b = Await ReadByteAsync(ct)
+                If b < 0 Then
+                    If bytes.Count = 0 Then Return Nothing
+                    Exit Do
+                End If
+                If b = 10 Then Exit Do
+                bytes.Add(CByte(b))
+            Loop
+            Dim count = If(bytes.Count > 0 AndAlso bytes(bytes.Count - 1) = 13, bytes.Count - 1, bytes.Count)
+            Return Encoding.ASCII.GetString(bytes.ToArray(), 0, count)
+        End Function
+
+        ''' <summary>Reads the next framed message body; Nothing at end of stream.</summary>
+        Private Async Function ReadMessageAsync(ct As CancellationToken) As Task(Of String)
+            Dim contentLength = -1
+            Do
+                Dim line = Await ReadHeaderLineAsync(ct)
+                If line Is Nothing Then Return Nothing
+                If line.Length = 0 Then
+                    If contentLength >= 0 Then Exit Do
+                ElseIf line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) Then
+                    contentLength = Integer.Parse(line.Substring("Content-Length:".Length).Trim())
+                End If
+            Loop
+            Dim body(contentLength - 1) As Byte
+            Dim filled = Math.Min(_readLen - _readPos, contentLength)
+            If filled > 0 Then
+                Buffer.BlockCopy(_readBuffer, _readPos, body, 0, filled)
+                _readPos += filled
+            End If
+            While filled < contentLength
+                Dim n = Await _inputStream.ReadAsync(body, filled, contentLength - filled, ct)
+                If n <= 0 Then Throw New IOException("Unexpected end of stream")
+                filled += n
+            End While
+            Return Encoding.UTF8.GetString(body)
+        End Function
+
         Private Async Function ReadLoopAsync(ct As CancellationToken) As Task
             Try
                 While Not ct.IsCancellationRequested
-                    Dim line = Await _reader.ReadLineAsync()
-                    If line Is Nothing Then Exit While ' stream closed
-                    If String.IsNullOrWhiteSpace(line) Then Continue While
+                    Dim message = Await ReadMessageAsync(ct)
+                    If message Is Nothing Then Exit While ' stream closed
 
                     Try
-                        Dim doc = JsonDocument.Parse(line)
+                        Dim doc = JsonDocument.Parse(message)
                         Dim root = doc.RootElement
 
                         If root.TryGetProperty("method", Nothing) AndAlso root.TryGetProperty("id", Nothing) Then
@@ -160,16 +219,30 @@ Namespace GitHub.Copilot.SDK
                         Else
                             HandleNotification(root)
                         End If
-                    Catch ex As JsonException
-                        ' Skip malformed lines
+                    Catch ex As Exception
+                        ' One malformed message must not stop the loop.
                     End Try
                 End While
             Catch ex As OperationCanceledException
                 ' Normal shutdown
             Catch ex As IOException
                 ' Stream closed
+            Catch ex As ObjectDisposedException
+                ' Stream closed
             End Try
+            FailPendingRequests()
         End Function
+
+        ''' <summary>Fails every request still waiting for a response (the connection is gone).</summary>
+        Private Sub FailPendingRequests()
+            _closed = True
+            For Each id In _pendingRequests.Keys.ToArray()
+                Dim tcs As TaskCompletionSource(Of JsonElement) = Nothing
+                If _pendingRequests.TryRemove(id, tcs) Then
+                    tcs.TrySetException(New IOException("The JSON-RPC connection was closed."))
+                End If
+            Next
+        End Sub
 
         Private Sub HandleRequest(root As JsonElement)
             Dim idProp As JsonElement = root.GetProperty("id").Clone()
@@ -201,7 +274,9 @@ Namespace GitHub.Copilot.SDK
                          If failure Is Nothing Then
                              Await SendResultResponseAsync(idProp, result)
                          Else
-                             Await SendErrorResponseAsync(idProp, -32603, failure.Message)
+                             Dim requestError = TryCast(failure, RpcRequestException)
+                             Dim code = If(requestError IsNot Nothing, requestError.Code, -32603)
+                             Await SendErrorResponseAsync(idProp, code, failure.Message)
                          End If
                      End Function)
         End Sub
@@ -311,13 +386,20 @@ Namespace GitHub.Copilot.SDK
             _cts.Cancel()
 
             ' Complete any pending requests
+            _closed = True
             For Each kvp In _pendingRequests
                 kvp.Value.TrySetCanceled()
             Next
             _pendingRequests.Clear()
 
-            _reader.Dispose()
-            _writer.Dispose()
+            Try
+                _inputStream.Dispose()
+            Catch
+            End Try
+            Try
+                _outputStream.Dispose()
+            Catch
+            End Try
         End Sub
 
         ' ----- Subscription helper -----
@@ -370,6 +452,20 @@ Namespace GitHub.Copilot.SDK
                 Return Global.GitHub.Copilot.SDK.PolicyHelperFailure.FromJson(failure)
             End Get
         End Property
+    End Class
+
+    ''' <summary>
+    ''' Raised by a server-to-client request handler to answer with a specific JSON-RPC error code.
+    ''' </summary>
+    Friend Class RpcRequestException
+        Inherits Exception
+
+        Public Sub New(code As Integer, message As String)
+            MyBase.New(message)
+            Me.Code = code
+        End Sub
+
+        Public ReadOnly Property Code As Integer
     End Class
 
 End Namespace

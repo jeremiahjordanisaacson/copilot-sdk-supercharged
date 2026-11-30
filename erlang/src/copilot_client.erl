@@ -45,17 +45,22 @@
     extension_approvals_list/2,
     extension_approvals_revoke/3,
     extension_approvals_revoke/4,
+    list_commands/1,
+    list_commands/2,
+    get_context_board_consolidation_prompt/1,
     state/1
 ]).
 
 %% Internal: session payload construction, SDK protocol 4 translation, the
-%% client-level request handlers and the CLI launch (exported for unit tests).
+%% client-level request handlers, the host policy pre-check configuration and
+%% the CLI launch (exported for unit tests).
 -export([
     build_session_params/3,
     group_session_params/2,
     apply_mode_defaults/2,
     client_request_handlers/4,
     put_session_callbacks/3,
+    configure_host_policy/3,
     cli_launch/2
 ]).
 
@@ -90,10 +95,12 @@
     %% Client mode: coding_agent (default) or empty
     mode          :: coding_agent | empty,
     %% Per-session callbacks answered by client-level request handlers
-    %% (tool.call, hooks.invoke, shellAuthentication.*, memoryStore.store,
-    %% userInput.request, exitPlanMode.request): {SessionId, #{tools, hooks,
-    %% on_shell_authentication_request, store_memory, on_user_input_request,
-    %% on_exit_plan_mode_request}}
+    %% (hooks.invoke, shellAuthentication.*, memoryStore.store,
+    %% userInput.request, exitPlanMode.request, hostPolicy.preCheck):
+    %% {SessionId, #{hooks, on_shell_authentication_request, store_memory,
+    %% on_user_input_request, on_exit_plan_mode_request,
+    %% host_policy_pre_check}}. Tool calls, permissions, elicitation and
+    %% commands arrive as session events (see copilot_session).
     session_callbacks :: ets:tid(),
     %% Pending shell authentication prompts: {{SessionId, RequestId}, Waiter, Ref}
     shell_auth_requests :: ets:tid()
@@ -253,6 +260,31 @@ extension_approvals_revoke(Pid, ExtensionName, InstallationKey, Opts) ->
     gen_server:call(Pid, {extension_approvals_revoke, ExtensionName, InstallationKey, Opts},
                     ?DEFAULT_TIMEOUT).
 
+%% @doc List the runtime's slash command catalog (`commands.list`,
+%% experimental; server scoped, unlike the session's own commands).
+-spec list_commands(pid()) -> {ok, map()} | {error, term()}.
+list_commands(Pid) ->
+    list_commands(Pid, #{}).
+
+%% @doc Like list_commands/1. `Opts` may set `include_unavailable => true`
+%% (also list commands unavailable before a session exists) and
+%% `forge_agent_enabled => true` (show Forge chronicle choices; metadata
+%% only); unset options are not sent. Returns {ok, #{<<"commands">> =>
+%% [SlashCommandInfo]}}, each with <<"name">>, <<"description">>, <<"kind">>
+%% (<<"runtime">>, skill backed or client owned) and
+%% <<"allowDuringAgentExecution">>, plus optional members such as
+%% <<"aliases">>, <<"input">> and <<"experimental">>.
+-spec list_commands(pid(), map()) -> {ok, map()} | {error, term()}.
+list_commands(Pid, Opts) when is_map(Opts) ->
+    gen_server:call(Pid, {list_commands, Opts}, ?DEFAULT_TIMEOUT).
+
+%% @doc Get the runtime-owned instructions for an agent that consolidates a
+%% session context board (`contextBoard.getConsolidationPrompt`,
+%% experimental). Returns {ok, #{<<"prompt">> => Prompt}}.
+-spec get_context_board_consolidation_prompt(pid()) -> {ok, map()} | {error, term()}.
+get_context_board_consolidation_prompt(Pid) ->
+    gen_server:call(Pid, get_context_board_consolidation_prompt, ?DEFAULT_TIMEOUT).
+
 -spec state(pid()) -> disconnected | connecting | connected | error.
 state(Pid) ->
     gen_server:call(Pid, get_state).
@@ -347,18 +379,29 @@ handle_call({create_session, Config}, _From, #state{rpc = Rpc} = State)
             case copilot_jsonrpc:request(Rpc, <<"session.create">>, RpcParams) of
                 {ok, #{<<"sessionId">> := SessionId} = Result} ->
                     WorkspacePath = maps:get(<<"workspacePath">>, Result, <<>>),
+                    %% Registered before the host policy configuration, so a
+                    %% pre-check raised meanwhile is routed to this session.
                     register_session_callbacks(SessionId, Config, State),
-                    {ok, SessionPid} = copilot_session:start_link(SessionId, Rpc, WorkspacePath, Config),
-                    MonRef = monitor(process, SessionPid),
-                    NewSessions = maps:put(SessionId, SessionPid, State#state.sessions),
-                    NewMonitors = maps:put(MonRef, SessionId, State#state.session_monitors),
-                    copilot_session:set_ready(SessionPid),
-                    assign_github_token_provider(RegId, SessionId, State),
-                    {reply, {ok, SessionPid}, State#state{
-                        sessions = NewSessions,
-                        session_monitors = NewMonitors,
-                        token_registrations = track_registration(RegId, SessionPid, State)
-                    }};
+                    case configure_host_policy(Rpc, SessionId, Config) of
+                        ok ->
+                            register_mcp_auth_interest(Rpc, SessionId, Config),
+                            {ok, SessionPid} = copilot_session:start_link(SessionId, Rpc,
+                                                                          WorkspacePath, Config),
+                            MonRef = monitor(process, SessionPid),
+                            NewSessions = maps:put(SessionId, SessionPid, State#state.sessions),
+                            NewMonitors = maps:put(MonRef, SessionId, State#state.session_monitors),
+                            copilot_session:set_ready(SessionPid),
+                            assign_github_token_provider(RegId, SessionId, State),
+                            {reply, {ok, SessionPid}, State#state{
+                                sessions = NewSessions,
+                                session_monitors = NewMonitors,
+                                token_registrations = track_registration(RegId, SessionPid, State)
+                            }};
+                        {error, _} = Err ->
+                            unregister_session_callbacks(SessionId, State),
+                            unregister_github_token_provider(RegId, State),
+                            {reply, Err, State}
+                    end;
                 {error, _} = Err ->
                     %% A refusing managed-settings policy helper is available through
                     %% copilot_types:policy_helper_failure(Err).
@@ -383,17 +426,25 @@ handle_call({resume_session, SessionId, Config}, _From, #state{rpc = Rpc} = Stat
             register_session_callbacks(SessionId, Config, State),
             case copilot_jsonrpc:request(Rpc, <<"session.resume">>, ResumeParams) of
                 {ok, Result} ->
-                    WorkspacePath = maps:get(<<"workspacePath">>, Result, <<>>),
-                    {ok, SessionPid} = copilot_session:start_link(SessionId, Rpc, WorkspacePath, Config),
-                    MonRef = monitor(process, SessionPid),
-                    NewSessions = maps:put(SessionId, SessionPid, State#state.sessions),
-                    NewMonitors = maps:put(MonRef, SessionId, State#state.session_monitors),
-                    copilot_session:set_ready(SessionPid),
-                    {reply, {ok, SessionPid}, State#state{
-                        sessions = NewSessions,
-                        session_monitors = NewMonitors,
-                        token_registrations = track_registration(RegId, SessionPid, State)
-                    }};
+                    case configure_host_policy(Rpc, SessionId, Config) of
+                        ok ->
+                            WorkspacePath = maps:get(<<"workspacePath">>, Result, <<>>),
+                            {ok, SessionPid} = copilot_session:start_link(SessionId, Rpc,
+                                                                          WorkspacePath, Config),
+                            MonRef = monitor(process, SessionPid),
+                            NewSessions = maps:put(SessionId, SessionPid, State#state.sessions),
+                            NewMonitors = maps:put(MonRef, SessionId, State#state.session_monitors),
+                            copilot_session:set_ready(SessionPid),
+                            {reply, {ok, SessionPid}, State#state{
+                                sessions = NewSessions,
+                                session_monitors = NewMonitors,
+                                token_registrations = track_registration(RegId, SessionPid, State)
+                            }};
+                        {error, _} = Err ->
+                            unregister_session_callbacks(SessionId, State),
+                            unregister_github_token_provider(RegId, State),
+                            {reply, Err, State}
+                    end;
                 {error, _} = Err ->
                     unregister_session_callbacks(SessionId, State),
                     unregister_github_token_provider(RegId, State),
@@ -500,6 +551,14 @@ handle_call({extension_approvals_revoke, ExtensionName, InstallationKey, Opts}, 
                                      <<"installationKey">> => InstallationKey}),
     Result = copilot_jsonrpc:request(Rpc, <<"permissions.extensionApprovals.revoke">>, Params),
     {reply, decode_reply(Result, fun copilot_types:extension_approvals_revoke_result/1), State};
+
+handle_call({list_commands, Opts}, _From, #state{rpc = Rpc} = State) when Rpc =/= undefined ->
+    Params = command_catalog_params(Opts),
+    {reply, copilot_jsonrpc:request(Rpc, <<"commands.list">>, Params), State};
+
+handle_call(get_context_board_consolidation_prompt, _From, #state{rpc = Rpc} = State)
+  when Rpc =/= undefined ->
+    {reply, copilot_jsonrpc:request(Rpc, <<"contextBoard.getConsolidationPrompt">>, #{}), State};
 
 handle_call(get_state, _From, #state{conn_state = ConnState} = State) ->
     {reply, ConnState, State};
@@ -829,7 +888,11 @@ build_session_params(Mode, Config, _State) ->
         %% defaultProvider); default_provider => null clears it on resume.
         {providers, <<"providers">>},
         {models, <<"models">>},
-        {default_provider, <<"defaultProvider">>}
+        {default_provider, <<"defaultProvider">>},
+        %% v3.2.0 root-level extension discovery options; extension_paths is
+        %% sent also when [] (on resume [] removes previously supplied paths).
+        {extension_sources, <<"extensionSources">>},
+        {extension_paths, <<"extensionPaths">>}
     ] ++ mode_fields(Mode),
     ParamsFolded = lists:foldl(fun({Key, JsonKey}, Acc) ->
         case maps:get(Key, Config, undefined) of
@@ -846,14 +909,21 @@ build_session_params(Mode, Config, _State) ->
         {<<"imageGeneration">>,   fun copilot_types:image_generation/1},
         {<<"autopilot">>,         fun copilot_types:autopilot_options/1},
         {<<"providers">>,         fun copilot_types:named_provider_config/1},
-        {<<"models">>,            fun copilot_types:provider_model_config/1}
+        {<<"models">>,            fun copilot_types:provider_model_config/1},
+        {<<"mcpServers">>,        fun copilot_types:mcp_servers/1},
+        {<<"extensionSources">>,  fun copilot_types:extension_sources/1}
     ],
-    ParamsWire = lists:foldl(fun({JsonKey, Convert}, Acc) ->
+    ParamsConverted = lists:foldl(fun({JsonKey, Convert}, Acc) ->
         case maps:find(JsonKey, Acc) of
             {ok, Value} -> Acc#{JsonKey => Convert(Value)};
             error       -> Acc
         end
     end, ParamsFolded, Converters),
+    %% Extension sources without any set key are not sent.
+    ParamsWire = case maps:find(<<"extensionSources">>, ParamsConverted) of
+        {ok, Sources} when map_size(Sources) =:= 0 -> maps:remove(<<"extensionSources">>, ParamsConverted);
+        _                                          -> ParamsConverted
+    end,
     %% CAPI provider options: auto routing tier, WebSocket Responses transport
     %% and the CAPI catalog switch (`capi => #{enabled => false}`), grouped as
     %% github.capi.
@@ -889,8 +959,9 @@ build_session_params(Mode, Config, _State) ->
         undefined -> Params3;
         _         -> Params3#{<<"mcpAuthHandler">> => true}
     end,
-    %% Tool declarations (tools.definitions); handlers stay client-side and are
-    %% invoked through tool.call.
+    %% Tool declarations (tools.definitions, with hasHandler); handlers stay
+    %% client-side and run when the runtime broadcasts external_tool.requested
+    %% (see copilot_session).
     Params5 = case maps:get(tools, Config, undefined) of
         Tools when is_list(Tools), Tools =/= [] ->
             Params4#{<<"tools">> => [copilot_types:tool_definition(T) || T <- Tools, is_map(T)]};
@@ -1277,23 +1348,26 @@ register_client_handlers(RpcPid, #state{github_token_providers = Tab,
 %% @doc The client-level request handlers as [{Method, Handler}]. Per-session
 %% requests are routed by their `sessionId` through the session callbacks
 %% table (see put_session_callbacks/3), so a request for one session never
-%% runs another session's callback.
+%% runs another session's callback. Tool calls, permission prompts,
+%% elicitations and commands are not requests in SDK protocol 4: they arrive
+%% as session events (see copilot_session).
 -spec client_request_handlers(ets:tid(), ets:tid(), ets:tid(), map()) -> [{binary(), fun()}].
 client_request_handlers(TokenProviders, Callbacks, Pending, Options) ->
     [
         {<<"gitHubToken.getToken">>,         github_token_handler(TokenProviders)},
-        {<<"tool.call">>,                    tool_call_handler(Callbacks)},
         {<<"hooks.invoke">>,                 hooks_invoke_handler(Callbacks)},
         {<<"shellAuthentication.request">>,  shell_authentication_handler(Callbacks, Pending)},
         {<<"shellAuthentication.cancel">>,   shell_authentication_cancel_handler(Pending)},
         {<<"memoryStore.store">>,            memory_store_handler(Callbacks)},
         {<<"userInput.request">>,            user_input_handler(Callbacks)},
-        {<<"exitPlanMode.request">>,         exit_plan_mode_handler(Callbacks)}
+        {<<"exitPlanMode.request">>,         exit_plan_mode_handler(Callbacks)},
+        {<<"hostPolicy.preCheck">>,          host_policy_pre_check_handler(Callbacks)}
     ] ++ network_handlers(network_options(Options)).
 
 %% ---------------------------------------------------------------------------
-%% Per-session callbacks (tool.call, hooks.invoke, shellAuthentication.*,
-%% memoryStore.store, userInput.request, exitPlanMode.request)
+%% Per-session callbacks (hooks.invoke, shellAuthentication.*,
+%% memoryStore.store, userInput.request, exitPlanMode.request,
+%% hostPolicy.preCheck)
 %% ---------------------------------------------------------------------------
 
 %% The request handlers run outside the client process, so the per-session
@@ -1311,12 +1385,12 @@ put_session_callbacks(Tab, SessionId, Config) ->
         _                -> #{}
     end,
     Callbacks = #{
-        tools                           => tool_handlers(maps:get(tools, Config, [])),
         hooks                           => Hooks,
         on_shell_authentication_request => maps:get(on_shell_authentication_request, Config, undefined),
         store_memory                    => maps:get(store_memory, Config, undefined),
         on_user_input_request           => maps:get(on_user_input_request, Config, undefined),
-        on_exit_plan_mode_request       => maps:get(on_exit_plan_mode_request, Config, undefined)
+        on_exit_plan_mode_request       => maps:get(on_exit_plan_mode_request, Config, undefined),
+        host_policy_pre_check           => maps:get(host_policy_pre_check, Config, undefined)
     },
     true = ets:insert(Tab, {SessionId, Callbacks}),
     ok.
@@ -1331,52 +1405,73 @@ session_callback(Tab, SessionId, Key, Default) ->
         []                       -> Default
     end.
 
-tool_handlers(Tools) when is_list(Tools) ->
-    lists:foldl(fun
-        (Tool, Acc) when is_map(Tool) ->
-            Name = maps:get(<<"name">>, Tool, maps:get(name, Tool, undefined)),
-            Handler = maps:get(<<"handler">>, Tool, maps:get(handler, Tool, undefined)),
-            case is_function(Handler, 1) andalso Name =/= undefined of
-                true  -> Acc#{Name => Handler};
-                false -> Acc
-            end;
-        (_Other, Acc) ->
-            Acc
-    end, #{}, Tools);
-tool_handlers(_) ->
-    #{}.
-
-%% tool.call {sessionId, toolCallId, toolName, arguments} => {result: ToolResult}
-tool_call_handler(Tab) ->
+%% hostPolicy.preCheck {sessionId, requestId, permissionRequest, promptRequest,
+%% agentMode?, policyRevision} => {decision, policyRevision}. The session's
+%% `host_policy_pre_check` `on_request` fun/1 receives the request map
+%% unchanged and answers with copilot_types:host_policy_pre_check_result/2 (or
+%% the wire map). An unknown session, or one without a pre-check, is answered
+%% with InvalidRequest (-32600).
+host_policy_pre_check_handler(Tab) ->
     fun(Params) ->
-        SessionId = maps:get(<<"sessionId">>, Params, <<>>),
-        ToolName = maps:get(<<"toolName">>, Params, <<>>),
-        Tools = session_callback(Tab, SessionId, tools, #{}),
-        Result = case maps:get(ToolName, Tools, undefined) of
-            undefined ->
-                copilot_types:tool_result(
-                    <<"Tool '", ToolName/binary, "' is not supported by this client instance.">>,
-                    failure,
-                    <<"tool '", ToolName/binary, "' not supported">>);
-            Handler ->
-                Invocation = #{
-                    <<"sessionId">>  => SessionId,
-                    <<"toolCallId">> => maps:get(<<"toolCallId">>, Params, <<>>),
-                    <<"toolName">>   => ToolName,
-                    <<"arguments">>  => maps:get(<<"arguments">>, Params, #{})
-                },
-                try Handler(Invocation) of
-                    Value -> copilot_tools:normalize_result(Value)
-                catch
-                    _:Reason ->
-                        copilot_types:tool_result(
-                            <<"Invoking this tool produced an error. "
-                              "Detailed information is not available.">>,
-                            failure,
-                            iolist_to_binary(io_lib:format("~p", [Reason])))
-                end
-        end,
-        #{<<"result">> => Result}
+        SessionId = maps:get(<<"sessionId">>, Params, undefined),
+        case session_callback(Tab, SessionId, host_policy_pre_check, undefined) of
+            #{on_request := Handler} when is_function(Handler, 1) ->
+                case Handler(Params) of
+                    #{<<"decision">> := Decision, <<"policyRevision">> := Revision} = Wire
+                      when is_binary(Decision), is_integer(Revision) ->
+                        Wire;
+                    {Decision, Revision} ->
+                        copilot_types:host_policy_pre_check_result(Decision, Revision);
+                    Other ->
+                        error({invalid_host_policy_pre_check_result, Other})
+                end;
+            _ ->
+                error({jsonrpc_error, -32600, <<"Host policy pre-check owner is unavailable">>})
+        end
+    end.
+
+%% @doc After session.create / session.resume: enable the host policy
+%% pre-check only when the runtime reports the capability
+%% (`session.permissions.getCapabilities`, then
+%% `session.permissions.configure`). Errors fail the create or resume, as in
+%% the Node SDK.
+-spec configure_host_policy(pid(), binary(), map()) -> ok | {error, term()}.
+configure_host_policy(Rpc, SessionId, Config) ->
+    case maps:get(host_policy_pre_check, Config, undefined) of
+        #{policy_revision := Revision} ->
+            Params = #{<<"sessionId">> => SessionId},
+            case copilot_jsonrpc:request(Rpc, <<"session.permissions.getCapabilities">>, Params) of
+                {ok, #{<<"hostPolicyPreCheck">> := true}} ->
+                    Configure = Params#{<<"hostPolicyPreCheck">> => #{
+                        <<"enabled">>        => true,
+                        <<"policyRevision">> => Revision
+                    }},
+                    case copilot_jsonrpc:request(Rpc, <<"session.permissions.configure">>,
+                                                 Configure) of
+                        {ok, _}          -> ok;
+                        {error, _} = Err -> Err
+                    end;
+                {ok, _} ->
+                    ok;
+                {error, _} = Err ->
+                    Err
+            end;
+        _ ->
+            ok
+    end.
+
+%% The runtime delegates interactive MCP OAuth to a client only when one
+%% registered interest in mcp.oauth_required (best-effort: older runtimes may
+%% not know the method).
+register_mcp_auth_interest(Rpc, SessionId, Config) ->
+    case maps:get(on_mcp_auth_request, Config, undefined) of
+        undefined ->
+            ok;
+        _Handler ->
+            _ = copilot_jsonrpc:request(Rpc, <<"session.eventLog.registerInterest">>,
+                                        #{<<"sessionId">> => SessionId,
+                                          <<"eventType">> => <<"mcp.oauth_required">>}),
+            ok
     end.
 
 %% hooks.invoke {sessionId, hookType, input} => {output}. A hook returning a
@@ -1651,20 +1746,40 @@ validate_session_config(Config, #state{mode = Mode}) ->
     Token = maps:get(github_token, Config, undefined),
     Provider = maps:get(github_token_provider, Config, undefined),
     AvailableTools = maps:get(available_tools, Config, undefined),
+    PreCheck = maps:get(host_policy_pre_check, Config, undefined),
     if
         Token =/= undefined, Provider =/= undefined ->
             {error, {invalid_config,
                      <<"github_token and github_token_provider are mutually exclusive">>}};
         Provider =/= undefined, not is_function(Provider, 1) ->
             {error, {invalid_config, <<"github_token_provider must be a fun/1">>}};
-        Mode =:= empty, AvailableTools =:= undefined ->
-            {error, {invalid_config,
-                     <<"CopilotClient is in mode \"empty\" but the session config did not "
-                       "specify available_tools. Empty mode requires every session to "
-                       "explicitly opt into the tools it wants.">>}};
+        PreCheck =/= undefined ->
+            case valid_host_policy_pre_check(PreCheck) of
+                true ->
+                    validate_session_mode(Mode, AvailableTools);
+                false ->
+                    {error, {invalid_config,
+                             <<"host_policy_pre_check must be #{policy_revision => Integer "
+                               "from 0 to 2^53 - 1, on_request => fun/1}">>}}
+            end;
         true ->
-            ok
+            validate_session_mode(Mode, AvailableTools)
     end.
+
+validate_session_mode(empty, undefined) ->
+    {error, {invalid_config,
+             <<"CopilotClient is in mode \"empty\" but the session config did not "
+               "specify available_tools. Empty mode requires every session to "
+               "explicitly opt into the tools it wants.">>}};
+validate_session_mode(_Mode, _AvailableTools) ->
+    ok.
+
+valid_host_policy_pre_check(#{policy_revision := Revision, on_request := Handler})
+  when is_integer(Revision), Revision >= 0, Revision =< 9007199254740991,
+       is_function(Handler, 1) ->
+    true;
+valid_host_policy_pre_check(_Other) ->
+    false.
 
 register_github_token_provider(Config, SessionId, #state{github_token_providers = Tab}) ->
     case maps:get(github_token_provider, Config, undefined) of
@@ -1701,6 +1816,13 @@ with_config_dir(Opts, Params) ->
 with_session_id(Opts, Params) ->
     put_optional(<<"sessionId">>, maps:get(session_id, Opts, undefined), Params).
 
+%% `commands.list` params (RuntimeCommandCatalogRequest): only the set
+%% options, so `#{}` when none.
+command_catalog_params(Opts) ->
+    put_optional(<<"forgeAgentEnabled">>, maps:get(forge_agent_enabled, Opts, undefined),
+                 put_optional(<<"includeUnavailable">>,
+                              maps:get(include_unavailable, Opts, undefined), #{})).
+
 put_optional(_Key, undefined, Params) -> Params;
 put_optional(Key, Value, Params)      -> Params#{Key => Value}.
 
@@ -1736,11 +1858,12 @@ new_registration_id() ->
     iolist_to_binary(io_lib:format("~8.16.0b-~4.16.0b-4~3.16.0b-~4.16.0b-~12.16.0b",
                                    [A, B, C, D bor 16#8000, E])).
 
-%% Session callbacks: tool calls, hooks, shell authentication, memory store,
-%% ask_user questions (`userInput.request`) and plan approvals
-%% (`exitPlanMode.request`) arrive as client-level requests routed by
-%% sessionId (see client_request_handlers/4). Permission requests arrive as
-%% `permission.requested` session events, answered by copilot_session.
+%% Session callbacks: hooks, shell authentication, memory store, ask_user
+%% questions (`userInput.request`), plan approvals (`exitPlanMode.request`)
+%% and host policy pre-checks (`hostPolicy.preCheck`) arrive as client-level
+%% requests routed by sessionId (see client_request_handlers/4). Tool calls,
+%% permission requests, elicitations, commands and MCP OAuth requests arrive
+%% as session events, answered by copilot_session.
 dispatch_notification(<<"session.event">>, Params, State) ->
     SessionId = maps:get(<<"sessionId">>, Params, <<>>),
     case maps:get(SessionId, State#state.sessions, undefined) of
@@ -1748,14 +1871,13 @@ dispatch_notification(<<"session.event">>, Params, State) ->
         SessionPid ->
             %% Notifications carry #{sessionId, event => #{type, data, ...}};
             %% the flat #{type, data} shape is still accepted. Every event type,
-            %% including unknown ones and tool.shell_output, reaches subscribers.
+            %% including unknown ones and tool.shell_output, reaches subscribers
+            %% with its envelope (id, timestamp, occurredAt, ...).
             Event = case maps:get(<<"event">>, Params, undefined) of
                 Nested when is_map(Nested) -> Nested;
                 _                          -> Params
             end,
-            EventType = maps:get(<<"type">>, Event, <<>>),
-            EventData = maps:get(<<"data">>, Event, #{}),
-            copilot_session:handle_event(SessionPid, EventType, EventData),
+            copilot_session:handle_event(SessionPid, Event),
             State
     end;
 dispatch_notification(_Method, _Params, State) ->

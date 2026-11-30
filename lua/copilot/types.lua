@@ -77,19 +77,24 @@ M.SessionLifecycleEventType = {
 -- ---------------------------------------------------------------------------
 
 --- Create a new SessionEvent table.
--- SessionEvent is the primary event type dispatched during a session.
--- @param fields table with optional keys: type, id, parentId, timestamp, data, ephemeral
+-- SessionEvent is the primary event type dispatched during a session. Events are
+-- delivered as the decoded JSON envelope, so every key below is available on the
+-- event table. timestamp is when this copy of the event was recorded; occurredAt
+-- (ISO 8601, optional) is when the event originally happened, set on copies
+-- recorded later such as a sub-agent's event forwarded to its parent.
+-- @param fields table with optional keys: type, id, parentId, agentId, timestamp, occurredAt, data, ephemeral
 -- @return table SessionEvent
 function M.SessionEvent(fields)
     fields = fields or {}
     return {
-        type      = fields.type or "",
-        id        = fields.id or "",
-        parentId  = fields.parentId,        -- optional string
-        agentId   = fields.agentId,         -- optional string
-        timestamp = fields.timestamp or "",
-        data      = fields.data or {},
-        ephemeral = fields.ephemeral,        -- optional boolean
+        type       = fields.type or "",
+        id         = fields.id or "",
+        parentId   = fields.parentId,        -- optional string
+        agentId    = fields.agentId,         -- optional string
+        timestamp  = fields.timestamp or "",
+        occurredAt = fields.occurredAt,      -- optional string
+        data       = fields.data or {},
+        ephemeral  = fields.ephemeral,        -- optional boolean
     }
 end
 
@@ -136,15 +141,23 @@ function M.Tool(fields)
 end
 
 --- Create a ToolInvocation table.
--- @param fields table with keys: sessionId, toolCallId, toolName, arguments
+-- The SDK passes handlers an invocation that also carries requestId (the runtime's
+-- pending external tool request id), traceparent / tracestate when sent, and
+-- reportProgress(message) (experimental, best-effort): it sends
+-- session.tools.reportProgress, which the runtime shows as a tool.execution_progress
+-- event; failures are ignored and calls after the handler returned do nothing.
+-- @param fields table with keys: sessionId, toolCallId, toolName, arguments, requestId, traceparent, tracestate
 -- @return table ToolInvocation
 function M.ToolInvocation(fields)
     fields = fields or {}
     return {
-        sessionId  = fields.sessionId or "",
-        toolCallId = fields.toolCallId or "",
-        toolName   = fields.toolName or "",
-        arguments  = fields.arguments,
+        sessionId   = fields.sessionId or "",
+        toolCallId  = fields.toolCallId or "",
+        toolName    = fields.toolName or "",
+        arguments   = fields.arguments,
+        requestId   = fields.requestId,     -- optional string
+        traceparent = fields.traceparent,   -- optional string
+        tracestate  = fields.tracestate,    -- optional string
     }
 end
 
@@ -176,7 +189,10 @@ function M.ClientOptions(fields)
 end
 
 --- Create a local/stdio MCP server configuration.
--- @param fields table with keys: command, args, tools, type, timeout, env, cwd
+-- deferTools ("auto" or "never", see ToolDefer) controls tool search deferral:
+-- "never" keeps the server's tools in the model's initial tool list even when tool
+-- search is enabled, "auto" lets the runtime defer them; nil uses the runtime default.
+-- @param fields table with keys: command, args, tools, type, timeout, env, cwd, deferTools
 -- @return table MCPStdioServerConfig
 function M.MCPStdioServerConfig(fields)
     fields = fields or {}
@@ -188,11 +204,12 @@ function M.MCPStdioServerConfig(fields)
         args    = fields.args or {},
         env     = fields.env,
         cwd     = fields.cwd,
+        deferTools = fields.deferTools,
     }
 end
 
 --- Create a remote HTTP/SSE MCP server configuration.
--- @param fields table with keys: url, type, tools, timeout, headers
+-- @param fields table with keys: url, type, tools, timeout, headers, deferTools (see MCPStdioServerConfig)
 -- @return table MCPHTTPServerConfig
 function M.MCPHTTPServerConfig(fields)
     fields = fields or {}
@@ -202,6 +219,7 @@ function M.MCPHTTPServerConfig(fields)
         timeout = fields.timeout,
         url     = fields.url or "",
         headers = fields.headers,
+        deferTools = fields.deferTools,
     }
 end
 
@@ -280,7 +298,7 @@ function M.CommandDefinition(fields)
 end
 
 --- Create an ElicitationContext table.
--- @param fields table with keys: sessionId, message, requestedSchema, mode, elicitationSource, url
+-- @param fields table with keys: sessionId, message, requestedSchema, mode, elicitationSource, url, requestId, _meta
 -- @return table ElicitationContext
 function M.ElicitationContext(fields)
     fields = fields or {}
@@ -291,17 +309,20 @@ function M.ElicitationContext(fields)
         mode             = fields.mode,
         elicitationSource = fields.elicitationSource,
         url              = fields.url,
+        requestId        = fields.requestId,        -- pending elicitation request id
+        _meta            = fields._meta,            -- opaque request metadata or nil
     }
 end
 
 --- Create an ElicitationResult table.
--- @param fields table with keys: action, content
+-- @param fields table with keys: action, content, _meta
 -- @return table ElicitationResult
 function M.ElicitationResult(fields)
     fields = fields or {}
     return {
         action  = fields.action,   -- "accept", "decline", or "cancel"
         content = fields.content,  -- table or nil
+        _meta   = fields._meta,    -- opaque metadata sent back with the answer, or nil
     }
 end
 
@@ -360,7 +381,7 @@ function M.SessionConfig(fields)
         inProcess                       = fields.inProcess,                        -- boolean, use in-process FFI transport
         experimentalMode                = fields.experimentalMode,                 -- boolean, enable experimental mode
         contentExclusion                = fields.contentExclusion,                 -- boolean, enable content exclusion
-        onMcpAuthRequest                = fields.onMcpAuthRequest,                -- function(ProviderTokenArgs) -> string, MCP OAuth host token handler
+        onMcpAuthRequest                = fields.onMcpAuthRequest,                -- function(McpAuthRequest, ctx) -> token string or table, MCP OAuth host token handler
         -- v2.6.0 upstream-sync options (parity with @github/copilot-sdk)
         autoTier                        = fields.autoTier,                        -- string (AutoTier), sent inside capi with enableWebSocketResponses
         askUserVariant                  = fields.askUserVariant,                  -- string (AskUserVariant), "legacy" or "elicitation"
@@ -387,6 +408,10 @@ function M.SessionConfig(fields)
         onShellAuthenticationRequest    = fields.onShellAuthenticationRequest,    -- function(ShellAuthenticationRequest, ctx) -> ShellAuthenticationResponse
         storeMemory                     = fields.storeMemory,                     -- function(StoredMemory, ctx), memory store callback
         permissionMode                  = fields.permissionMode,                  -- string (PermissionMode)
+        -- v3.2.0 options
+        extensionSources                = fields.extensionSources,                -- table { user?, project?, plugins? } of booleans, extension discovery sources
+        extensionPaths                  = fields.extensionPaths,                  -- array of strings, host-trusted extension modules (sent even when empty)
+        hostPolicyPreCheck              = fields.hostPolicyPreCheck,              -- HostPolicyPreCheckOptions (experimental, never sent on the wire)
     }
 end
 
@@ -449,6 +474,11 @@ function M.ResumeSessionConfig(fields)
         onShellAuthenticationRequest    = fields.onShellAuthenticationRequest,    -- function(ShellAuthenticationRequest, ctx)
         storeMemory                     = fields.storeMemory,                     -- function(StoredMemory, ctx)
         permissionMode                  = fields.permissionMode,                  -- string (PermissionMode)
+        -- v3.2.0 options
+        onMcpAuthRequest                = fields.onMcpAuthRequest,                -- function(McpAuthRequest, ctx) -> token string or table
+        extensionSources                = fields.extensionSources,                -- table { user?, project?, plugins? } of booleans
+        extensionPaths                  = fields.extensionPaths,                  -- array of strings; an empty array clears previously supplied paths
+        hostPolicyPreCheck              = fields.hostPolicyPreCheck,              -- HostPolicyPreCheckOptions (experimental); re-supply on resume
     }
 end
 
@@ -1260,6 +1290,40 @@ M.PermissionMode = {
 M.PermissionModeRefusalReason = {
     MANAGED_POLICY = "managed_policy",
 }
+
+--- Permission handler result kinds (protocol 4). Return { kind = ... } (reject may
+-- add feedback) or the kind string. The legacy kinds "approved" and "denied-*"
+-- (for example "denied-interactively-by-user") stay accepted as aliases and are
+-- sent as "approve-once" and "reject". NO_RESULT leaves the request unanswered.
+M.PermissionDecisionKind = {
+    APPROVE_ONCE         = "approve-once",
+    APPROVE_FOR_SESSION  = "approve-for-session",
+    APPROVE_FOR_LOCATION = "approve-for-location",
+    REJECT               = "reject",
+    USER_NOT_AVAILABLE   = "user-not-available",
+    NO_RESULT            = "no-result",
+}
+
+--- Host policy pre-check decisions (experimental).
+M.HostPolicyPreCheckDecision = {
+    APPROVE = "approve",
+    DEFER   = "defer",
+}
+
+--- Create a HostPolicyPreCheckOptions table (SessionConfig.hostPolicyPreCheck,
+-- experimental). onRequest receives (HostPolicyPreCheckRequest { sessionId, requestId,
+-- permissionRequest, promptRequest, agentMode?, policyRevision }, { sessionId }) and
+-- returns "approve" or "defer", or { decision, policyRevision } (policyRevision
+-- defaults to the option's). It must decide without prompting or side effects.
+-- @param fields table with keys: policyRevision (integer 0 .. 2^53 - 1), onRequest
+-- @return table HostPolicyPreCheckOptions
+function M.HostPolicyPreCheckOptions(fields)
+    fields = fields or {}
+    return {
+        policyRevision = fields.policyRevision,
+        onRequest      = fields.onRequest,
+    }
+end
 
 --- Parse the result of session:set_permission_mode().
 -- @param data table Wire result

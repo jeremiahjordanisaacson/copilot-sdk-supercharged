@@ -284,6 +284,18 @@ using CopilotSDK
             end
             @test result === :timed_out
         end
+
+        @testset "reader stops at the end of the stream" begin
+            output = Base.BufferStream()
+            write(output, "Content-Length: 2\r\n\r\n{}Content-Length: 10\r\n\r\n{}")
+            close(output)
+            rpc = CopilotSDK.JsonRpcClient(CopilotSDK._NullProcess(), IOBuffer(), output)
+            @test CopilotSDK._read_message(rpc) == Dict{String, Any}()
+            # A truncated body, then the end of the stream (where readline returns "" without
+            # waiting): both end the reader instead of spinning
+            @test_throws EOFError CopilotSDK._read_message(rpc)
+            @test_throws EOFError CopilotSDK._read_message(rpc)
+        end
     end
 
     # -- Session -----------------------------------------------------------------
@@ -504,6 +516,391 @@ using CopilotSDK
             @test (method, params) == ("permissions.extensionApprovals.list", Dict{String, Any}())
             @test listed.approvals[1].capabilities == ["network"]
             @test listed.approvals[1].installation_label === nothing
+        end
+    end
+
+    # -- SDK protocol 4 event dispatch and v3.2 features ---------------------------
+
+    @testset "Protocol 4 event dispatch (v3.2)" begin
+        JSON3 = CopilotSDK.JSON3
+
+        write_frame(io, msg) = (body = JSON3.write(msg);
+            write(io, "Content-Length: $(sizeof(body))\r\n\r\n", body))
+        function read_frame(io)
+            len = -1
+            while true
+                eof(io) && return nothing
+                line = readline(io)
+                if startswith(line, "Content-Length:")
+                    len = parse(Int, strip(line[16:end]))
+                elseif isempty(line) && len >= 0
+                    break
+                end
+            end
+            return JSON3.read(String(read(io, len)), Dict{String, Any})
+        end
+
+        # An in-memory CLI: `responder(method, params, to_client)` answers each client request
+        # (a result, a JsonRpcError, or :noreply); every client message is recorded in `sent`.
+        function mock_client(responder)
+            to_client = Base.BufferStream()
+            from_client = Base.BufferStream()
+            rpc = CopilotSDK.JsonRpcClient(CopilotSDK._NullProcess(), from_client, to_client)
+            sent = Dict{String, Any}[]
+            CopilotSDK.start!(rpc)
+            @async while true
+                msg = read_frame(from_client)
+                msg === nothing && break
+                push!(sent, msg)
+                (haskey(msg, "method") && haskey(msg, "id")) || continue
+                reply = responder(msg["method"], get(msg, "params", nothing), to_client)
+                reply === :noreply && continue
+                frame = Dict{String, Any}("jsonrpc" => "2.0", "id" => msg["id"])
+                if reply isa JsonRpcError
+                    frame["error"] = Dict{String, Any}("code" => reply.code, "message" => reply.message)
+                else
+                    frame["result"] = reply
+                end
+                write_frame(to_client, frame)
+            end
+            c = CopilotClient()
+            c.rpc = rpc
+            c.state = CONNECTED
+            CopilotSDK._register_client_handlers!(c)
+            return c, to_client, sent
+        end
+        default_responder(method, params, io) = Dict{String, Any}("success" => true)
+        emit(io, sid, type, data; extra...) = write_frame(io, Dict{String, Any}("jsonrpc" => "2.0",
+            "method" => "session.event", "params" => Dict{String, Any}("sessionId" => sid,
+                "event" => merge(Dict{String, Any}("type" => type, "data" => data, "id" => "e1",
+                    "timestamp" => "2026-11-25T00:00:00Z"), Dict{String, Any}(String(k) => v for (k, v) in extra)))))
+        calls(sent, method) = [m["params"] for m in sent if get(m, "method", nothing) == method]
+        # Generous: the first run of each dispatch path includes compilation
+        wait_for(cond) = CopilotSDK.timedwait(cond, 60) === :ok
+        function add_session!(c, config; sid="s1")
+            s = CopilotSession(sid, c.rpc, config)
+            c.sessions[sid] = s
+            return s
+        end
+
+        @testset "custom tools answer external_tool.requested with handlePendingToolCall" begin
+            c, io, sent = mock_client(default_responder)
+            seen = Ref{Any}(nothing)
+            echo = define_tool("echo", "Echo") do inv
+                seen[] = inv
+                "echo:" * inv.arguments["text"]
+            end
+            boom = define_tool("boom", "Fails") do inv
+                error("kaboom")
+            end
+            add_session!(c, SessionConfig(tools=[echo, boom]))
+            emit(io, "s1", "external_tool.requested", Dict{String, Any}("requestId" => "r1",
+                "sessionId" => "s1", "toolCallId" => "tc1", "toolName" => "echo",
+                "arguments" => Dict{String, Any}("text" => "hi")))
+            @test wait_for(() -> !isempty(calls(sent, "session.tools.handlePendingToolCall")))
+            @test calls(sent, "session.tools.handlePendingToolCall")[1] ==
+                Dict{String, Any}("sessionId" => "s1", "requestId" => "r1", "result" => "echo:hi")
+            @test (seen[].request_id, seen[].tool_call_id, seen[].session_id) == ("r1", "tc1", "s1")
+
+            emit(io, "s1", "external_tool.requested", Dict{String, Any}("requestId" => "r2",
+                "toolCallId" => "tc2", "toolName" => "boom", "arguments" => Dict{String, Any}()))
+            @test wait_for(() -> length(calls(sent, "session.tools.handlePendingToolCall")) == 2)
+            failed = calls(sent, "session.tools.handlePendingToolCall")[2]
+            @test failed["requestId"] == "r2" && !haskey(failed, "result")
+            @test occursin("kaboom", failed["error"])
+
+            # Tools owned by another connection, or declared without a handler, are not answered
+            emit(io, "s1", "external_tool.requested", Dict{String, Any}("requestId" => "r3",
+                "toolCallId" => "tc3", "toolName" => "not_mine", "arguments" => Dict{String, Any}()))
+            emit(io, "s1", "external_tool.requested", Dict{String, Any}("requestId" => "r4",
+                "toolCallId" => "tc4", "toolName" => "echo", "hasHandler" => false,
+                "arguments" => Dict{String, Any}("text" => "x")))
+            sleep(0.5)
+            @test length(calls(sent, "session.tools.handlePendingToolCall")) == 2
+
+            p = group_session_params(CopilotSDK._session_flat_params(c, SessionConfig(tools=[echo]); resume=false))
+            @test p["tools"]["definitions"][1]["hasHandler"] == true
+            CopilotSDK.stop!(c.rpc)
+        end
+
+        @testset "external_tool.completed and success:false" begin
+            # The runtime confirms the answer (external_tool.completed) before the RPC response and
+            # another connection answered first ({"success": false}): neither breaks the answer.
+            responder = function (method, params, io)
+                if method == "session.tools.handlePendingToolCall"
+                    emit(io, "s1", "external_tool.completed", Dict{String, Any}("requestId" => params["requestId"]))
+                    return Dict{String, Any}("success" => false)
+                end
+                return Dict{String, Any}("success" => true)
+            end
+            c, io, sent = mock_client(responder)
+            runs = Ref(0)
+            release = Channel{Nothing}(1)
+            slow = define_tool("slow", "Slow") do inv
+                runs[] += 1
+                inv.request_id == "r2" && take!(release)
+                "done"
+            end
+            s = add_session!(c, SessionConfig(tools=[slow]))
+            emit(io, "s1", "external_tool.requested", Dict{String, Any}("requestId" => "r1",
+                "toolCallId" => "tc1", "toolName" => "slow", "arguments" => Dict{String, Any}()))
+            @test wait_for(() -> length(calls(sent, "session.tools.handlePendingToolCall")) == 1)
+            sleep(0.3)
+            @test isempty(s.pending_tools)
+
+            # A request completed elsewhere while its handler runs is not answered; a duplicate
+            # event for a running request does not run the handler again.
+            emit(io, "s1", "external_tool.requested", Dict{String, Any}("requestId" => "r2",
+                "toolCallId" => "tc2", "toolName" => "slow", "arguments" => Dict{String, Any}()))
+            @test wait_for(() -> runs[] == 2)
+            emit(io, "s1", "external_tool.requested", Dict{String, Any}("requestId" => "r2",
+                "toolCallId" => "tc2", "toolName" => "slow", "arguments" => Dict{String, Any}()))
+            emit(io, "s1", "external_tool.completed", Dict{String, Any}("requestId" => "r2"))
+            @test wait_for(() -> isempty(s.pending_tools))
+            put!(release, nothing)
+            sleep(0.5)
+            @test runs[] == 2
+            @test length(calls(sent, "session.tools.handlePendingToolCall")) == 1
+            CopilotSDK.stop!(c.rpc)
+        end
+
+        @testset "tool progress" begin
+            responder = function (method, params, io)
+                method == "session.tools.reportProgress" &&
+                    return JsonRpcError(-32601, "Unhandled method session.tools.reportProgress", nothing)
+                return Dict{String, Any}("success" => true)
+            end
+            c, io, sent = mock_client(responder)
+            kept = Ref{Any}(nothing)
+            progress = define_tool("progress", "Reports progress") do inv
+                kept[] = inv
+                report_progress(inv, "encrypting")
+                "HELLO"
+            end
+            add_session!(c, SessionConfig(tools=[progress]))
+            emit(io, "s1", "external_tool.requested", Dict{String, Any}("requestId" => "r1",
+                "toolCallId" => "tc1", "toolName" => "progress", "arguments" => Dict{String, Any}()))
+            @test wait_for(() -> !isempty(calls(sent, "session.tools.handlePendingToolCall")))
+            @test calls(sent, "session.tools.reportProgress") == [Dict{String, Any}(
+                "sessionId" => "s1", "requestId" => "r1", "message" => "encrypting")]
+            # The failing report did not fail the call
+            @test calls(sent, "session.tools.handlePendingToolCall")[1]["result"] == "HELLO"
+            # A retained invocation reports nothing after the handler returned
+            report_progress(kept[], "late")
+            sleep(0.3)
+            @test length(calls(sent, "session.tools.reportProgress")) == 1
+            # Outside a tool call (no reporter) reporting does nothing
+            @test report_progress(ToolInvocation(session_id="s1"), "x") === nothing
+            CopilotSDK.stop!(c.rpc)
+        end
+
+        @testset "permissions answer permission.requested" begin
+            c, io, sent = mock_client(default_responder)
+            decisions = Dict{String, Any}("p1" => "approved", "p2" => "denied-interactively-by-user",
+                "p3" => (kind="denied-by-rules",), "p4" => (kind="reject", feedback="Not now"),
+                "p6" => "approve-for-session", "p7" => "no-result")
+            seen = PermissionRequest[]
+            handler = function (req)
+                push!(seen, req)
+                req.permission_id == "p5" && error("handler failed")
+                return decisions[req.permission_id]
+            end
+            add_session!(c, SessionConfig(on_permission_request=handler))
+            for id in ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
+                emit(io, "s1", "permission.requested", Dict{String, Any}("requestId" => id,
+                    "permissionRequest" => Dict{String, Any}("kind" => "custom-tool", "toolName" => "t",
+                        "toolCallId" => "tc"), "promptRequest" => Dict{String, Any}("kind" => "custom-tool"),
+                    "agentMode" => "interactive", "permissionMode" => "manual"))
+            end
+            emit(io, "s1", "permission.requested", Dict{String, Any}("requestId" => "p8",
+                "resolvedByHook" => true, "permissionRequest" => Dict{String, Any}("kind" => "read")))
+            @test wait_for(() -> length(calls(sent, "session.permissions.handlePendingPermissionRequest")) == 6)
+            sleep(0.3)
+            answers = Dict(p["requestId"] => p["result"] for p in
+                calls(sent, "session.permissions.handlePendingPermissionRequest"))
+            @test answers["p1"] == Dict{String, Any}("kind" => "approve-once")
+            @test answers["p2"] == Dict{String, Any}("kind" => "reject")
+            @test answers["p3"] == Dict{String, Any}("kind" => "reject")
+            @test answers["p4"] == Dict{String, Any}("kind" => "reject", "feedback" => "Not now")
+            @test answers["p5"] == Dict{String, Any}("kind" => "user-not-available")
+            @test answers["p6"] == Dict{String, Any}("kind" => "approve-for-session")
+            @test !haskey(answers, "p7") && !haskey(answers, "p8")
+            @test length(seen) == 7
+            @test (seen[1].session_id, seen[1].kind, seen[1].agent_mode, seen[1].permission_mode) ==
+                ("s1", "custom-tool", "interactive", "manual")
+            @test seen[1].prompt_request == Dict{String, Any}("kind" => "custom-tool")
+            @test CopilotSDK._permission_decision_wire(CopilotSDK.PermissionResponse(allowed=false, reason="no")) ==
+                Dict{String, Any}("kind" => "reject", "feedback" => "no")
+            p = group_session_params(CopilotSDK._session_flat_params(c,
+                SessionConfig(on_permission_request=approve_all); resume=true))
+            @test p["permissions"]["request"] == true
+            CopilotSDK.stop!(c.rpc)
+        end
+
+        @testset "elicitation, commands, and MCP OAuth events" begin
+            c, io, sent = mock_client(default_responder)
+            contexts = Any[]
+            elicit = function (ctx)
+                push!(contexts, ctx)
+                ctx.request_id == "el2" && error("no UI")
+                ElicitationResult(action="accept", content=Dict{String, Any}("name" => "Ada"),
+                    meta=Dict{String, Any}("k" => "v"))
+            end
+            ran = CommandContext[]
+            commands = [
+                CommandDefinition(name="deploy", description="Deploy", handler=ctx -> push!(ran, ctx)),
+                CommandDefinition(name="fail", description="Fails", handler=ctx -> error("deploy failed")),
+                CommandDefinition("legacy", "No handler"),
+            ]
+            auth = req -> (access_token="tok", token_type="Bearer", expires_in=60)
+            cfg = SessionConfig(on_elicitation_request=elicit, commands=commands, on_mcp_auth_request=auth)
+            add_session!(c, cfg)
+            emit(io, "s1", "elicitation.requested", Dict{String, Any}("requestId" => "el1",
+                "message" => "Name?", "requestedSchema" => Dict{String, Any}("type" => "object"),
+                "mode" => "form", "_meta" => Dict{String, Any}("m" => 1)))
+            emit(io, "s1", "elicitation.requested", Dict{String, Any}("requestId" => "el2", "message" => "x"))
+            emit(io, "s1", "command.execute", Dict{String, Any}("requestId" => "c1",
+                "command" => "/deploy prod", "commandName" => "deploy", "args" => "prod"))
+            emit(io, "s1", "command.execute", Dict{String, Any}("requestId" => "c2",
+                "command" => "/fail", "commandName" => "fail", "args" => ""))
+            emit(io, "s1", "command.execute", Dict{String, Any}("requestId" => "c3",
+                "command" => "/legacy", "commandName" => "legacy", "args" => ""))
+            emit(io, "s1", "mcp.oauth_required", Dict{String, Any}("requestId" => "o1",
+                "serverName" => "srv", "serverUrl" => "https://mcp.example"))
+            @test wait_for(() -> length(calls(sent, "session.ui.handlePendingElicitation")) == 2 &&
+                length(calls(sent, "session.commands.handlePendingCommand")) == 3 &&
+                length(calls(sent, "session.mcp.oauth.handlePendingRequest")) == 1)
+            elicitations = Dict(p["requestId"] => p for p in calls(sent, "session.ui.handlePendingElicitation"))
+            @test elicitations["el1"] == Dict{String, Any}("sessionId" => "s1", "requestId" => "el1",
+                "result" => Dict{String, Any}("action" => "accept",
+                    "content" => Dict{String, Any}("name" => "Ada"), "_meta" => Dict{String, Any}("k" => "v")))
+            @test elicitations["el2"]["result"] == Dict{String, Any}("action" => "cancel")
+            first_ctx = only(filter(x -> x.request_id == "el1", contexts))
+            @test (first_ctx.message, first_ctx.mode, first_ctx.meta) == ("Name?", "form", Dict{String, Any}("m" => 1))
+            commands_sent = Dict(p["requestId"] => p for p in calls(sent, "session.commands.handlePendingCommand"))
+            @test commands_sent["c1"] == Dict{String, Any}("sessionId" => "s1", "requestId" => "c1")
+            @test commands_sent["c2"]["error"] == "deploy failed"
+            @test commands_sent["c3"]["error"] == "Unknown command: legacy"
+            @test (ran[1].command, ran[1].command_name, ran[1].args) == ("/deploy prod", "deploy", "prod")
+            @test calls(sent, "session.mcp.oauth.handlePendingRequest")[1] == Dict{String, Any}(
+                "sessionId" => "s1", "requestId" => "o1", "result" => Dict{String, Any}(
+                    "kind" => "token", "accessToken" => "tok", "tokenType" => "Bearer", "expiresIn" => 60))
+            @test CopilotSDK._mcp_auth_response_wire((kind="runtimeRefresh",), false) ==
+                Dict{String, Any}("kind" => "cancelled")
+            p = group_session_params(CopilotSDK._session_flat_params(c, cfg; resume=false))
+            @test p["interaction"]["requestElicitation"] == true
+            @test p["interaction"]["commands"] == Any[
+                Dict{String, Any}("name" => "deploy", "description" => "Deploy"),
+                Dict{String, Any}("name" => "fail", "description" => "Fails"),
+                Dict{String, Any}("name" => "legacy", "description" => "No handler")]
+            CopilotSDK.stop!(c.rpc)
+        end
+
+        @testset "host policy pre-check" begin
+            capability = Ref(true)
+            responder = function (method, params, io)
+                method == "session.create" && return Dict{String, Any}("sessionId" => "s1")
+                method == "session.resume" && return Dict{String, Any}("sessionId" => params["sessionId"])
+                method == "session.permissions.getCapabilities" && return Dict{String, Any}(
+                    "assistedApproval" => true, "bypassPermissions" => true, "hostPolicyPreCheck" => capability[])
+                return Dict{String, Any}("success" => true)
+            end
+            c, io, sent = mock_client(responder)
+            requests = HostPolicyPreCheckRequest[]
+            options = HostPolicyPreCheckOptions(policy_revision=3, on_request=req -> begin
+                push!(requests, req)
+                HostPolicyPreCheckResult(decision=HOST_POLICY_PRE_CHECK_APPROVE, policy_revision=req.policy_revision)
+            end)
+            session = create_session(c, SessionConfig(host_policy_pre_check=options))
+            methods = [m["method"] for m in sent if haskey(m, "method")]
+            @test methods == ["session.create", "session.permissions.getCapabilities", "session.permissions.configure"]
+            @test calls(sent, "session.permissions.configure")[1] == Dict{String, Any}("sessionId" => "s1",
+                "hostPolicyPreCheck" => Dict{String, Any}("enabled" => true, "policyRevision" => 3))
+            @test !haskey(calls(sent, "session.create")[1], "hostPolicyPreCheck")
+
+            write_frame(io, Dict{String, Any}("jsonrpc" => "2.0", "id" => "hp1", "method" => "hostPolicy.preCheck",
+                "params" => Dict{String, Any}("sessionId" => "s1", "requestId" => "r1",
+                    "permissionRequest" => Dict{String, Any}("kind" => "read"),
+                    "promptRequest" => Dict{String, Any}("kind" => "read"), "policyRevision" => 3)))
+            write_frame(io, Dict{String, Any}("jsonrpc" => "2.0", "id" => "hp2", "method" => "hostPolicy.preCheck",
+                "params" => Dict{String, Any}("sessionId" => "other", "requestId" => "r2",
+                    "permissionRequest" => Dict{String, Any}(), "promptRequest" => Dict{String, Any}(),
+                    "policyRevision" => 3)))
+            response(id) = (i = findfirst(m -> get(m, "id", nothing) == id && !haskey(m, "method"), sent);
+                i === nothing ? nothing : sent[i])
+            @test wait_for(() -> response("hp1") !== nothing && response("hp2") !== nothing)
+            @test response("hp1")["result"] == Dict{String, Any}("decision" => "approve", "policyRevision" => 3)
+            @test response("hp2")["error"]["code"] == -32600
+            @test response("hp2")["error"]["message"] == "Host policy pre-check owner is unavailable"
+            @test requests[1].permission_request == Dict{String, Any}("kind" => "read")
+
+            # No configure call when the runtime does not report the capability
+            capability[] = false
+            empty!(sent)
+            resume_session(c, "s2", SessionConfig(host_policy_pre_check=options))
+            @test [m["method"] for m in sent if haskey(m, "method")] ==
+                ["session.resume", "session.permissions.getCapabilities"]
+            # A session without a pre-check handler answers -32600
+            add_session!(c, SessionConfig(); sid="s3")
+            write_frame(io, Dict{String, Any}("jsonrpc" => "2.0", "id" => "hp3", "method" => "hostPolicy.preCheck",
+                "params" => Dict{String, Any}("sessionId" => "s3", "requestId" => "r3",
+                    "permissionRequest" => Dict{String, Any}(), "promptRequest" => Dict{String, Any}(),
+                    "policyRevision" => 1)))
+            @test wait_for(() -> response("hp3") !== nothing)
+            @test response("hp3")["error"]["code"] == -32600
+            CopilotSDK.stop!(c.rpc)
+        end
+
+        @testset "MCP OAuth interest, session payload options, and server RPCs" begin
+            responder = function (method, params, io)
+                method == "session.create" && return Dict{String, Any}("sessionId" => "s1")
+                method == "commands.list" && return Dict{String, Any}("commands" => Any[Dict{String, Any}(
+                    "name" => "help", "description" => "Help", "kind" => "builtin",
+                    "allowDuringAgentExecution" => true)])
+                method == "contextBoard.getConsolidationPrompt" && return Dict{String, Any}("prompt" => "Consolidate")
+                return Dict{String, Any}("success" => true)
+            end
+            c, io, sent = mock_client(responder)
+            create_session(c, SessionConfig(on_mcp_auth_request=req -> nothing,
+                extension_sources=ExtensionSources(plugins=false), extension_paths=String[]))
+            created = calls(sent, "session.create")[1]
+            @test created["extensionSources"] == Dict{String, Any}("plugins" => false)
+            @test created["extensionPaths"] == Any[]
+            @test calls(sent, "session.eventLog.registerInterest")[1] ==
+                Dict{String, Any}("sessionId" => "s1", "eventType" => "mcp.oauth_required")
+            flat = CopilotSDK._session_flat_params(c, SessionConfig(); resume=true)
+            @test !haskey(flat, "extensionSources") && !haskey(flat, "extensionPaths")
+            flat = CopilotSDK._session_flat_params(c, SessionConfig(
+                extension_sources=ExtensionSources(user=true, project=false),
+                extension_paths=["./ext/extension.mjs"]); resume=true)
+            @test group_session_params(flat, true)["extensionSources"] ==
+                Dict{String, Any}("user" => true, "project" => false)
+            @test group_session_params(flat, true)["extensionPaths"] == ["./ext/extension.mjs"]
+
+            local_server = McpServerConfig(command="node", args=["s.js"], defer_tools=MCP_DEFER_TOOLS_NEVER)
+            remote = McpServerConfig(type=CopilotSDK.MCP_HTTP, url="https://x", defer_tools=MCP_DEFER_TOOLS_AUTO)
+            @test CopilotSDK._mcp_server_wire(local_server)["deferTools"] == "never"
+            @test CopilotSDK._mcp_server_wire(remote)["deferTools"] == "auto"
+            @test !haskey(CopilotSDK._mcp_server_wire(McpServerConfig(command="n")), "deferTools")
+            @test McpServerConfig(CopilotSDK.MCP_STDIO, "n", String[], nothing, nothing, nothing, ["*"]).defer_tools === nothing
+
+            catalog = list_commands(c; include_unavailable=true)
+            @test calls(sent, "commands.list")[end] == Dict{String, Any}("includeUnavailable" => true)
+            @test catalog["commands"][1]["name"] == "help"
+            list_commands(c)
+            @test calls(sent, "commands.list")[end] == Dict{String, Any}()
+            @test get_context_board_consolidation_prompt(c) == "Consolidate"
+            @test calls(sent, "contextBoard.getConsolidationPrompt")[1] == Dict{String, Any}()
+            CopilotSDK.stop!(c.rpc)
+        end
+
+        @testset "event occurredAt" begin
+            event = CopilotSDK._session_event_from_wire(Dict{String, Any}("type" => "assistant.message",
+                "data" => Dict{String, Any}(), "id" => "e1", "timestamp" => "2026-11-25T10:00:01Z",
+                "occurredAt" => "2026-11-25T10:00:00Z"))
+            @test event.occurred_at == "2026-11-25T10:00:00Z"
+            @test CopilotSDK._session_event_from_wire(Dict{String, Any}("type" => "x")).occurred_at === nothing
+            @test SessionEvent("x", Dict{String, Any}(), "", "", nothing, nothing, nothing).occurred_at === nothing
         end
     end
 

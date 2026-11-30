@@ -51,6 +51,144 @@ Using client As New CopilotClient()
 End Using
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Under SDK protocol 4 the CLI never sends `tool.call` or `permission.request` requests. Custom tool
+calls, permission prompts, elicitations, slash commands and MCP OAuth requests arrive as broadcast
+session events (`external_tool.requested`, `permission.requested`, `elicitation.requested`,
+`command.execute`, `mcp.oauth_required`). The session runs your handler off the transport's read
+loop and answers with the matching session RPC (`session.tools.handlePendingToolCall`,
+`session.permissions.handlePendingPermissionRequest`, `session.ui.handlePendingElicitation`,
+`session.commands.handlePendingCommand`, `session.mcp.oauth.handlePendingRequest`). Tools with a
+handler are declared with `hasHandler: true`, and `permissions.request: true` is sent when
+`OnPermissionRequest` is set (without it the runtime denies custom tools instead of asking). A
+session only answers for tools it registered, so several clients can share a session. The APIs
+marked experimental below need a runtime that implements them; older runtimes answer with a
+method-not-found `JsonRpcException` (`Code = -32601`), which tool progress swallows.
+
+### Tool progress (experimental)
+
+Set `InvocationHandler` instead of `Handler` on a `DefineTool` to receive the call's
+`ToolInvocation` (`SessionId`, `ToolCallId`, `ToolName`, `Arguments`, `RequestId`). Call
+`Await invocation.ReportProgressAsync(message)` to send `session.tools.reportProgress`; the runtime
+emits a `ToolExecutionProgressEvent` (`tool.execution_progress`) whose `Data` has the call's
+`ToolCallId` and the message verbatim in `ProgressMessage`. Reporting is best-effort: failures
+(including CLI 1.0.113, which lacks the method) are swallowed and never fail the tool call, and calls
+after the handler returned or after a disconnect do nothing.
+
+```vb
+Dim buildTool As New DefineTool With {
+    .Name = "build_project",
+    .Description = "Build the project",
+    .InvocationHandler = Async Function(input, invocation)
+                             Await invocation.ReportProgressAsync("Restoring packages")
+                             Await RestorePackagesAsync()
+                             Await invocation.ReportProgressAsync("Compiling")
+                             Return Await CompileAsync()
+                         End Function
+}
+
+Dim session = Await client.CreateSessionAsync(New SessionConfig With {
+    .Tools = New List(Of DefineTool) From {buildTool},
+    .OnPermissionRequest = PermissionHandlers.ApproveAll()
+})
+session.On(Of ToolExecutionProgressEvent)(Sub(evt) Console.WriteLine($"[{evt.Data.ToolCallId}] {evt.Data.ProgressMessage}"))
+```
+
+### MCP tool deferral
+
+Set `DeferTools` on `MCPStdioServerConfig` or `MCPHttpServerConfig` (sent as `deferTools` only when
+set): `McpDeferTools.Never` keeps the server's tools in the model's initial tool list even when tool
+search is enabled, `McpDeferTools.Auto` lets the runtime defer them behind tool search, and
+`Nothing` uses the runtime default. Both classes are sent with camelCase keys through their `ToWire()`.
+
+```vb
+Dim session = Await client.CreateSessionAsync(New SessionConfig With {
+    .McpServers = New Dictionary(Of String, Object) From {
+        {"github", New MCPHttpServerConfig With {.Type = "http", .Url = "https://api.githubcopilot.com/mcp/", .DeferTools = McpDeferTools.Never}},
+        {"docs", New MCPStdioServerConfig With {.Command = "node", .Args = New List(Of String) From {"docs-server.js"}, .DeferTools = McpDeferTools.Auto}}
+    },
+    .OnPermissionRequest = PermissionHandlers.ApproveAll()
+})
+```
+
+### Extension sources and paths
+
+`ExtensionSources` and `ExtensionPaths` on `SessionConfig` and `ResumeSessionConfig` are sent as the
+root-level `extensionSources` and `extensionPaths`. `ExtensionSources` has optional `User`, `Project`
+and `Plugins` (`Boolean?`) and only the members that are set are sent (for example
+`Plugins = False` excludes plugin extension processes). `ExtensionPaths` lists standalone
+`extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host; it is sent whenever it
+is set, including an empty list, which on resume removes previously supplied entries. Relative paths
+resolve against the session working directory. Neither option enables extensions or grants trust, a
+warm resume cannot change source overrides, and both require a supporting runtime.
+
+```vb
+Dim session = Await client.CreateSessionAsync(New SessionConfig With {
+    .ExtensionSources = New ExtensionSources With {.Plugins = False},
+    .ExtensionPaths = New List(Of String) From {"./extensions/audit/extension.mjs"},
+    .OnPermissionRequest = PermissionHandlers.ApproveAll()
+})
+```
+
+### Host policy pre-check (experimental)
+
+`HostPolicyPreCheck` (`HostPolicyPreCheckOptions`: `PolicyRevision` and `OnRequest`) on
+`SessionConfig` or `ResumeSessionConfig` registers a non-prompting host policy callback before
+`session.create` / `session.resume` is sent; it is never part of the payload. After the session
+starts, the client calls `session.permissions.getCapabilities` and, only when
+`PermissionsCapabilities.HostPolicyPreCheck` is `True`, sends `session.permissions.configure` with
+`hostPolicyPreCheck: { enabled: true, policyRevision }`. The runtime then sends `hostPolicy.preCheck`
+requests (`HostPolicyPreCheckRequest`), and your callback returns a `HostPolicyPreCheckResult` whose
+`Decision` is `HostPolicyPreCheckDecision.Approve` (the request proceeds) or
+`HostPolicyPreCheckDecision.Defer` (the normal Assisted Permissions flow decides), with the policy
+revision it used. The callback must decide without prompting or side effects. Re-supply the option
+on resume; unsupported and remote runtimes ignore it. The raw RPCs are
+`session.GetPermissionCapabilitiesAsync()` and `session.ConfigurePermissionsAsync(PermissionsConfigureParams)`.
+
+```vb
+Dim session = Await client.CreateSessionAsync(New SessionConfig With {
+    .OnPermissionRequest = PermissionHandlers.ApproveAll(),
+    .HostPolicyPreCheck = New HostPolicyPreCheckOptions With {
+        .PolicyRevision = 7,
+        .OnRequest = Function(request) Task.FromResult(New HostPolicyPreCheckResult With {
+            .Decision = If(PolicyAllows(request.PermissionRequest), HostPolicyPreCheckDecision.Approve, HostPolicyPreCheckDecision.Defer),
+            .PolicyRevision = request.PolicyRevision
+        })
+    }
+})
+```
+
+### Runtime command catalog and context board prompt (experimental)
+
+`client.ListCommandsAsync(includeUnavailable:=True)` calls the server-scoped `commands.list` (not the
+session's commands) and returns a `CommandList` of `SlashCommandInfo` (`Name`, `Description`, `Kind`
+(`"builtin"`, `"skill"` or `"client"`), `AllowDuringAgentExecution`, plus optional `Aliases`, `Input`,
+`DisplayName` and more). `includeUnavailable` also returns the commands that are unavailable in the
+current context; it and `forgeAgentEnabled` are sent only when supplied.
+`client.GetContextBoardConsolidationPromptAsync()` returns the runtime-owned instructions
+(`contextBoard.getConsolidationPrompt`) for an agent that consolidates a session context board.
+
+```vb
+Dim catalog = Await client.ListCommandsAsync(includeUnavailable:=True)
+For Each info In catalog.Commands
+    Console.WriteLine($"/{info.Name} [{info.Kind}] {info.Description}")
+Next
+Dim prompt = Await client.GetContextBoardConsolidationPromptAsync()
+```
+
+### Event `OccurredAt`
+
+`SessionEvent.OccurredAt` is the envelope's `occurredAt` when the runtime sends it: on copies of
+events recorded later, such as a sub-agent's event forwarded to its parent, `Timestamp` is when the
+copy was recorded and `OccurredAt` is when the event happened.
+
+```vb
+session.On(Sub(evt As SessionEvent)
+               Console.WriteLine($"{evt.Type} happened at {If(evt.OccurredAt, evt.Timestamp)}")
+           End Sub)
+```
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call
@@ -276,11 +414,13 @@ Dim resumed = Await client.ResumeSessionAsync(session.SessionId, New ResumeSessi
 - The runtime-supervised AHP host (`startAhpHost`, `ahp.*` / `host.*` RPC families) is not
   available: it is an experimental upstream surface that depends on the runtime's in-process
   hosting library.
-- In-process native runtime hosting is not the default connection: this SDK keeps spawning the
-  CLI over stdio. The existing `InProcess` option is unchanged.
-- Tool invocations and permission prompts still use this SDK's `session.toolCall` /
-  `session.permissionRequest` notification path; `Tools` declares the definitions (including
-  `idempotent`) to the runtime.
+- In-process native runtime hosting is not the default connection: this SDK spawns the CLI over
+  stdio, or connects to `CliUrl` over TCP. The existing `InProcess` option is unchanged.
+- Tool calls and permission prompts arrive as `external_tool.requested` / `permission.requested`
+  session events (see [Tool Progress, MCP Tool Deferral, and Extension
+  Sources](#tool-progress-mcp-tool-deferral-and-extension-sources)). Tool handlers take no
+  cancellation token: when the runtime settles a call first (`external_tool.completed`), the
+  handler's result is simply not sent.
 
 ## API Reference
 
@@ -505,9 +645,14 @@ Disconnects from the session without deleting server-side data.
 | `AssistantReasoningEvent` | `assistant.reasoning` | Reasoning content |
 | `SessionIdleEvent` | `session.idle` | Session finished processing |
 | `SessionErrorEvent` | `session.error` | Session error |
-| `ToolCallEvent` | `tool.call` | Tool invocation |
+| `ToolExecutionProgressEvent` | `tool.execution_progress` | Tool progress report (`ToolCallId`, `ProgressMessage`) |
+| `ToolShellOutputEvent` | `tool.shell_output` | Live shell output |
 | `SessionCompactionStartEvent` | `session.compaction_start` | Compaction started |
 | `SessionCompactionCompleteEvent` | `session.compaction_complete` | Compaction finished |
+
+Every event has `Type`, `Id`, `Timestamp`, `ParentId`, `AgentId`, `Ephemeral`, `SessionId` and
+`OccurredAt`. Other event types arrive as the base `SessionEvent`. `ToolCallEvent` stays in the API
+for compatibility, but the runtime never sends a `tool.call` event.
 
 ---
 
@@ -537,13 +682,26 @@ Dim tool As New DefineTool With {
 
 ### Permission Handling
 
+`OnPermissionRequest` answers the runtime's `permission.requested` events. The `PermissionRequest`
+has `Kind` (`"custom-tool"`, `"read"`, `"write"`, `"shell"`, `"url"`, `"mcp"`, ...), `ToolName`,
+`ToolCallId`, `RequestId`, `SessionId`, `PermissionRequestJson` (the runtime's full request),
+`PromptRequest`, `AgentMode` and `PermissionMode`; the older `Type`, `Tool`, `Description` and
+`Input` (the tool arguments) are filled too. Answer with a protocol 4 decision in
+`PermissionResponse.Kind` (`PermissionDecisionKind.ApproveOnce`, `ApproveForSession`,
+`ApproveForLocation`, `Reject`, `UserNotAvailable`, or `NoResult` to leave the request to another
+client). The legacy `Allowed` flag still works when `Kind` is not set: `True` is sent as
+`approve-once` and `False` as `reject`, with `Reason` as the rejection feedback. Legacy kinds are
+mapped too (`approved`/`allow` to `approve-once`, `denied-*`/`deny` to `reject`). A handler that
+throws answers `user-not-available`, and requests already resolved by a hook are not passed to the
+handler.
+
 ```vb
 ' Approve everything
 Dim config As New SessionConfig With {
     .OnPermissionRequest = PermissionHandlers.ApproveAll()
 }
 
-' Deny everything
+' Deny everything (sent as "reject")
 Dim config2 As New SessionConfig With {
     .OnPermissionRequest = PermissionHandlers.DenyAll()
 }
@@ -551,13 +709,24 @@ Dim config2 As New SessionConfig With {
 ' Custom logic
 Dim config3 As New SessionConfig With {
     .OnPermissionRequest = Async Function(req)
-        If req.Tool = "dangerous_tool" Then
-            Return New PermissionResponse With { .Allowed = False, .Reason = "blocked" }
+        If req.Kind = "shell" Then
+            Return New PermissionResponse With { .Kind = PermissionDecisionKind.Reject, .Reason = "blocked" }
         End If
-        Return New PermissionResponse With { .Allowed = True }
+        Return New PermissionResponse With { .Kind = PermissionDecisionKind.ApproveOnce }
     End Function
 }
 ```
+
+### Elicitation and Slash Commands
+
+`OnElicitation` (on `SessionConfig` and `ResumeSessionConfig`) answers `elicitation.requested`
+events with `session.ui.handlePendingElicitation`. The `ElicitationRequest` has `Message`,
+`RequestedSchema`, `Mode`, `ElicitationSource`, `Url`, `Meta` and `RequestId`; return an
+`ElicitationResponse` with `Action` (`"accept"`, `"decline"` or `"cancel"`) and, for accept,
+`Content`. The legacy `Result` is used as the action when `Action` is not set, and a failing handler
+answers `"cancel"`. Each `CommandDefinition` in `Commands` is declared to the runtime and its
+`Handler` (which receives the argument text) runs on `command.execute`; a handler that throws answers
+with the error, and commands without a handler are answered with `Unknown command: <name>`.
 
 ---
 
@@ -789,6 +958,10 @@ dotnet build
 cd visualbasic
 dotnet test tests/CopilotSDK.Supercharged.VB.Tests.vbproj
 ```
+
+A plain `dotnet test` in `visualbasic/` picks the library project and runs no tests. The protocol
+tests (`tests/ProtocolTests.vb`) drive the public API against a fake CLI over TCP; the real-CLI
+conformance client is in [`conformance/`](conformance/README.md).
 
 ## License
 

@@ -257,6 +257,9 @@ class JsonRpcClient
     /**
      * Read a single JSON-RPC message with Content-Length header framing.
      *
+     * Bytes are buffered across calls: a message that has not fully arrived when the timeout
+     * expires stays in the buffer and is completed by a later call instead of being lost.
+     *
      * @param float $timeout Maximum time to wait in seconds
      * @return array|null Parsed JSON message, or null if timeout/EOF
      */
@@ -270,162 +273,81 @@ class JsonRpcClient
         stream_set_blocking($this->inputStream, false);
 
         $deadline = microtime(true) + $timeout;
-
-        // Read the Content-Length header
-        $headerLine = $this->readLineWithTimeout($deadline);
-        if ($headerLine === null) {
-            return null;
-        }
-
-        $headerLine = trim($headerLine);
-        if ($headerLine === '') {
-            // Skip empty lines and try again (within timeout)
-            if (microtime(true) < $deadline) {
-                return $this->readMessage(max(0, $deadline - microtime(true)));
+        while (true) {
+            $message = $this->takeBufferedMessage();
+            if ($message !== null) {
+                return $message;
             }
-            return null;
-        }
-
-        if (!str_starts_with($headerLine, 'Content-Length:')) {
-            // Unexpected data, skip and try again
-            if (microtime(true) < $deadline) {
-                return $this->readMessage(max(0, $deadline - microtime(true)));
+            $remaining = $deadline - microtime(true);
+            if ($remaining <= 0 || !$this->fillReadBuffer($remaining)) {
+                return null;
             }
-            return null;
         }
-
-        $contentLength = (int) trim(substr($headerLine, strlen('Content-Length:')));
-        if ($contentLength <= 0) {
-            return null;
-        }
-
-        // Read the empty line separator
-        $this->readLineWithTimeout($deadline);
-
-        // Read exact content bytes
-        $content = $this->readExactBytes($contentLength, $deadline);
-        if ($content === null) {
-            return null;
-        }
-
-        $decoded = json_decode($content, true);
-        if (!is_array($decoded)) {
-            return null;
-        }
-
-        return $decoded;
     }
 
     /**
-     * Read a line from the input stream with timeout.
+     * Extract the next complete framed message from the read buffer.
+     *
+     * @return array|null The decoded message, or null when no complete message is buffered
      */
-    private function readLineWithTimeout(float $deadline): ?string
+    private function takeBufferedMessage(): ?array
     {
-        $line = '';
-        while (microtime(true) < $deadline) {
-            // Check if there is data in the buffer first
-            if ($this->readBuffer !== '') {
-                $nlPos = strpos($this->readBuffer, "\n");
-                if ($nlPos !== false) {
-                    $line = substr($this->readBuffer, 0, $nlPos + 1);
-                    $this->readBuffer = substr($this->readBuffer, $nlPos + 1);
-                    return $line;
-                }
-                // No newline in buffer, pull it out and keep reading
-                $line .= $this->readBuffer;
-                $this->readBuffer = '';
-            }
-
-            $read = [$this->inputStream];
-            $write = null;
-            $except = null;
-            $remaining = max(0, $deadline - microtime(true));
-            $sec = (int) $remaining;
-            $usec = (int) (($remaining - $sec) * 1000000);
-
-            $ready = @stream_select($read, $write, $except, $sec, $usec);
-            if ($ready === false || $ready === 0) {
-                // Timeout or error
-                if ($line !== '') {
-                    return $line; // Return what we have
-                }
+        while (true) {
+            $headerEnd = strpos($this->readBuffer, "\r\n\r\n");
+            if ($headerEnd === false) {
                 return null;
             }
-
-            $chunk = @fread($this->inputStream, 4096);
-            if ($chunk === false || $chunk === '') {
-                if (feof($this->inputStream)) {
-                    $this->running = false;
-                    return null;
-                }
-                usleep(1000); // 1ms sleep to avoid busy-loop
+            $headers = substr($this->readBuffer, 0, $headerEnd);
+            if (preg_match('/Content-Length:\s*(\d+)/i', $headers, $match) !== 1) {
+                // Not a frame header: drop it and resynchronize on the next one.
+                $this->readBuffer = substr($this->readBuffer, $headerEnd + 4);
                 continue;
             }
-
-            // Check for newline in chunk
-            $nlPos = strpos($chunk, "\n");
-            if ($nlPos !== false) {
-                $line .= substr($chunk, 0, $nlPos + 1);
-                $this->readBuffer .= substr($chunk, $nlPos + 1);
-                return $line;
+            $bodyStart = $headerEnd + 4;
+            $length = (int) $match[1];
+            if (strlen($this->readBuffer) < $bodyStart + $length) {
+                return null;
             }
-
-            $line .= $chunk;
+            $content = substr($this->readBuffer, $bodyStart, $length);
+            $this->readBuffer = substr($this->readBuffer, $bodyStart + $length);
+            $decoded = json_decode($content, true);
+            if (is_array($decoded)) {
+                return $decoded;
+            }
         }
-
-        if ($line !== '') {
-            return $line;
-        }
-        return null;
     }
 
     /**
-     * Read exactly N bytes from the input stream with timeout.
+     * Append the bytes available on the input stream to the read buffer, waiting up to
+     * $timeout seconds for data.
+     *
+     * @return bool False on timeout, error or end of stream
      */
-    private function readExactBytes(int $numBytes, float $deadline): ?string
+    private function fillReadBuffer(float $timeout): bool
     {
-        $data = '';
+        $read = [$this->inputStream];
+        $write = null;
+        $except = null;
+        $sec = (int) $timeout;
+        $usec = (int) (($timeout - $sec) * 1000000);
 
-        // Consume from read buffer first
-        if ($this->readBuffer !== '') {
-            $fromBuffer = min($numBytes, strlen($this->readBuffer));
-            $data = substr($this->readBuffer, 0, $fromBuffer);
-            $this->readBuffer = substr($this->readBuffer, $fromBuffer);
-            $numBytes -= $fromBuffer;
+        $ready = @stream_select($read, $write, $except, $sec, $usec);
+        if ($ready === false || $ready === 0) {
+            return false;
         }
 
-        while ($numBytes > 0 && microtime(true) < $deadline) {
-            $read = [$this->inputStream];
-            $write = null;
-            $except = null;
-            $remaining = max(0, $deadline - microtime(true));
-            $sec = (int) $remaining;
-            $usec = (int) (($remaining - $sec) * 1000000);
-
-            $ready = @stream_select($read, $write, $except, $sec, $usec);
-            if ($ready === false || $ready === 0) {
-                return null;
+        $chunk = @fread($this->inputStream, 65536);
+        if ($chunk === false || $chunk === '') {
+            if (feof($this->inputStream)) {
+                $this->running = false;
+                return false;
             }
-
-            $chunk = @fread($this->inputStream, min($numBytes, 65536));
-            if ($chunk === false || $chunk === '') {
-                if (feof($this->inputStream)) {
-                    $this->running = false;
-                    return null;
-                }
-                usleep(1000);
-                continue;
-            }
-
-            $data .= $chunk;
-            $numBytes -= strlen($chunk);
+            usleep(1000); // 1ms sleep to avoid busy-loop
+            return true;
         }
 
-        if ($numBytes > 0) {
-            return null; // Timed out
-        }
-
-        return $data;
+        $this->readBuffer .= $chunk;
+        return true;
     }
 
     /**

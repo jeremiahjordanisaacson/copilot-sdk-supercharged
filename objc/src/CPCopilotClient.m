@@ -59,6 +59,9 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
 
 - (void)dispatchEvent:(CPSessionEvent *)event;
 - (void)handleBroadcastEvent:(CPSessionEvent *)event;
+- (void)handleHostPolicyPreCheck:(CPHostPolicyPreCheckRequest *)request
+                         respond:(void (^)(NSDictionary * _Nullable result, NSDictionary * _Nullable error))respond;
+- (void)markDetached;
 
 @end
 
@@ -280,19 +283,9 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
     task.standardError = stderrPipe;
 
     // Set up JSON-RPC client
-    self.rpcClient = [[CPJsonRpcClient alloc] init];
-
-    // Register handlers for server-to-client calls
-    [self registerServerHandlers];
-
-    // Handle notifications (session events)
-    __weak typeof(self) weakSelf = self;
-    self.rpcClient.notificationHandler = ^(NSString *method, NSDictionary<NSString *, id> *params) {
-        [weakSelf handleNotification:method params:params];
-    };
-
-    [self.rpcClient startWithReadHandle:[stdoutPipe fileHandleForReading]
+    [self attachTransportWithReadHandle:[stdoutPipe fileHandleForReading]
                             writeHandle:[stdinPipe fileHandleForWriting]];
+    __weak typeof(self) weakSelf = self;
 
     // Handle stderr (logging)
     self.stderrHandle = [stderrPipe fileHandleForReading];
@@ -342,6 +335,32 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
     completion(error);
 }
 
+/// Starts the JSON-RPC client over the given pipes and registers the requests the runtime
+/// still sends as JSON-RPC requests under SDK protocol 4. Tool calls, permission prompts,
+/// elicitations, slash commands and MCP OAuth prompts arrive as session events instead.
+- (void)attachTransportWithReadHandle:(NSFileHandle *)readHandle writeHandle:(NSFileHandle *)writeHandle {
+    self.rpcClient = [[CPJsonRpcClient alloc] init];
+
+    // Register handlers for server-to-client calls
+    [self registerServerHandlers];
+
+    // Handle notifications (session events)
+    __weak typeof(self) weakSelf = self;
+    self.rpcClient.notificationHandler = ^(NSString *method, NSDictionary<NSString *, id> *params) {
+        [weakSelf handleNotification:method params:params];
+    };
+
+    [self.rpcClient startWithReadHandle:readHandle writeHandle:writeHandle];
+}
+
+/// Connects to a runtime over already-open pipes without spawning a process; the
+/// `connect` / `ping` handshake is skipped. Used by the SDK's tests to drive the client with a
+/// scripted JSON-RPC peer.
+- (void)connectForTestingWithReadHandle:(NSFileHandle *)readHandle writeHandle:(NSFileHandle *)writeHandle {
+    [self attachTransportWithReadHandle:readHandle writeHandle:writeHandle];
+    self.connectionState = CPConnectionStateConnected;
+}
+
 - (void)stopWithCompletion:(void (^)(NSError * _Nullable))completion {
     dispatch_async(self.clientQueue, ^{
         [self.rpcClient stop];
@@ -355,8 +374,14 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
         self.cliProcess = nil;
         self.connectionState = CPConnectionStateDisconnected;
 
+        NSArray<CPCopilotSession *> *openSessions = nil;
         @synchronized (self.sessions) {
+            openSessions = self.sessions.allValues;
             [self.sessions removeAllObjects];
+        }
+        // Handlers of a stopped client no longer run or answer.
+        for (CPCopilotSession *session in openSessions) {
+            [session markDetached];
         }
         @synchronized (self.tokenProviders) {
             [self.tokenProviders removeAllObjects];
@@ -374,25 +399,18 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
 - (void)registerServerHandlers {
     __weak typeof(self) weakSelf = self;
 
-    // Handle tool invocations from the server
-    [self.rpcClient registerRequestHandler:@"tool/invoke"
-                                   handler:^(NSDictionary<NSString *, id> *params,
-                                             void (^respond)(NSDictionary *, NSDictionary *)) {
-        [weakSelf handleToolInvocation:params respond:respond];
-    }];
-
-    // Handle permission requests
-    [self.rpcClient registerRequestHandler:@"session/permission"
-                                   handler:^(NSDictionary<NSString *, id> *params,
-                                             void (^respond)(NSDictionary *, NSDictionary *)) {
-        [weakSelf handlePermissionRequest:params respond:respond];
-    }];
-
     // Handle exit plan mode requests
     [self.rpcClient registerRequestHandler:@"exitPlanMode.request"
                                    handler:^(NSDictionary<NSString *, id> *params,
                                              void (^respond)(NSDictionary *, NSDictionary *)) {
         [weakSelf handleExitPlanModeRequest:params respond:respond];
+    }];
+
+    // Host policy pre-check (CPSessionConfig.hostPolicyPreCheck)
+    [self.rpcClient registerRequestHandler:@"hostPolicy.preCheck"
+                                   handler:^(NSDictionary<NSString *, id> *params,
+                                             void (^respond)(NSDictionary *, NSDictionary *)) {
+        [weakSelf handleHostPolicyPreCheck:params respond:respond];
     }];
 
     // ask_user questions (CPSessionConfig.userInputHandler)
@@ -674,44 +692,17 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
     });
 }
 
-- (void)handleToolInvocation:(NSDictionary *)params
-                     respond:(void (^)(NSDictionary *, NSDictionary *))respond {
-    NSString *sessionId = params[@"sessionId"] ?: @"";
-    CPCopilotSession *session = nil;
-
-    @synchronized (self.sessions) {
-        session = self.sessions[sessionId];
-    }
-
+/// `hostPolicy.preCheck` {sessionId, requestId, permissionRequest, promptRequest, agentMode?,
+/// policyRevision} -> {decision, policyRevision}. An unknown session, or one without
+/// `hostPolicyPreCheck`, fails with JSON-RPC error -32600.
+- (void)handleHostPolicyPreCheck:(NSDictionary *)params respond:(CPRpcResponder)respond {
+    CPHostPolicyPreCheckRequest *request = [[CPHostPolicyPreCheckRequest alloc] initWithDictionary:params];
+    CPCopilotSession *session = [self sessionWithId:request.sessionId];
     if (!session) {
-        respond(nil, @{@"code": @(-32603), @"message": @"Session not found"});
+        respond(nil, @{@"code": @(-32600), @"message": @"Host policy pre-check owner is unavailable"});
         return;
     }
-
-    // Dispatch tool call event
-    CPSessionEvent *event = [[CPSessionEvent alloc] initWithType:@"tool.executing" data:params];
-    [session dispatchEvent:event];
-
-    // Default response - tool not found
-    respond(@{@"textResultForLlm": @"Tool handler not implemented",
-              @"resultType": @"failure"}, nil);
-}
-
-- (void)handlePermissionRequest:(NSDictionary *)params
-                        respond:(void (^)(NSDictionary *, NSDictionary *))respond {
-    NSString *sessionId = params[@"sessionId"] ?: @"";
-    CPCopilotSession *session = nil;
-
-    @synchronized (self.sessions) {
-        session = self.sessions[sessionId];
-    }
-
-    // Default: approve all permissions
-    NSMutableDictionary *reply = [@{@"kind": @"approved"} mutableCopy];
-    if (session.config.decisionContext) {
-        reply[@"decisionContext"] = session.config.decisionContext;
-    }
-    respond(reply, nil);
+    [session handleHostPolicyPreCheck:request respond:respond];
 }
 
 - (void)handleExitPlanModeRequest:(NSDictionary *)params
@@ -867,34 +858,37 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
                                                               workspacePath:nil
                                                                   rpcClient:self.rpcClient
                                                                      config:config];
-    if (registrationId) {
-        __weak typeof(self) weakSelf = self;
-        session.onRelease = ^{
-            [weakSelf unregisterTokenProvider:registrationId];
-        };
-    }
+    __weak typeof(self) weakSelf = self;
+    __weak CPCopilotSession *weakSession = session;
+    session.onRelease = ^{
+        // A detached session no longer receives events or requests.
+        [weakSelf forgetSession:weakSession];
+        if (registrationId) [weakSelf unregisterTokenProvider:registrationId];
+    };
     CPCopilotSession *previous = nil;
     @synchronized (self.sessions) {
         previous = self.sessions[requestedId];
         self.sessions[requestedId] = session;
     }
 
+    void (^fail)(NSError *) = ^(NSError *error) {
+        [session markDetached];
+        @synchronized (self.sessions) {
+            for (NSString *key in [self.sessions allKeysForObject:session]) {
+                [self.sessions removeObjectForKey:key];
+            }
+            if (previous && !self.sessions[requestedId]) self.sessions[requestedId] = previous;
+        }
+        if (registrationId) [self unregisterTokenProvider:registrationId];
+        completion(nil, CPErrorWithPolicyHelperFailure(error));
+    };
+
     NSString *method = isResume ? @"session.resume" : @"session.create";
     [self.rpcClient sendRequest:method
                          params:params
                      completion:^(NSDictionary *result, NSError *error) {
         if (error) {
-            @synchronized (self.sessions) {
-                if (self.sessions[requestedId] == session) {
-                    if (previous) {
-                        self.sessions[requestedId] = previous;
-                    } else {
-                        [self.sessions removeObjectForKey:requestedId];
-                    }
-                }
-            }
-            if (registrationId) [self unregisterTokenProvider:registrationId];
-            completion(nil, CPErrorWithPolicyHelperFailure(error));
+            fail(error);
             return;
         }
 
@@ -907,7 +901,68 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
             session.sessionId = sessionId;
         }
         session.workspacePath = CPStringOrNil(result[@"workspacePath"]);
-        completion(session, nil);
+        [self finishOpeningSession:session config:config completion:^(NSError *setupError) {
+            if (setupError) {
+                fail(setupError);
+                return;
+            }
+            completion(session, nil);
+        }];
+    }];
+}
+
+/// Stops routing events and requests to `session` (after it is detached).
+- (void)forgetSession:(nullable CPCopilotSession *)session {
+    if (!session) return;
+    @synchronized (self.sessions) {
+        for (NSString *key in [self.sessions allKeysForObject:session]) {
+            [self.sessions removeObjectForKey:key];
+        }
+    }
+}
+
+/// Configuration that follows a successful session.create / session.resume. The host policy
+/// pre-check is declared (`session.permissions.configure`) only when
+/// `session.permissions.getCapabilities` reports `hostPolicyPreCheck: true`; MCP OAuth prompts
+/// need interest in `mcp.oauth_required`. Errors fail the create or resume.
+- (void)finishOpeningSession:(CPCopilotSession *)session
+                      config:(nullable CPSessionConfig *)config
+                  completion:(void (^)(NSError * _Nullable error))completion {
+    void (^registerOAuthInterest)(void) = ^{
+        if (!config.onMcpAuthRequest) {
+            completion(nil);
+            return;
+        }
+        [self.rpcClient sendRequest:@"session.eventLog.registerInterest"
+                             params:@{@"sessionId": session.sessionId, @"eventType": @"mcp.oauth_required"}
+                         completion:^(NSDictionary *result, NSError *error) {
+            completion(error);
+        }];
+    };
+
+    CPHostPolicyPreCheckOptions *hostPolicy = config.hostPolicyPreCheck;
+    if (!hostPolicy) {
+        registerOAuthInterest();
+        return;
+    }
+    [session getPermissionCapabilitiesWithCompletion:^(CPPermissionsCapabilities *capabilities, NSError *error) {
+        if (error) {
+            completion(error);
+            return;
+        }
+        if (![capabilities.hostPolicyPreCheck isEqual:@YES]) {
+            registerOAuthInterest();
+            return;
+        }
+        NSDictionary *declaration = @{@"hostPolicyPreCheck": @{@"enabled": @YES,
+                                                               @"policyRevision": @(hostPolicy.policyRevision)}};
+        [session configurePermissions:declaration completion:^(BOOL success, NSError *configureError) {
+            if (configureError) {
+                completion(configureError);
+                return;
+            }
+            registerOAuthInterest();
+        }];
     }];
 }
 
@@ -1014,6 +1069,40 @@ static NSError *CPErrorWithPolicyHelperFailure(NSError *error) {
                          params:@{}
                      completion:^(NSDictionary *result, NSError *error) {
         completion(error);
+    }];
+}
+
+#pragma mark - Runtime Command Catalog / Context Board
+
+- (void)listCommandsIncludingUnavailable:(nullable NSNumber *)includeUnavailable
+                       forgeAgentEnabled:(nullable NSNumber *)forgeAgentEnabled
+                              completion:(void (^)(NSArray<NSDictionary<NSString *, id> *> * _Nullable,
+                                                   NSError * _Nullable))completion {
+    NSMutableDictionary *params = [NSMutableDictionary dictionary];
+    if (includeUnavailable) params[@"includeUnavailable"] = @(includeUnavailable.boolValue);
+    if (forgeAgentEnabled) params[@"forgeAgentEnabled"] = @(forgeAgentEnabled.boolValue);
+    [self.rpcClient sendRequest:@"commands.list"
+                         params:params
+                     completion:^(NSDictionary *result, NSError *error) {
+        if (error) {
+            completion(nil, error);
+            return;
+        }
+        id commands = result[@"commands"];
+        completion([commands isKindOfClass:[NSArray class]] ? commands : @[], nil);
+    }];
+}
+
+- (void)getContextBoardConsolidationPromptWithCompletion:(void (^)(NSString * _Nullable,
+                                                                   NSError * _Nullable))completion {
+    [self.rpcClient sendRequest:@"contextBoard.getConsolidationPrompt"
+                         params:@{}
+                     completion:^(NSDictionary *result, NSError *error) {
+        if (error) {
+            completion(nil, error);
+            return;
+        }
+        completion(CPStringOrNil(result[@"prompt"]) ?: @"", nil);
     }];
 }
 

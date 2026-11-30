@@ -49,12 +49,47 @@ final class Types {
         String toolCallId
         String toolName
         Object arguments
+        /**
+         * The runtime's pending request ID for this call (the {@code requestId} of the
+         * {@code external_tool.requested} event); null when the invocation was built by hand.
+         */
+        String requestId
+        private volatile Closure progressReporter
 
         ToolInvocation(String sessionId, String toolCallId, String toolName, Object arguments) {
             this.sessionId = sessionId
             this.toolCallId = toolCallId
             this.toolName = toolName
             this.arguments = arguments
+        }
+
+        /**
+         * Reports progress for this tool call (experimental). The runtime turns each report into a
+         * {@code tool.execution_progress} session event with this call's {@code toolCallId} and the
+         * message as {@code progressMessage}. Best-effort: failures (including runtimes without
+         * {@code session.tools.reportProgress}) are ignored and never fail the tool call, and calls
+         * made after the handler returned or the session disconnected do nothing.
+         *
+         * @param message the progress message, sent verbatim
+         */
+        void reportProgress(String message) {
+            Closure reporter = progressReporter
+            if (reporter == null) return
+            try {
+                reporter.call(message)
+            } catch (Throwable ignored) {
+                // Progress is best-effort and must never fail the tool call.
+            }
+        }
+
+        /** Enables {@link #reportProgress} while the handler runs. Internal. */
+        void bindProgressReporter(Closure reporter) {
+            this.progressReporter = reporter
+        }
+
+        /** Disables {@link #reportProgress} once the handler finished. Internal. */
+        void releaseProgressReporter() {
+            this.progressReporter = null
         }
     }
 
@@ -101,21 +136,56 @@ final class Types {
     }
 
     /** Permission request from the server. */
-    @ToString(includeNames = true, excludes = ['details'])
+    @ToString(includeNames = true, excludes = ['details', 'promptRequest', 'assistedApprovalAssessment'])
     static class PermissionRequest {
         String kind
         String toolCallId
         /** The full permission request as sent by the runtime (kind-specific fields such as {@code fullCommandText}). */
         Map<String, Object> details
+        /** ID of the pending request ({@code requestId} of {@code permission.requested}). */
+        String requestId
+        /** The user-facing gate the runtime would prompt for ({@code promptRequest}), when sent. */
+        Map<String, Object> promptRequest
+        /** Agent mode captured for the request ({@code agentMode}), when sent. */
+        String agentMode
+        /** The session's permission mode ({@code permissionMode}), when sent. */
+        String permissionMode
+        /** Session that owns the request ({@code ownerSessionId}), when sent. */
+        String ownerSessionId
+        /** Assisted approval assessment ({@code assistedApprovalAssessment}), when sent. */
+        Map<String, Object> assistedApprovalAssessment
+        /** Program tool call ID ({@code programToolCallId}), when sent. */
+        String programToolCallId
     }
 
-    /** Permission request result. */
+    /**
+     * Permission decision kinds for {@link PermissionRequestResult#kind} (SDK protocol 4).
+     * {@link #NO_RESULT} leaves the request unanswered.
+     */
+    static final class PermissionResultKind {
+        static final String APPROVE_ONCE = 'approve-once'
+        static final String APPROVE_FOR_SESSION = 'approve-for-session'
+        static final String APPROVE_FOR_LOCATION = 'approve-for-location'
+        static final String REJECT = 'reject'
+        static final String USER_NOT_AVAILABLE = 'user-not-available'
+        static final String NO_RESULT = 'no-result'
+
+        private PermissionResultKind() {}
+    }
+
+    /**
+     * Permission request result. Use the {@link PermissionResultKind} kinds; the legacy kinds
+     * {@code 'approved'} and {@code 'denied-...'} are still accepted and are sent as
+     * {@code approve-once} and {@code reject}.
+     */
     @ToString(includeNames = true)
     static class PermissionRequestResult {
         String kind
         List<Object> rules
         /** Opaque context forwarded on permission replies. */
         Map<String, Object> decisionContext
+        /** Optional feedback sent with a {@code reject} decision. */
+        String feedback
 
         PermissionRequestResult() {}
         PermissionRequestResult(String kind) { this.kind = kind }
@@ -274,6 +344,12 @@ final class Types {
         String parentId
         String agentId
         Boolean ephemeral
+        /**
+         * ISO 8601 time the event originally happened, set on copies recorded later (for example a
+         * sub-agent's event forwarded to its parent, whose {@link #timestamp} is when the copy was
+         * recorded); null otherwise.
+         */
+        String occurredAt
     }
 
     /** Provider configuration for BYOK. */
@@ -333,7 +409,7 @@ final class Types {
         }
     }
 
-    /** MCP server configuration. */
+    /** MCP server configuration (local/stdio servers use {@code command}, remote http/sse servers {@code url}). */
     @ToString(includeNames = true)
     static class MCPServerConfig {
         List<String> tools
@@ -345,6 +421,36 @@ final class Types {
         String cwd
         String url
         Map<String, String> headers
+        /**
+         * Tool deferral ({@link McpDeferTools}): {@code 'never'} keeps the server's tools in the
+         * model's initial tool list even when tool search is enabled, {@code 'auto'} lets the runtime
+         * defer them behind tool search, and null uses the runtime default. Sent only when set.
+         */
+        String deferTools
+
+        /** Converts this configuration to its wire map, omitting unset fields. */
+        Map<String, Object> toMap() {
+            Map<String, Object> wire = [:]
+            if (tools != null) wire.tools = tools
+            if (type != null) wire.type = type
+            if (timeout != null) wire.timeout = timeout
+            if (command != null) wire.command = command
+            if (args != null) wire.args = args
+            if (env != null) wire.env = env
+            if (cwd != null) wire.cwd = cwd
+            if (url != null) wire.url = url
+            if (headers != null) wire.headers = headers
+            if (deferTools != null) wire.deferTools = deferTools
+            wire
+        }
+    }
+
+    /** Values of {@link MCPServerConfig#deferTools} (wire {@code deferTools}). */
+    static final class McpDeferTools {
+        static final String AUTO = 'auto'
+        static final String NEVER = 'never'
+
+        private McpDeferTools() {}
     }
 
     /** Custom agent configuration. */
@@ -360,6 +466,33 @@ final class Types {
         List<String> skills
         /** JSON schema declaring a factory's arguments. */
         Map<String, Object> argsSchema
+
+        /** Converts this configuration to its wire map, omitting unset fields. */
+        Map<String, Object> toMap() {
+            Map<String, Object> wire = [:]
+            if (name != null) wire.name = name
+            if (displayName != null) wire.displayName = displayName
+            if (description != null) wire.description = description
+            if (tools != null) wire.tools = tools
+            if (prompt != null) wire.prompt = prompt
+            if (mcpServers != null) wire.mcpServers = Types.mcpServersToWire(mcpServers)
+            if (infer != null) wire.infer = infer
+            if (skills != null) wire.skills = skills
+            if (argsSchema != null) wire.argsSchema = argsSchema
+            wire
+        }
+    }
+
+    /**
+     * Converts an MCP server map to its wire shape: {@link MCPServerConfig} values become maps
+     * without unset fields, other values pass through.
+     */
+    static Map<String, Object> mcpServersToWire(Map<?, ?> servers) {
+        Map<String, Object> wire = [:]
+        servers.each { Object name, Object server ->
+            wire.put(String.valueOf(name), server instanceof MCPServerConfig ? ((MCPServerConfig) server).toMap() : server)
+        }
+        wire
     }
 
     /** Infinite session configuration. */
@@ -1567,6 +1700,182 @@ final class Types {
             PermissionsExtensionApprovalsRevokeResult result = new PermissionsExtensionApprovalsRevokeResult()
             if (map != null) result.revoked = map.get('revoked') == Boolean.TRUE
             result
+        }
+    }
+
+    // --- v3.2.0: tool progress, extension sources, host policy pre-check ---
+
+    /** Data of a {@code tool.execution_progress} event, emitted for each tool progress report. */
+    @ToString(includeNames = true)
+    static class ToolExecutionProgressData {
+        /** The session event type carrying this data. */
+        static final String EVENT_TYPE = 'tool.execution_progress'
+
+        /** Tool call this progress belongs to. */
+        String toolCallId
+        /** The reported message, verbatim. */
+        String progressMessage
+
+        /**
+         * Reads the progress data of a {@code tool.execution_progress} event.
+         *
+         * @param event the session event
+         * @return the data, or null when the event is not a progress event
+         */
+        static ToolExecutionProgressData fromEvent(SessionEvent event) {
+            if (event == null || event.type != EVENT_TYPE || event.data == null) return null
+            Object toolCallId = event.data.get('toolCallId')
+            Object message = event.data.get('progressMessage')
+            ToolExecutionProgressData progress = new ToolExecutionProgressData()
+            progress.toolCallId = toolCallId instanceof String ? (String) toolCallId : null
+            progress.progressMessage = message instanceof String ? (String) message : ''
+            progress
+        }
+    }
+
+    /**
+     * Extension discovery sources (session option {@code extensionSources}). Only the flags that
+     * are set are sent; for example {@code plugins: false} excludes plugin extension processes. It
+     * neither enables extensions nor grants trust, and warm resumes cannot change source overrides.
+     */
+    @ToString(includeNames = true)
+    static class ExtensionSources {
+        /** Discover personal extensions when true; exclude them when false. */
+        Boolean user
+        /** Discover project extensions when true; exclude them when false. */
+        Boolean project
+        /** Permit extensions from otherwise-active plugins (runtime default true). */
+        Boolean plugins
+
+        /** Converts these sources to their wire map, omitting unset flags. */
+        Map<String, Object> toMap() {
+            Map<String, Object> wire = [:]
+            if (user != null) wire.user = user
+            if (project != null) wire.project = project
+            if (plugins != null) wire.plugins = plugins
+            wire
+        }
+    }
+
+    /** Decisions of a host policy pre-check ({@link HostPolicyPreCheckOptions#onRequest}). */
+    static final class HostPolicyPreCheckDecision {
+        /** The request proceeds. */
+        static final String APPROVE = 'approve'
+        /** The request goes to the normal Assisted Permissions flow. */
+        static final String DEFER = 'defer'
+
+        private HostPolicyPreCheckDecision() {}
+    }
+
+    /**
+     * Host policy pre-check (experimental; session option {@code hostPolicyPreCheck}). It is never
+     * sent in the session payload: after create/resume the SDK calls
+     * {@code session.permissions.getCapabilities} and, only when the runtime reports
+     * {@code hostPolicyPreCheck: true}, enables it with {@code session.permissions.configure}.
+     * Re-supply it on resume; unsupported and remote runtimes ignore it.
+     */
+    @ToString(includeNames = true, excludes = ['onRequest'])
+    static class HostPolicyPreCheckOptions {
+        /** Host policy revision, from 0 to 2^53-1. */
+        long policyRevision
+        /**
+         * Closure receiving a {@link HostPolicyPreCheckRequest} and returning a
+         * {@link HostPolicyPreCheckResult}, a map with {@code decision} and {@code policyRevision},
+         * or a {@link HostPolicyPreCheckDecision} string (answered with the request's revision). It
+         * must decide without prompting or side effects.
+         */
+        Closure onRequest
+    }
+
+    /** A {@code hostPolicy.preCheck} request from the runtime. */
+    @ToString(includeNames = true, excludes = ['permissionRequest', 'promptRequest'])
+    static class HostPolicyPreCheckRequest {
+        String sessionId
+        String requestId
+        /** The permission request being evaluated (same shape as {@code permission.requested}). */
+        Object permissionRequest
+        /** The user-facing gate the host may settle without prompting. */
+        Object promptRequest
+        /** Agent mode captured for the request, or null. */
+        String agentMode
+        /** Live host policy revision whose decision the runtime will accept. */
+        long policyRevision
+
+        @SuppressWarnings('unchecked')
+        static HostPolicyPreCheckRequest fromMap(Map<String, Object> map) {
+            HostPolicyPreCheckRequest request = new HostPolicyPreCheckRequest()
+            request.sessionId = map.get('sessionId') as String
+            request.requestId = map.get('requestId') as String
+            request.permissionRequest = map.get('permissionRequest')
+            request.promptRequest = map.get('promptRequest')
+            request.agentMode = map.get('agentMode') as String
+            Object revision = map.get('policyRevision')
+            request.policyRevision = revision instanceof Number ? ((Number) revision).longValue() : 0L
+            request
+        }
+    }
+
+    /** Answer to a {@code hostPolicy.preCheck} request. */
+    @ToString(includeNames = true)
+    static class HostPolicyPreCheckResult {
+        /** {@link HostPolicyPreCheckDecision#APPROVE} or {@link HostPolicyPreCheckDecision#DEFER}. */
+        String decision
+        /** Policy revision used for the decision. */
+        long policyRevision
+
+        HostPolicyPreCheckResult() {}
+        HostPolicyPreCheckResult(String decision, long policyRevision) {
+            this.decision = decision
+            this.policyRevision = policyRevision
+        }
+
+        Map<String, Object> toMap() {
+            [decision: decision, policyRevision: policyRevision] as Map<String, Object>
+        }
+    }
+
+    /** Result of {@code CopilotSession.getPermissionCapabilities} ({@code session.permissions.getCapabilities}). */
+    @ToString(includeNames = true)
+    static class PermissionsCapabilities {
+        /** Whether LLM-assisted approval is enabled for this session. */
+        boolean assistedApproval
+        /** Whether managed policy currently permits unconditional approval. */
+        boolean bypassPermissions
+        /** Whether the session supports the host policy pre-check; null when the runtime does not say. */
+        Boolean hostPolicyPreCheck
+
+        static PermissionsCapabilities fromMap(Map<String, Object> map) {
+            PermissionsCapabilities capabilities = new PermissionsCapabilities()
+            if (map == null) return capabilities
+            capabilities.assistedApproval = map.get('assistedApproval') == Boolean.TRUE
+            capabilities.bypassPermissions = map.get('bypassPermissions') == Boolean.TRUE
+            Object preCheck = map.get('hostPolicyPreCheck')
+            capabilities.hostPolicyPreCheck = preCheck instanceof Boolean ? (Boolean) preCheck : null
+            capabilities
+        }
+    }
+
+    /**
+     * Parameters of {@code CopilotSession.configurePermissions} ({@code session.permissions.configure},
+     * experimental). Every field is optional and only set fields are sent.
+     */
+    @ToString(includeNames = true)
+    static class PermissionsConfigureParams {
+        /** Host policy pre-check declaration: {@code [enabled: true, policyRevision: 1]}. */
+        Map<String, Object> hostPolicyPreCheck
+        Boolean approveAllToolPermissionRequests
+        Boolean approveAllReadPermissionRequests
+        String assistedApprovalInstructions
+        Boolean hostPolicyPermissionHandler
+
+        Map<String, Object> toMap() {
+            Map<String, Object> wire = [:]
+            if (hostPolicyPreCheck != null) wire.hostPolicyPreCheck = hostPolicyPreCheck
+            if (approveAllToolPermissionRequests != null) wire.approveAllToolPermissionRequests = approveAllToolPermissionRequests
+            if (approveAllReadPermissionRequests != null) wire.approveAllReadPermissionRequests = approveAllReadPermissionRequests
+            if (assistedApprovalInstructions != null) wire.assistedApprovalInstructions = assistedApprovalInstructions
+            if (hostPolicyPermissionHandler != null) wire.hostPolicyPermissionHandler = hostPolicyPermissionHandler
+            wire
         }
     }
 }

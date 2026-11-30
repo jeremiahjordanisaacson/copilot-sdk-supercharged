@@ -21,7 +21,9 @@ import {
     type CopilotSession,
     type CreateSessionOptions,
     type ManagedSettingsResolvedData,
+    type PermissionHandler,
     type ResumeSessionOptions,
+    type SessionOptionsBase,
     type Tool,
     type ToolShellOutputData,
 } from "copilot-sdk-supercharged";
@@ -38,20 +40,27 @@ import { assertSdkProtocolVersion } from "./sdkProtocolVersion.js";
 import { applyEmptyModeSessionDefaults, groupSessionParams } from "./sessionParams.js";
 
 import {
+    TOOL_EXECUTION_PROGRESS_EVENT,
     TOOL_SHELL_OUTPUT_EVENT,
     type AuditReport,
     type AutoTier,
+    type CommandList,
     type CopilotSolidityClientOptions,
     type GasReport,
     type GeneratedTestSuite,
     type GitHubTokenProvider,
+    type McpAuthHandler,
     type McpSecretsSaveResult,
     type ModelSwitchAutoTierResult,
     type PermissionModeSetResult,
+    type PermissionsCapabilities,
+    type PermissionsConfigureParams,
+    type PermissionsConfigureResult,
     type PermissionsExtensionApprovalsGrantResult,
     type PermissionsExtensionApprovalsListResult,
     type PermissionsExtensionApprovalsRevokeResult,
     type PolicyHelperFailure,
+    type RuntimeCommandCatalogRequest,
     type SessionStartError,
     type SolidityClientMode,
     type SoliditySessionConfig,
@@ -59,6 +68,7 @@ import {
     type SolidityUpstreamSessionOptions,
     type SessionEventEnvelope,
     type TestFramework,
+    type ToolExecutionProgressData,
 } from "./types.js";
 
 /** Session options accepted by {@link CopilotSolidityClient.createSession} and `resumeSession`. */
@@ -86,6 +96,23 @@ const SOLIDITY_SYSTEM_PROMPT = [
 // Client
 // ---------------------------------------------------------------------------
 
+/**
+ * Solidity-focused Copilot client built on the base `CopilotClient`.
+ *
+ * Sessions created or resumed with a config are owned by the base client,
+ * which implements the SDK protocol 4 request flows: custom tool calls
+ * (`external_tool.requested`), permission prompts (`permission.requested`),
+ * elicitations (`elicitation.requested`), slash commands (`command.execute`)
+ * and MCP OAuth (`mcp.oauth_required`) arrive as broadcast session events, and
+ * the registered handlers are answered with
+ * `session.tools.handlePendingToolCall`,
+ * `session.permissions.handlePendingPermissionRequest`,
+ * `session.ui.handlePendingElicitation`,
+ * `session.commands.handlePendingCommand` and
+ * `session.mcp.oauth.handlePendingRequest`. This client adapts the Solidity
+ * handler shapes to those flows: legacy permission result kinds are sent in
+ * their protocol 4 form and string MCP OAuth tokens are sent as token results.
+ */
 export class CopilotSolidityClient {
     /** The underlying base SDK client. */
     public readonly client: CopilotClient;
@@ -240,6 +267,39 @@ export class CopilotSolidityClient {
     }
 
     // -----------------------------------------------------------------------
+    // Runtime command catalog and context board (experimental)
+    // -----------------------------------------------------------------------
+
+    /**
+     * List the runtime's slash command catalog without a session
+     * (`commands.list`, experimental). `includeUnavailable: true` adds the
+     * commands that need session state, authentication or a synced session,
+     * with their argument grammar; `forgeAgentEnabled: true` shows Forge
+     * chronicle choices (metadata only). Only the options you set are sent.
+     * Each entry has `name`, `description`, `kind` and
+     * `allowDuringAgentExecution`, plus optional `aliases`, `input`,
+     * `displayName`, ... This is not the session-scoped `session.commands.list`.
+     */
+    async listCommands(options: RuntimeCommandCatalogRequest = {}): Promise<CommandList> {
+        const params: RuntimeCommandCatalogRequest = {};
+        if (options.includeUnavailable !== undefined)
+            params.includeUnavailable = options.includeUnavailable;
+        if (options.forgeAgentEnabled !== undefined)
+            params.forgeAgentEnabled = options.forgeAgentEnabled;
+        return this.client.rpc.commands.list(params);
+    }
+
+    /**
+     * Return the runtime-owned instructions for an agent that consolidates a
+     * session context board (`contextBoard.getConsolidationPrompt`,
+     * experimental).
+     */
+    async getContextBoardConsolidationPrompt(): Promise<string> {
+        const { prompt } = await this.client.rpc.contextBoard.getConsolidationPrompt();
+        return prompt;
+    }
+
+    // -----------------------------------------------------------------------
     // Foreground session management
     // -----------------------------------------------------------------------
 
@@ -303,10 +363,7 @@ export class CopilotSolidityClient {
         if (config === undefined) {
             return this.sendRawSessionRequest("session.resume", { sessionId }, true);
         }
-        const resumeConfig = groupSessionParams(
-            this.buildFlatSessionConfig(config, "resume"),
-            true,
-        ) as ResumeSessionOptions;
+        const resumeConfig = this.prepareSessionConfig(config, "resume") as ResumeSessionOptions;
         return withPolicyHelperFailure(() => this.client.resumeSession(sessionId, resumeConfig));
     }
 
@@ -375,11 +432,28 @@ export class CopilotSolidityClient {
     async createSession(
         config: SoliditySessionOptions = {},
     ): Promise<CopilotSession> {
-        const sessionConfig = groupSessionParams(
-            this.buildFlatSessionConfig(config, "create"),
-            false,
-        ) as CreateSessionOptions;
+        const sessionConfig = this.prepareSessionConfig(config, "create") as CreateSessionOptions;
         return withPolicyHelperFailure(() => this.client.createSession(sessionConfig));
+    }
+
+    /**
+     * The grouped base-SDK options for {@link createSession} /
+     * {@link resumeSession}: the flat session payload grouped for SDK protocol
+     * 4, with the permission handler (`permissions.onRequest`, flat or grouped)
+     * wrapped so legacy result kinds reach the runtime as protocol 4 decisions.
+     */
+    private prepareSessionConfig(
+        config: SoliditySessionOptions,
+        mode: "create" | "resume",
+    ): Record<string, unknown> {
+        const grouped = groupSessionParams(this.buildFlatSessionConfig(config, mode), mode === "resume");
+        const permissions = grouped.permissions as { onRequest?: unknown } | undefined;
+        if (typeof permissions?.onRequest === "function") {
+            permissions.onRequest = withProtocol4PermissionResults(
+                permissions.onRequest as PermissionHandler,
+            );
+        }
+        return grouped;
     }
 
     /**
@@ -469,6 +543,8 @@ export class CopilotSolidityClient {
         if (Object.keys(capi).length > 0) params.capi = capi;
         if (options.expAssignments !== undefined)
             params.expAssignments = options.expAssignments;
+        if (options.onMcpAuthRequest !== undefined)
+            params.onMcpAuthRequest = adaptMcpAuthHandler(options.onMcpAuthRequest);
         if (options.bearerTokenProvider !== undefined)
             params.bearerTokenProvider = options.bearerTokenProvider;
         if (options.rewindEnabled !== undefined)
@@ -533,6 +609,14 @@ export class CopilotSolidityClient {
         if (options.models !== undefined) params.models = options.models;
         if (options.defaultProvider !== undefined)
             params.defaultProvider = options.defaultProvider;
+        // --- v3.2.0: root extensionSources / extensionPaths (an empty list is
+        // sent), and the host policy pre-check (permissions.hostPolicyPreCheck) ---
+        if (options.extensionSources !== undefined)
+            params.extensionSources = options.extensionSources;
+        if (options.extensionPaths !== undefined)
+            params.extensionPaths = options.extensionPaths;
+        if (options.hostPolicyPreCheck !== undefined)
+            params.hostPolicyPreCheck = options.hostPolicyPreCheck;
         if (mode === "create") {
             if (options.name !== undefined) params.name = options.name;
             if (options.trustWorkingDirectory !== undefined)
@@ -645,6 +729,44 @@ export class CopilotSolidityClient {
     }
 
     /**
+     * Read a session's permission capabilities
+     * (`session.permissions.getCapabilities`, experimental):
+     * `assistedApproval`, `bypassPermissions` and, when the runtime reports
+     * it, `hostPolicyPreCheck`.
+     */
+    async getPermissionCapabilities(session: CopilotSession): Promise<PermissionsCapabilities> {
+        return session.rpc.permissions.getCapabilities();
+    }
+
+    /**
+     * Update a session's permission policy (`session.permissions.configure`,
+     * experimental), for example `{ hostPolicyPreCheck: { enabled: true,
+     * policyRevision } }`, `approveAllToolPermissionRequests` or
+     * `assistedApprovalInstructions`. Omitted fields stay unchanged.
+     */
+    async configurePermissions(
+        session: CopilotSession,
+        params: PermissionsConfigureParams,
+    ): Promise<PermissionsConfigureResult> {
+        return session.rpc.permissions.configure(params);
+    }
+
+    /**
+     * Report progress for a pending tool call by its runtime request ID
+     * (`session.tools.reportProgress`, experimental): the `requestId` of the
+     * `external_tool.requested` event. Tool handlers should call
+     * `invocation.reportProgress(message)` instead, which is best-effort; this
+     * raw call rejects on errors (runtimes without the method answer -32601).
+     */
+    async reportToolProgress(
+        session: CopilotSession,
+        requestId: string,
+        message: string,
+    ): Promise<void> {
+        await session.rpc.tools.reportProgress({ requestId, message });
+    }
+
+    /**
      * Subscribe to live shell output (`tool.shell_output` events: `toolCallId`,
      * `text`, `sequence`, and `stream` of `"stdout"` / `"stderr"`, omitted for
      * stdout). Chunks are ephemeral and never replayed. Returns an unsubscribe
@@ -655,6 +777,24 @@ export class CopilotSolidityClient {
         handler: (output: ToolShellOutputData) => void,
     ): () => void {
         return session.on(TOOL_SHELL_OUTPUT_EVENT, (event) => handler(event.data));
+    }
+
+    /**
+     * Subscribe to tool progress reports (`tool.execution_progress` events,
+     * experimental): the `toolCallId` and the `progressMessage` a tool handler
+     * reported with `invocation.reportProgress`. Returns an unsubscribe
+     * function.
+     */
+    onToolProgress(
+        session: CopilotSession,
+        handler: (progress: ToolExecutionProgressData) => void,
+    ): () => void {
+        return session.on(TOOL_EXECUTION_PROGRESS_EVENT, (event) =>
+            handler({
+                toolCallId: event.data.toolCallId,
+                progressMessage: event.data.progressMessage,
+            }),
+        );
     }
 
     /** Session options for the one-shot helpers (only the Solidity tools in `"empty"` mode). */
@@ -1016,6 +1156,68 @@ function wrapGitHubTokenProvider(provider: GitHubTokenProvider): GitHubTokenProv
         throw new Error(
             'gitHubToken.getToken: provider must return { kind: "token", accessToken, expiresIn } or { kind: "cancelled" }',
         );
+    };
+}
+
+/**
+ * The protocol 4 form of a permission decision. The runtime accepts the legacy
+ * kinds at the RPC but then fails the tool (`unknown variant`), so
+ * `"approved"` becomes `"approve-once"` and every `"denied-*"` kind becomes
+ * `"reject"` (keeping `feedback`). Attributed results are mapped inside; other
+ * results pass through unchanged.
+ */
+function toProtocol4PermissionResult(result: unknown): unknown {
+    if (result === null || typeof result !== "object") {
+        return result;
+    }
+    const decision = result as { kind?: unknown; feedback?: unknown; result?: unknown };
+    if (decision.kind === "attributed") {
+        return { ...decision, result: toProtocol4PermissionResult(decision.result) };
+    }
+    if (decision.kind === "approved") {
+        return { kind: "approve-once" };
+    }
+    if (typeof decision.kind === "string" && decision.kind.startsWith("denied")) {
+        return typeof decision.feedback === "string"
+            ? { kind: "reject", feedback: decision.feedback }
+            : { kind: "reject" };
+    }
+    return result;
+}
+
+/**
+ * Wrap a permission handler so the base client answers
+ * `session.permissions.handlePendingPermissionRequest` with protocol 4
+ * decision kinds (see {@link toProtocol4PermissionResult}). A handler that
+ * throws is still answered with `user-not-available` by the base client.
+ */
+function withProtocol4PermissionResults(handler: PermissionHandler): PermissionHandler {
+    return async (request, invocation) =>
+        toProtocol4PermissionResult(await handler(request, invocation)) as Awaited<
+            ReturnType<PermissionHandler>
+        >;
+}
+
+/** The base client's MCP OAuth handler (`mcp.onAuthRequest`). */
+type BaseMcpAuthHandler = NonNullable<NonNullable<SessionOptionsBase["mcp"]>["onAuthRequest"]>;
+
+/**
+ * Adapt a Solidity {@link McpAuthHandler}, which returns an access token
+ * string, to the base client's MCP OAuth handler, which answers
+ * `mcp.oauth_required` with `session.mcp.oauth.handlePendingRequest`: a
+ * non-empty token is sent as `{ kind: "token", accessToken }`, and no token
+ * cancels the request. Results already in the base SDK's form pass through.
+ */
+function adaptMcpAuthHandler(handler: McpAuthHandler): BaseMcpAuthHandler {
+    return async (request, context) => {
+        const result: unknown = await handler(
+            request as unknown as Record<string, unknown>,
+            context,
+        );
+        if (typeof result === "string") {
+            return result.length > 0 ? { accessToken: result } : null;
+        }
+        return (result ?? null) as Awaited<ReturnType<BaseMcpAuthHandler>>;
     };
 }
 

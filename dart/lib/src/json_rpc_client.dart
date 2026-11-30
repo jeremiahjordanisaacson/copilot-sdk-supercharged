@@ -24,8 +24,9 @@ class _PendingRequest {
   });
 }
 
-/// Callback for server-to-client JSON-RPC requests (e.g. tool.call).
-/// Returns the result to send back.
+/// Callback for server-to-client JSON-RPC requests (e.g. `userInput.request`).
+/// Returns the result to send back. Throw a [JsonRpcError] to answer with a
+/// specific error code; any other error is answered as -32603.
 typedef RequestHandler = Future<dynamic> Function(dynamic params);
 
 /// JSON-RPC 2.0 client using Content-Length header framing.
@@ -91,6 +92,24 @@ class JsonRpcClient {
     }
 
     final id = _nextId++;
+    final message = <String, dynamic>{
+      'jsonrpc': '2.0',
+      'id': id,
+      'method': method,
+    };
+    if (params != null) {
+      message['params'] = params;
+    }
+
+    // Encode first: parameters that cannot be encoded fail this call instead
+    // of leaving a pending request behind.
+    final String json;
+    try {
+      json = jsonEncode(message);
+    } catch (e) {
+      return Future.error(e);
+    }
+
     final completer = Completer<dynamic>();
 
     Timer? timer;
@@ -113,16 +132,7 @@ class JsonRpcClient {
       timeoutTimer: timer,
     );
 
-    final message = <String, dynamic>{
-      'jsonrpc': '2.0',
-      'id': id,
-      'method': method,
-    };
-    if (params != null) {
-      message['params'] = params;
-    }
-
-    _writeMessage(message);
+    _writeEncoded(json);
     return completer.future;
   }
 
@@ -168,7 +178,10 @@ class JsonRpcClient {
   // ---------------------------------------------------------------------------
 
   void _writeMessage(Map<String, dynamic> message) {
-    final json = jsonEncode(message);
+    _writeEncoded(jsonEncode(message));
+  }
+
+  void _writeEncoded(String json) {
     final bytes = utf8.encode(json);
     final header = 'Content-Length: ${bytes.length}\r\n\r\n';
     try {
@@ -315,6 +328,16 @@ class JsonRpcClient {
         'jsonrpc': '2.0',
         'id': id,
         'result': result,
+      });
+    } on JsonRpcError catch (e) {
+      _writeMessage({
+        'jsonrpc': '2.0',
+        'id': id,
+        'error': {
+          'code': e.code,
+          'message': e.message,
+          if (e.data != null) 'data': e.data,
+        },
       });
     } catch (e) {
       _writeMessage({

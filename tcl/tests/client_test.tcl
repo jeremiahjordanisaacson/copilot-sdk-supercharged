@@ -74,6 +74,11 @@ test types-client-opts-custom "make_client_options with custom values" -body {
     list [dict get $opts cli_path] [dict get $opts log_level]
 } -result [list "/usr/bin/copilot" "debug"]
 
+test client-cli-log-level "the default log level warn is sent as the CLI's warning" -body {
+    list [::copilot::client::_cli_log_level warn] [::copilot::client::_cli_log_level debug] \
+        [::copilot::client::_cli_log_level error]
+} -result [list warning debug error]
+
 test types-client-opts-invalid "make_client_options rejects unknown keys" -body {
     catch {::copilot::types::make_client_options bogus_key "val"} err
     set err
@@ -497,9 +502,14 @@ test permission-decisions "permission handler results map to protocol 4 decision
         [::copilot::session::permission_decision_json 0] \
         [::copilot::session::permission_decision_json [dict create kind reject feedback "Not now"]] \
         [::copilot::session::permission_decision_json denied-by-rules] \
-        [::copilot::session::permission_decision_json no-result]
+        [::copilot::session::permission_decision_json no-result] \
+        [::copilot::session::permission_decision_json denied-interactively-by-user] \
+        [::copilot::session::permission_decision_json [dict create kind denied-no-approval-rule-and-could-not-request-from-user]] \
+        [::copilot::session::permission_decision_json approve-for-location] \
+        [::copilot::session::permission_decision_json user-not-available]
 } -result [list {{"kind":"approve-once"}} {{"kind":"approve-once"}} {{"kind":"reject"}} \
-    {{"kind":"reject","feedback":"Not now"}} {{"kind":"user-not-available"}} {}]
+    {{"kind":"reject","feedback":"Not now"}} {{"kind":"reject"}} {} {{"kind":"reject"}} \
+    {{"kind":"reject"}} {{"kind":"approve-for-location"}} {{"kind":"user-not-available"}}]
 
 test permission-wire-flags "permission handler and skip_permission reach the wire" -body {
     ::copilot::tools::clear_tools
@@ -606,8 +616,377 @@ test user-input-reply "userInput.request passes image constraints, requestId, an
     {{"answer":"","wasFreeform":true,"attachments":[{"type":"image","data":"aGk=","mimeType":"image/png","description":"A screenshot"}]}} \
     true]
 
+# ---- v3.2.0: protocol 4 event dispatch and new options -------------------------
+
+# A pipe that captures the frames the SDK writes (or feeds the frames it reads).
+proc ::test_pipe {} {
+    lassign [chan pipe] rd wr
+    fconfigure $rd -translation binary -buffering full -blocking 1
+    fconfigure $wr -translation binary -buffering full -blocking 1
+    return [list $rd $wr]
+}
+
+# Process a JSON-RPC message (JSON text) as if the SDK had read it from the CLI.
+proc ::test_incoming {wr json} {
+    ::copilot::session::_process_incoming $wr [::test_decode $json] ""
+}
+
+# The frames written to wr so far, as decoded dicts.
+proc ::test_frames {rd wr} {
+    ::copilot::jsonrpc::write_frame $wr {{"sentinel":true}}
+    set frames {}
+    while {1} {
+        set msg [::copilot::jsonrpc::read_message $rd]
+        if {[dict exists $msg sentinel]} {
+            break
+        }
+        lappend frames $msg
+    }
+    return $frames
+}
+
+# The method and params of every request in frames.
+proc ::test_calls {frames} {
+    set out {}
+    foreach frame $frames {
+        if {[dict exists $frame method]} {
+            lappend out [dict get $frame method] [dict get $frame params]
+        }
+    }
+    return $out
+}
+
+proc ::test_event {sid type data} {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"$sid\",\"event\":{\"type\":\"$type\",\"data\":$data}}}"
+}
+
+proc ::test_response {id result} {
+    return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+proc ::test_one_session {args} {
+    set ::copilot::session::sessions [dict create h1 [dict create session_id s1 listeners {} \
+        config [::copilot::types::make_session_config {*}$args]]]
+}
+
+test event-tool-dispatch "external_tool.requested runs owned tools and answers with handlePendingToolCall" -setup {
+    ::copilot::tools::clear_tools
+    ::copilot::tools::define_tool echo "Echo" [list apply {{p} {
+        set ::test_invocation [::copilot::tools::current_invocation]
+        return "echo:[dict get $p text]"
+    }}]
+    ::copilot::tools::define_tool boom "Fails" [list apply {{p} { error "kaboom" }}]
+    ::test_one_session
+    lassign [::test_pipe] ::test_rd ::test_wr
+} -body {
+    ::test_incoming $::test_wr [::test_event s1 external_tool.requested \
+        {{"requestId":"r1","sessionId":"s1","toolCallId":"tc1","toolName":"echo","arguments":{"text":"hi"}}}]
+    ::test_incoming $::test_wr [::test_event s1 external_tool.requested \
+        {{"requestId":"r2","toolCallId":"tc2","toolName":"boom","arguments":{}}}]
+    # Tools owned by another connection, or declared without a handler, are not answered
+    ::test_incoming $::test_wr [::test_event s1 external_tool.requested \
+        {{"requestId":"r3","toolCallId":"tc3","toolName":"not_mine","arguments":{}}}]
+    ::test_incoming $::test_wr [::test_event s1 external_tool.requested \
+        {{"requestId":"r4","toolCallId":"tc4","toolName":"echo","hasHandler":false,"arguments":{"text":"x"}}}]
+    set wire [::test_decode [::copilot::tools::tools_to_wire_json]]
+    list [::test_calls [::test_frames $::test_rd $::test_wr]] \
+        [dict get $::test_invocation request_id] [dict get $::test_invocation tool_call_id] \
+        [dict get [lindex $wire 0] hasHandler] [::copilot::tools::current_invocation]
+} -cleanup {
+    close $::test_rd
+    close $::test_wr
+    ::copilot::tools::clear_tools
+    set ::copilot::session::sessions [dict create]
+} -result [list [list \
+    session.tools.handlePendingToolCall {sessionId s1 requestId r1 result echo:hi} \
+    session.tools.handlePendingToolCall {sessionId s1 requestId r2 error {Tool error (boom): kaboom}}] \
+    r1 tc1 true {}]
+
+test event-tool-progress "report_progress sends session.tools.reportProgress only while the handler runs" -setup {
+    ::copilot::tools::clear_tools
+    ::copilot::tools::define_tool encrypt "Encrypt" [list apply {{p} {
+        set ::test_saved [::copilot::tools::current_invocation]
+        ::copilot::tools::report_progress "encrypting"
+        return HELLO
+    }}]
+    ::test_one_session
+    lassign [::test_pipe] ::test_rd ::test_wr
+} -body {
+    ::test_incoming $::test_wr [::test_event s1 external_tool.requested \
+        {{"requestId":"r1","toolCallId":"tc1","toolName":"encrypt","arguments":{"input":"Hello"}}}]
+    set frames [::test_frames $::test_rd $::test_wr]
+    # A method-not-found reply to the report is ignored
+    set ::copilot::session::last_rpc_error {}
+    ::test_incoming $::test_wr "{\"jsonrpc\":\"2.0\",\"id\":[dict get [lindex $frames 0] id],\"error\":{\"code\":-32601,\"message\":\"Unhandled method\"}}"
+    # Reports after the handler returned, or outside a handler, send nothing
+    ::copilot::tools::report_progress "late" $::test_saved
+    ::copilot::tools::report_progress "outside"
+    list [::test_calls $frames] [::test_calls [::test_frames $::test_rd $::test_wr]] \
+        $::copilot::session::last_rpc_error
+} -cleanup {
+    close $::test_rd
+    close $::test_wr
+    ::copilot::tools::clear_tools
+    set ::copilot::session::sessions [dict create]
+} -result [list [list \
+    session.tools.reportProgress {sessionId s1 requestId r1 message encrypting} \
+    session.tools.handlePendingToolCall {sessionId s1 requestId r1 result HELLO}] {} {}]
+
+test event-tool-completed "a call completed while its handler runs is not answered; duplicates are ignored" -setup {
+    ::copilot::tools::clear_tools
+    set ::test_runs 0
+    ::copilot::tools::define_tool slow "Slow" [list apply {{p} {
+        incr ::test_runs
+        # Events read while the handler waits (for example in a nested request)
+        ::test_incoming $::test_wr [::test_event s1 external_tool.requested \
+            {{"requestId":"r1","toolCallId":"tc1","toolName":"slow","arguments":{}}}]
+        ::test_incoming $::test_wr [::test_event s1 external_tool.completed {{"requestId":"r1"}}]
+        return done
+    }}]
+    ::copilot::tools::define_tool quick "Quick" [list apply {{p} { return ok }}]
+    ::test_one_session
+    lassign [::test_pipe] ::test_rd ::test_wr
+} -body {
+    ::test_incoming $::test_wr [::test_event s1 external_tool.requested \
+        {{"requestId":"r1","toolCallId":"tc1","toolName":"slow","arguments":{}}}]
+    set cancelled [::test_calls [::test_frames $::test_rd $::test_wr]]
+    ::test_incoming $::test_wr [::test_event s1 external_tool.requested \
+        {{"requestId":"r2","toolCallId":"tc2","toolName":"quick","arguments":{}}}]
+    set frames [::test_frames $::test_rd $::test_wr]
+    # external_tool.completed and a {"success":false} reply after the answer change nothing
+    ::test_incoming $::test_wr [::test_event s1 external_tool.completed {{"requestId":"r2"}}]
+    ::test_incoming $::test_wr [::test_response [dict get [lindex $frames 0] id] {{"success":false}}]
+    list $cancelled $::test_runs [::test_calls $frames] \
+        [::test_calls [::test_frames $::test_rd $::test_wr]] [dict size $::copilot::session::pending_tools]
+} -cleanup {
+    close $::test_rd
+    close $::test_wr
+    ::copilot::tools::clear_tools
+    set ::copilot::session::sessions [dict create]
+} -result [list {} 1 [list session.tools.handlePendingToolCall {sessionId s1 requestId r2 result ok}] {} 0]
+
+test event-permission-dispatch "permission.requested answers with mapped protocol 4 kinds" -setup {
+    proc ::test_perm {request} {
+        lappend ::test_perm_requests $request
+        switch -- [dict get $request request_id] {
+            p1 { return approved }
+            p2 { return denied-interactively-by-user }
+            p3 { return [dict create kind denied-by-rules] }
+            p4 { error "handler failed" }
+            default { return no-result }
+        }
+    }
+    set ::test_perm_requests {}
+    ::test_one_session on_permission_request ::test_perm
+    lassign [::test_pipe] ::test_rd ::test_wr
+} -body {
+    foreach id {p1 p2 p3 p4 p5} {
+        ::test_incoming $::test_wr [::test_event s1 permission.requested "{\"requestId\":\"$id\",\"permissionRequest\":{\"kind\":\"custom-tool\",\"toolCallId\":\"tc1\"},\"promptRequest\":{\"kind\":\"custom-tool\"},\"agentMode\":\"interactive\",\"permissionMode\":\"manual\"}"]
+    }
+    ::test_incoming $::test_wr [::test_event s1 permission.requested \
+        {{"requestId":"p6","resolvedByHook":true,"permissionRequest":{"kind":"read"}}}]
+    set first [lindex $::test_perm_requests 0]
+    list [::test_calls [::test_frames $::test_rd $::test_wr]] [llength $::test_perm_requests] \
+        [dict get $first session_id] [dict get $first kind] [dict get $first prompt_request] \
+        [dict get $first agent_mode] [dict get $first permission_mode]
+} -cleanup {
+    close $::test_rd
+    close $::test_wr
+    set ::copilot::session::sessions [dict create]
+} -result [list [list \
+    session.permissions.handlePendingPermissionRequest {sessionId s1 requestId p1 result {kind approve-once}} \
+    session.permissions.handlePendingPermissionRequest {sessionId s1 requestId p2 result {kind reject}} \
+    session.permissions.handlePendingPermissionRequest {sessionId s1 requestId p3 result {kind reject}} \
+    session.permissions.handlePendingPermissionRequest {sessionId s1 requestId p4 result {kind user-not-available}}] \
+    5 s1 custom-tool {kind custom-tool} interactive manual]
+
+test event-elicitation-command-oauth "elicitation, command, and MCP OAuth events answer with their session RPCs" -setup {
+    proc ::test_elicit {context} {
+        lappend ::test_contexts $context
+        if {[dict get $context request_id] eq "el2"} {
+            error "no UI"
+        }
+        return [dict create action accept \
+            content [::copilot::jsonrpc::json_raw {{"name":"Ada"}}] \
+            meta [::copilot::jsonrpc::json_raw {{"k":"v"}}]]
+    }
+    proc ::test_deploy {context} {
+        set ::test_command_context $context
+    }
+    proc ::test_fail {context} {
+        error "deploy failed"
+    }
+    proc ::test_oauth {request} {
+        set ::test_oauth_request $request
+        return [dict create access_token tok token_type Bearer expires_in 60]
+    }
+    set ::test_contexts {}
+    set ::test_cfg [::copilot::types::make_session_config elicitation_handler ::test_elicit \
+        on_mcp_auth_request ::test_oauth commands [list \
+            [::copilot::types::make_command_definition deploy "Deploy" ::test_deploy] \
+            [::copilot::types::make_command_definition fail "Fails" ::test_fail] \
+            [::copilot::types::make_command_definition legacy "No handler"]]]
+    set ::copilot::session::sessions [dict create h1 [dict create session_id s1 listeners {} \
+        config $::test_cfg]]
+    lassign [::test_pipe] ::test_rd ::test_wr
+} -body {
+    ::test_incoming $::test_wr [::test_event s1 elicitation.requested \
+        {{"requestId":"el1","message":"Name?","mode":"form","requestedSchema":{"type":"object"}}}]
+    ::test_incoming $::test_wr [::test_event s1 elicitation.requested {{"requestId":"el2","message":"x"}}]
+    ::test_incoming $::test_wr [::test_event s1 command.execute \
+        {{"requestId":"c1","command":"/deploy prod","commandName":"deploy","args":"prod"}}]
+    ::test_incoming $::test_wr [::test_event s1 command.execute \
+        {{"requestId":"c2","command":"/fail","commandName":"fail","args":""}}]
+    ::test_incoming $::test_wr [::test_event s1 command.execute \
+        {{"requestId":"c3","command":"/legacy","commandName":"legacy","args":""}}]
+    ::test_incoming $::test_wr [::test_event s1 mcp.oauth_required \
+        {{"requestId":"o1","serverName":"srv","serverUrl":"https://mcp.example"}}]
+    set d [::test_decode [::copilot::session::group_session_params \
+        [::copilot::session::_session_flat_params $::test_cfg 0] 0]]
+    list [::test_calls [::test_frames $::test_rd $::test_wr]] \
+        [dict get [lindex $::test_contexts 0] mode] [dict get [lindex $::test_contexts 0] message] \
+        [dict get $::test_command_context command_name] [dict get $::test_command_context args] \
+        [dict get $::test_oauth_request serverName] [dict get $::test_oauth_request sessionId] \
+        [dict get $d interaction requestElicitation] [dict get $d interaction commands]
+} -cleanup {
+    close $::test_rd
+    close $::test_wr
+    set ::copilot::session::sessions [dict create]
+} -result [list [list \
+    session.ui.handlePendingElicitation {sessionId s1 requestId el1 result {action accept content {name Ada} _meta {k v}}} \
+    session.ui.handlePendingElicitation {sessionId s1 requestId el2 result {action cancel}} \
+    session.commands.handlePendingCommand {sessionId s1 requestId c1} \
+    session.commands.handlePendingCommand {sessionId s1 requestId c2 error {deploy failed}} \
+    session.commands.handlePendingCommand {sessionId s1 requestId c3 error {Unknown command: legacy}} \
+    session.mcp.oauth.handlePendingRequest {sessionId s1 requestId o1 result {kind token accessToken tok tokenType Bearer expiresIn 60}}] \
+    form Name? deploy prod srv s1 true \
+    {{name deploy description Deploy} {name fail description Fails} {name legacy description {No handler}}}]
+
+test host-policy-pre-check-request "hostPolicy.preCheck reaches the session handler; -32600 without one" -setup {
+    proc ::test_pre_check {request} {
+        set ::test_pre_check_request $request
+        return [dict create decision approve policy_revision [dict get $request policy_revision]]
+    }
+    set ::copilot::session::sessions [dict create \
+        h1 [dict create session_id s1 config [::copilot::types::make_session_config \
+            host_policy_pre_check [::copilot::types::make_host_policy_pre_check \
+                policy_revision 3 on_request ::test_pre_check]]] \
+        h2 [dict create session_id s2 config [::copilot::types::make_session_config]]]
+    lassign [::test_pipe] ::test_rd ::test_wr
+} -body {
+    foreach {id sid} {hp1 s1 hp2 s2 hp3 nope} {
+        ::test_incoming $::test_wr "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"hostPolicy.preCheck\",\"params\":{\"sessionId\":\"$sid\",\"requestId\":\"r-$id\",\"permissionRequest\":{\"kind\":\"read\"},\"promptRequest\":{\"kind\":\"read\"},\"policyRevision\":3}}"
+    }
+    set frames [::test_frames $::test_rd $::test_wr]
+    list {*}$frames [dict get $::test_pre_check_request permission_request] \
+        [dict get $::test_pre_check_request request_id]
+} -cleanup {
+    close $::test_rd
+    close $::test_wr
+    set ::copilot::session::sessions [dict create]
+} -result [list {jsonrpc 2.0 id hp1 result {decision approve policyRevision 3}} \
+    {jsonrpc 2.0 id hp2 error {code -32600 message {Host policy pre-check owner is unavailable}}} \
+    {jsonrpc 2.0 id hp3 error {code -32600 message {Host policy pre-check owner is unavailable}}} \
+    {kind read} r-hp1]
+
+test host-policy-pre-check-setup "create enables the pre-check only when the runtime reports it, and registers MCP OAuth interest" -setup {
+    proc ::test_defer {request} {
+        return [dict create decision defer policy_revision 7]
+    }
+    lassign [::test_pipe] ::test_rd ::test_wr
+    lassign [::test_pipe] ::test_in ::test_feed
+} -body {
+    set options [::copilot::types::make_host_policy_pre_check policy_revision 7 on_request ::test_defer]
+    set n $::copilot::jsonrpc::next_id
+    foreach {offset result} {
+        1 {{"sessionId":"s1"}}
+        2 {{"assistedApproval":true,"bypassPermissions":true,"hostPolicyPreCheck":true}}
+        3 {{"success":true}}
+        4 {{}}
+    } {
+        ::copilot::jsonrpc::write_frame $::test_feed [::test_response [expr {$n + $offset}] $result]
+    }
+    ::copilot::session::create_session $::test_wr $::test_in [::copilot::types::make_session_config \
+        host_policy_pre_check $options on_mcp_auth_request ::test_defer]
+    set first [::test_calls [::test_frames $::test_rd $::test_wr]]
+    set n $::copilot::jsonrpc::next_id
+    foreach {offset result} {
+        1 {{"sessionId":"s2"}}
+        2 {{"assistedApproval":true,"bypassPermissions":true}}
+    } {
+        ::copilot::jsonrpc::write_frame $::test_feed [::test_response [expr {$n + $offset}] $result]
+    }
+    ::copilot::session::create_session $::test_wr $::test_in \
+        [::copilot::types::make_session_config host_policy_pre_check $options]
+    set second [::test_calls [::test_frames $::test_rd $::test_wr]]
+    list [lindex $first 0] [dict exists [lindex $first 1] hostPolicyPreCheck] [lrange $first 2 end] \
+        [lmap {method params} $second {set method}]
+} -cleanup {
+    close $::test_rd
+    close $::test_wr
+    close $::test_in
+    close $::test_feed
+    set ::copilot::session::sessions [dict create]
+} -result [list session.create 0 [list \
+    session.permissions.getCapabilities {sessionId s1} \
+    session.permissions.configure {sessionId s1 hostPolicyPreCheck {enabled true policyRevision 7}} \
+    session.eventLog.registerInterest {sessionId s1 eventType mcp.oauth_required}] \
+    {session.create session.permissions.getCapabilities}]
+
+test extension-and-mcp-options "extensionSources, extensionPaths, and deferTools reach the wire" -body {
+    set with [::copilot::types::make_session_config \
+        extension_sources [::copilot::types::make_extension_sources plugins 0] extension_paths {}]
+    set paths [::copilot::types::make_session_config \
+        extension_sources [::copilot::types::make_extension_sources user 1 project 0] \
+        extension_paths {./ext/extension.mjs}]
+    set none [::copilot::types::make_session_config]
+    set create [::copilot::session::group_session_params [::copilot::session::_session_flat_params $with 0] 0]
+    set resume [::copilot::session::group_session_params [::copilot::session::_session_flat_params $paths 1] 1]
+    set plain [::copilot::session::group_session_params [::copilot::session::_session_flat_params $none 1] 1]
+    set servers [::copilot::session::_mcp_servers_json [dict create \
+        local [::copilot::types::make_mcp_server_config command node defer_tools never] \
+        remote [::copilot::types::make_mcp_server_config type http url https://x defer_tools auto] \
+        plain [::copilot::types::make_mcp_server_config command n]]]
+    set members [::copilot::jsonrpc::json_object_members [::copilot::jsonrpc::to_json $servers]]
+    list [dict get [::copilot::jsonrpc::json_object_members $create] extensionSources] \
+        [dict get [::copilot::jsonrpc::json_object_members $create] extensionPaths] \
+        [dict get [::copilot::jsonrpc::json_object_members $resume] extensionSources] \
+        [dict get [::copilot::jsonrpc::json_object_members $resume] extensionPaths] \
+        [string match *extension* $plain] \
+        [dict get [::copilot::jsonrpc::json_object_members [dict get $members local]] deferTools] \
+        [dict get [::copilot::jsonrpc::json_object_members [dict get $members remote]] deferTools] \
+        [dict exists [::copilot::jsonrpc::json_object_members [dict get $members plain]] deferTools]
+} -result [list {{"plugins":false}} {[]} {{"user":true,"project":false}} {["./ext/extension.mjs"]} 0 \
+    {"never"} {"auto"} 0]
+
+test server-rpc-v32 "commands.list and contextBoard.getConsolidationPrompt send their params" -setup {
+    ::test_stub_client_rpc [dict create \
+        commands.list [dict create commands [list [dict create name help description Help \
+            kind builtin allowDuringAgentExecution true]]] \
+        contextBoard.getConsolidationPrompt [dict create prompt "Consolidate the board"]]
+} -body {
+    set catalog [::copilot::client::list_commands c1 include_unavailable 1]
+    ::copilot::client::list_commands c1
+    set prompt [::copilot::client::get_context_board_consolidation_prompt c1]
+    list $::test_rpc_calls [dict get [lindex [dict get $catalog commands] 0] name] $prompt
+} -cleanup {
+    ::test_restore_client_rpc
+} -result [list [list commands.list {{"includeUnavailable":true}} commands.list {{}} \
+    contextBoard.getConsolidationPrompt {{}}] help {Consolidate the board}]
+
+test event-occurred-at "event_occurred_at reads the envelope's occurredAt" -body {
+    set event [::test_decode {{"type":"assistant.message","data":{},"timestamp":"2026-11-25T10:00:01Z","occurredAt":"2026-11-25T10:00:00Z"}}]
+    list [::copilot::types::event_occurred_at $event] \
+        [::copilot::types::event_occurred_at [::test_decode {{"type":"x","data":{}}}]]
+} -result [list 2026-11-25T10:00:00Z {}]
+
 # ---- Summary ----------------------------------------------------------------
 
 puts ""
 puts "=== Test Summary ==="
+# cleanupTests resets the counters and never sets the exit status: fail the run explicitly
+set ::test_failed_count $::tcltest::numTests(Failed)
 cleanupTests
+if {$::test_failed_count > 0} {
+    exit 1
+}

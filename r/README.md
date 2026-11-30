@@ -64,6 +64,106 @@ client$stop()
 - Protocol version verification
 - R6 class-based API throughout
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+v3.2 brings parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5 and completes the
+SDK protocol 4 event path. Custom tools, permission prompts, elicitations
+(`on_elicitation_request`), slash commands (`commands` with a `handler`) and MCP OAuth
+(`on_mcp_auth_request`) arrive as session events that the SDK answers with session RPCs
+(`session.tools.handlePendingToolCall`, `session.permissions.handlePendingPermissionRequest`,
+`session.ui.handlePendingElicitation`, `session.commands.handlePendingCommand`,
+`session.mcp.oauth.handlePendingRequest`). Tools are declared with `hasHandler = TRUE`, and the
+session is registered before `session.create` so early requests reach it. A handler may call SDK
+methods: nested requests keep the message loop running.
+
+Handler shapes: `on_elicitation_request = function(context)` (context: `request_id`, `message`,
+`requested_schema`, `mode`, ...) returns `ElicitationResult$new("accept", content)` or
+`list(action = "decline")` (a failing handler cancels); a command is
+`CommandDefinition$new(name, description, handler = function(context))` (or a list with `name`
+and `handler`; context: `session_id`, `command`, `command_name`, `args`; an error is reported to
+the runtime, and unknown commands are answered `Unknown command: <name>`);
+`on_mcp_auth_request = function(request, context)` returns an access token string or
+`list(accessToken = ..., expiresIn = ...)`, or `NULL` to cancel.
+
+**Tool progress (experimental).** Call `invocation$report_progress(message)` from a tool handler.
+The SDK sends `session.tools.reportProgress` with the call's `request_id`; the runtime emits a
+`tool.execution_progress` event (`data$toolCallId`, `data$progressMessage`). It is best-effort:
+failures (including CLIs without the method, such as 1.0.113) are ignored, and calls made after
+the handler returned or the session was destroyed do nothing.
+
+```r
+encrypt <- define_tool(
+  name = "encrypt_string", description = "Encrypts a string",
+  parameters = list(type = "object", properties = list(input = list(type = "string"))),
+  handler = function(invocation) {
+    invocation$report_progress("encrypting")
+    toupper(invocation$arguments$input)
+  }
+)
+```
+
+**MCP tool deferral.** `MCPLocalServerConfig$new(..., defer_tools = MCP_DEFER_TOOLS_NEVER)` and
+`MCPRemoteServerConfig$new(..., defer_tools = MCP_DEFER_TOOLS_AUTO)` (or `defer_tools` /
+`deferTools` in a plain list) send `deferTools`: `"never"` keeps the server's tools in the model's
+initial tool list even when tool search is enabled, `"auto"` lets the runtime defer them behind
+tool search, and `NULL` uses the runtime default.
+
+```r
+session <- client$create_session(mcp_servers = list(
+  docs = MCPLocalServerConfig$new(command = "node", args = "docs-server.js",
+                                  defer_tools = MCP_DEFER_TOOLS_NEVER)
+))
+```
+
+**Extension sources and host extension paths.** `extension_sources = list(plugins = FALSE)`
+(wire `extensionSources`; `user`, `project` and `plugins`, only the members you set are sent)
+selects extension discovery sources, for example excluding plugin extension processes.
+`extension_paths` (wire `extensionPaths`) lists standalone `extension.mjs` / `extension.cjs` /
+`extension.js` modules trusted by the host; relative paths resolve against the session working
+directory. It is sent whenever supplied, including `character(0)` (on resume an empty vector
+removes earlier entries). Neither option enables extensions or grants trust, warm resumes cannot
+change source overrides, and both require a supporting runtime. Both are parameters of
+`create_session()` and `resume_session()`.
+
+**Host policy pre-check (experimental).** `host_policy_pre_check = list(policy_revision = 3,
+on_request = function(request) "defer")` on `create_session()` / `resume_session()`. It is never
+sent in the payload: after the session opens the SDK calls `session.permissions.getCapabilities`
+and, only when it reports `hostPolicyPreCheck: true`, `session.permissions.configure` with
+`hostPolicyPreCheck = list(enabled = TRUE, policyRevision = ...)`. The runtime then sends
+`hostPolicy.preCheck` requests: the callback receives a list (`session_id`, `request_id`,
+`permission_request`, `prompt_request`, `agent_mode`, `policy_revision`) and returns `"approve"`
+(the request proceeds) or `"defer"` (it goes to the normal Assisted Permissions flow), or
+`list(decision = ..., policy_revision = ...)`, without prompting or side effects. Re-supply it on
+resume; unsupported and remote runtimes ignore it. The raw wrappers are
+`session$get_permission_capabilities()` and `session$configure_permissions(params)` (any
+`PermissionsConfigureParams` members, all optional).
+
+**Runtime command catalog (experimental).** `client$list_commands(include_unavailable = TRUE)`
+calls the server-scoped `commands.list` (no session; not `session.commands.list`) and returns
+`list(commands = ...)` of SlashCommandInfo lists (`name`, `description`, `kind`,
+`allowDuringAgentExecution`, optional `aliases`, `input`, ...). Without `include_unavailable`,
+commands that need session state, authentication or a synced session are omitted;
+`forge_agent_enabled` is also accepted.
+
+**Context board consolidation prompt (experimental).**
+`client$get_context_board_consolidation_prompt()` returns the runtime-owned instructions for an
+agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+
+**Event `occurredAt`.** `SessionEvent` gains `occurred_at` (wire `occurredAt`, ISO 8601) and
+`agent_id` (wire `agentId`). On copies recorded later, such as a sub-agent's event forwarded to its
+parent, `timestamp` is when the copy was recorded and `occurred_at` is when the event happened;
+it is `NULL` when the runtime does not send it.
+
+## Running Tests
+
+```bash
+cd r
+Rscript -e "devtools::test()"      # unit tests (tests/testthat, fake CLI, no network)
+R CMD build . && R CMD check copilot.sdk.supercharged_*.tar.gz --as-cran --no-manual
+```
+
+The real-CLI conformance client is described in [`conformance/README.md`](./conformance/README.md).
+
 ## What's New in v3.1.0
 
 This release adds parity with Microsoft Copilot SDK 2.0.3-preview.0. The MCP secret store and
@@ -145,7 +245,7 @@ New in this release:
 - **Network callbacks**: `CopilotClient$new(network = list(...))`.
 - **Policy helper failure**: `e$policy_helper_failure` on a failed create/resume, plus `policy_helper_failure_from_list()`.
 - **Permission mode refusal reason**: `session$set_permission_mode(mode)` returns a `PermissionModeSetResult` whose `reason` can be `PermissionModeRefusalReason$MANAGED_POLICY`.
-- **Protocol 4 tool calls and permission prompts**: custom tools and `on_permission_request` are now answered through the protocol 4 `external_tool.requested` and `permission.requested` events. Permission handlers may return protocol 4 kinds (`"approve-once"`, `"approve-for-session"`, `"reject"`, `"user-not-available"`), and existing results such as `list(kind = "approved")` keep working. Without `on_permission_request` the runtime denies operations that need approval, including custom tools, unless a tool is defined with `skip_permission = TRUE`.
+- **Protocol 4 tool calls and permission prompts**: custom tools and `on_permission_request` are now answered through the protocol 4 `external_tool.requested` and `permission.requested` events. Permission handlers may return protocol 4 kinds (`"approve-once"`, `"approve-for-session"`, `"approve-for-location"`, `"reject"`, `"user-not-available"`), and existing results such as `list(kind = "approved")` keep working (v3.2 sends every legacy `"denied-*"` kind as `"reject"`). Without `on_permission_request` the runtime denies operations that need approval, including custom tools, unless a tool is defined with `skip_permission = TRUE`.
 
 ```r
 lookup <- define_tool(
@@ -396,12 +496,19 @@ session <- client$create_session(tools = list(my_tool))
 
 **Handler return values:**
 
-The handler function receives a `ToolInvocation` R6 object and can return:
+The handler function receives a `ToolInvocation` R6 object (`session_id`, `tool_call_id`,
+`tool_name`, `arguments`, `request_id`, and the experimental `report_progress()`) and can return:
 
 - A character string (automatically wrapped as a success result)
 - A `ToolResultObject` R6 object (for full control)
 - A named list with `textResultForLlm` and `resultType` fields
 - Any other value (JSON-serialized as a success result)
+
+The SDK answers the runtime's `external_tool.requested` event with
+`session.tools.handlePendingToolCall`. `define_tool()` turns a handler error into a failure
+result; a `Tool$new()` handler that raises an error is answered with the error message. Custom
+tools need permission: pass `on_permission_request` (or `skip_permission = TRUE`), otherwise the
+runtime denies the call.
 
 **Low-level Tool API:**
 
@@ -447,17 +554,28 @@ session$send_and_wait(prompt = "Tell me a short story")
 
 ### Permission Requests
 
-Handle permission requests from the agent:
+Handle permission requests from the agent. The runtime broadcasts a `permission.requested`
+session event; the SDK calls your handler with the request (`kind`, such as `"custom-tool"`,
+`"read"`, `"write"`, `"shell"`, `"url"` or `"mcp"`, plus kind-specific fields) and a context list
+(`session_id`, `request_id`, and when sent `prompt_request`, `agent_mode`, `permission_mode`,
+`owner_session_id`, `assisted_approval_assessment`, `program_tool_call_id`), then answers with
+`session.permissions.handlePendingPermissionRequest`:
 
 ```r
 session <- client$create_session(
   on_permission_request = function(request, context) {
     cat(sprintf("Permission requested: %s\n", request$kind))
-    # Return decision
-    list(kind = "approved")
+    if (identical(request$kind, "custom-tool")) list(kind = "approve-once") else list(kind = "reject")
   }
 )
 ```
+
+Return a protocol 4 decision: `list(kind = "approve-once")`, `"approve-for-session"`,
+`"approve-for-location"`, `"reject"` (with an optional `feedback` string) or
+`"user-not-available"`; a single string or `TRUE` / `FALSE` (approve once / reject) also work.
+`list(kind = "no-result")` leaves the request unanswered for another client. Legacy results are
+aliases: `"approved"` is sent as `"approve-once"` and every `"denied-*"` kind as `"reject"`. A
+handler that raises an error answers `"user-not-available"`.
 
 ### User Input Requests
 
@@ -744,7 +862,9 @@ session <- client$create_session(
 
 ### Parity notes
 
-- External-tool cancellation is N/A: this SDK runs tools on the `tool.call` request path.
+- Custom tools run on the protocol 4 event path (`external_tool.requested`). A call that the
+  runtime completes elsewhere (`external_tool.completed`) while its handler runs is not answered;
+  R handlers run synchronously, so they are not interrupted.
 - Experimental host-integration callbacks (skill provider, installation confirmation, extension launch provider, Entra/Kerberos auth callbacks) are not yet available in this SDK.
 
 ## Recent Features (v2.4–v2.5)

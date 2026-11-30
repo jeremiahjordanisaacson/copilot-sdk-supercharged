@@ -362,8 +362,9 @@ class JsonRpcClient(
       // Method not found -- send error response
       sendErrorResponse(requestId, -32601, s"Method not found: $method")
     else
-      // Execute handler asynchronously
-      handler(params).onComplete:
+      // Run the handler on the execution context, never on this reader thread: a handler that
+      // waits for another RPC response would otherwise deadlock the connection.
+      Future.delegate(handler(params)).onComplete:
         case Success(result) =>
           sendResultResponse(requestId, result)
         case Failure(ex: JsonRpcException) =>

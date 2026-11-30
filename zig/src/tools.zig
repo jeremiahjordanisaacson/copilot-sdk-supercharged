@@ -15,7 +15,7 @@ pub const ToolResultType = types.ToolResultType;
 // Tool handler function signature
 // ---------------------------------------------------------------------------
 
-pub const ToolHandlerFn = *const fn (invocation: ToolInvocation) anyerror!ToolResult;
+pub const ToolHandlerFn = types.ToolHandlerFn;
 
 // ---------------------------------------------------------------------------
 // Registered tool (definition + handler)

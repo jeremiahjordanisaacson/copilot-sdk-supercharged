@@ -72,6 +72,112 @@ $session->destroy();
 $client->stop();
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5. Items marked experimental may change in a later release.
+
+### Protocol 4 tool and permission dispatch
+
+SDK protocol 4 never sends the legacy `tool.call` / `permission.request` requests. Custom tools and permission prompts arrive as broadcast session events (`external_tool.requested`, `permission.requested`), and the SDK answers them with session RPCs (`session.tools.handlePendingToolCall`, `session.permissions.handlePendingPermissionRequest`). Elicitations (`elicitation.requested`), slash commands (`command.execute`) and MCP OAuth requests (`mcp.oauth_required`) work the same way. This fixes custom tools that hung (with a permission handler) or were denied (without one). Nothing changes in your code: tools are declared with `hasHandler: true`, a permission handler sets `permissions.request: true`, and an event for a tool this session did not register is left for the connection that owns it. As before, callbacks run while the client processes messages (during a request, `sendAndWait()` or `processMessages()`); event handlers see each event before the SDK answers it.
+
+### Tool progress (experimental)
+
+A tool handler can report progress with `$invocation->reportProgress($message)`. The runtime turns each report into a `tool.execution_progress` session event with the call's `toolCallId` and the message in `progressMessage`.
+
+```php
+use GitHub\Copilot\SessionEvent;
+use GitHub\Copilot\Tool;
+use GitHub\Copilot\ToolInvocation;
+
+$indexer = new Tool(
+    name: 'index_repo',
+    description: 'Index the repository',
+    handler: function (mixed $args, ToolInvocation $invocation): string {
+        $invocation->reportProgress('Scanning files');
+        $files = glob('*.php');
+        $invocation->reportProgress('Indexing ' . count($files) . ' files');
+        return 'Indexed ' . count($files) . ' files';
+    },
+);
+
+$session = $client->createSession(new SessionConfig(tools: [$indexer]));
+$session->onEvent('tool.execution_progress', function (SessionEvent $event): void {
+    echo "{$event->data['toolCallId']}: {$event->data['progressMessage']}\n";
+});
+```
+
+Progress is best-effort: a failure (including a runtime without `session.tools.reportProgress`, such as CLI 1.0.113) is swallowed and never fails the tool call. After the handler returns or throws, and after the session or client disconnects, `reportProgress()` does nothing. `$invocation->requestId` is the runtime's pending request id for the call.
+
+### MCP tool deferral
+
+`MCPLocalServerConfig` and `MCPRemoteServerConfig` accept `deferTools:` (`'auto'` or `'never'`, also available as `ToolDefer::AUTO` / `ToolDefer::NEVER`), sent as `deferTools` only when set. `'never'` keeps the server's tools in the model's initial tool list even when tool search is enabled, `'auto'` lets the runtime defer them behind tool search, and leaving it unset uses the runtime default.
+
+```php
+$session = $client->createSession(new SessionConfig(
+    mcpServers: [
+        'docs' => new MCPRemoteServerConfig(tools: ['*'], type: 'http', url: 'https://example.com/mcp', deferTools: ToolDefer::NEVER),
+    ],
+));
+```
+
+### Extension sources and host extension paths
+
+`extensionSources:` (an `ExtensionSources` or an array with `user`, `project` and `plugins` flags) selects the extension discovery sources; only the flags you set are sent, so `plugins: false` excludes plugin extension processes. `extensionPaths:` supplies standalone `extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host. Both are root-level options of `SessionConfig` and `ResumeSessionConfig`. `extensionPaths` is sent whenever you supply it, including an empty array, which on resume removes previously supplied paths; leave it `null` to keep them.
+
+```php
+use GitHub\Copilot\ExtensionSources;
+
+$session = $client->createSession(new SessionConfig(
+    extensionSources: new ExtensionSources(plugins: false),
+    extensionPaths: ['tools/extension.mjs'],
+));
+```
+
+Neither option enables extensions nor grants trust. Relative paths resolve against the session working directory, warm resumes cannot change source overrides, and both require a runtime that supports them.
+
+### Host policy pre-check (experimental)
+
+`hostPolicyPreCheck:` registers a non-prompting host policy callback that the runtime may call before the Assisted Permissions judge for eligible path, read and custom-tool requests. The callback receives a `HostPolicyPreCheckRequest` (`sessionId`, `requestId`, `permissionRequest`, `promptRequest`, `agentMode`, `policyRevision`) and returns a `HostPolicyPreCheckResult` (or an array with `decision` and `policyRevision`). It must decide without prompting or side effects: `'approve'` lets the request proceed, `'defer'` hands it to the normal Assisted Permissions flow.
+
+```php
+use GitHub\Copilot\HostPolicyPreCheckDecision;
+use GitHub\Copilot\HostPolicyPreCheckOptions;
+use GitHub\Copilot\HostPolicyPreCheckRequest;
+use GitHub\Copilot\HostPolicyPreCheckResult;
+
+$session = $client->createSession(new SessionConfig(
+    hostPolicyPreCheck: new HostPolicyPreCheckOptions(
+        policyRevision: 1, // 0 through 2^53 - 1
+        onRequest: fn (HostPolicyPreCheckRequest $request) => new HostPolicyPreCheckResult(
+            ($request->permissionRequest['kind'] ?? null) === 'read'
+                ? HostPolicyPreCheckDecision::APPROVE
+                : HostPolicyPreCheckDecision::DEFER,
+            $request->policyRevision,
+        ),
+    ),
+));
+```
+
+The option is never sent in the session payload. After the session is created or resumed, the SDK calls `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck: true`, declares the callback with `session.permissions.configure`; errors from either call make `createSession()` / `resumeSession()` throw. Re-supply the option on resume. Unsupported and remote runtimes ignore it. The same RPCs are available directly as `$session->getPermissionCapabilities()` (returns `PermissionsCapabilities`) and `$session->configurePermissions($params)` (a `PermissionsConfigureParams` or an array with wire keys).
+
+### Runtime command catalog (experimental)
+
+`$client->listCommands()` returns the runtime's built-in slash commands without a session, as `SlashCommandInfo[]` (`name`, `description`, `kind`, `allowDuringAgentExecution`, `aliases`, `input`, ...). By default, commands that need session state, authentication or a synced session are omitted; `includeUnavailable: true` returns the complete catalog and its argument grammar. Presentation flags never grant execution permissions.
+
+```php
+foreach ($client->listCommands(includeUnavailable: true) as $command) {
+    echo "/{$command->name} - {$command->description}\n";
+}
+```
+
+### Context board consolidation prompt (experimental)
+
+`$client->getContextBoardConsolidationPrompt()` returns the runtime-owned instructions (a string) for an agent that consolidates a session context board, so hosts that launch such an agent do not copy runtime instructions. Runtimes without it throw `JsonRpcException` (method not found).
+
+### Event `occurredAt`
+
+`SessionEvent::$occurredAt` (ISO 8601) is set on copies of events recorded later, such as a sub-agent's event forwarded to its parent: `$timestamp` is when the copy was recorded and `$occurredAt` is when the event originally happened. It is `null` for other events.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call server-scoped RPCs that require **Copilot CLI 1.0.116 or newer**; older CLIs answer with a JSON-RPC method-not-found error, thrown as `JsonRpcException` like any other RPC error.
@@ -295,7 +401,8 @@ The v2.6.0 features (client info, Auto routing tier, ask-user variant, GitHub to
 
 * The runtime-supervised AHP host (`startAhpHost`, `ahp.*` / `host.*` RPC families) is not available: it is an experimental upstream surface that depends on the runtime's in-process hosting library.
 * In-process runtime hosting is not the default connection: the PHP SDK keeps spawning the CLI (or connecting over TCP with `cliUrl`).
-* PHP is single-threaded, so server callbacks (tools, permissions, shell authentication, memory store and network callbacks) are answered only while the client processes messages: during a request, `sendAndWait()`, or `processMessages()`. A `shellAuthentication.cancel` that arrives while your handler runs is applied when the handler returns, and the prompt then answers `cancel`.
+* PHP is single-threaded, so server callbacks (tools, permissions, elicitations, slash commands, MCP OAuth, shell authentication, memory store and network callbacks) are answered only while the client processes messages: during a request, `sendAndWait()`, or `processMessages()`. A `shellAuthentication.cancel` that arrives while your handler runs is applied when the handler returns, and the prompt then answers `cancel`.
+* On Windows, PHP cannot wait on `proc_open()` pipes with a timeout, so the stdio transport is not reliable there: spawn the CLI with `useStdio: false` (TCP), as the conformance client does. Linux and macOS support both transports.
 
 ## Architecture
 
@@ -307,10 +414,11 @@ CopilotClient
   |-- JsonRpcClient (Content-Length header framing)
   |     |-- sends requests (session.create, session.send, ping, etc.)
   |     |-- receives notifications (session.event, session.lifecycle)
-  |     |-- handles server requests (tool.call, permission.request, etc.)
+  |     |-- handles server requests (userInput.request, hooks.invoke, hostPolicy.preCheck, etc.)
   |-- CopilotSession[]
         |-- event handlers
-        |-- tool handlers
+        |-- answers broadcast request events (external_tool.requested, permission.requested,
+        |   elicitation.requested, command.execute, mcp.oauth_required) with session RPCs
         |-- permission / user input / hooks handlers
 ```
 
@@ -384,6 +492,8 @@ $client = new CopilotClient(new CopilotClientOptions(
 | `extensionApprovalsGrant(string, string): PermissionsExtensionApprovalsGrantResult` | Persist a pending plugin extension approval (session id, request id) |
 | `extensionApprovalsList(?string): PermissionsExtensionApprovalsListResult` | List plugin extension approvals |
 | `extensionApprovalsRevoke(string, string, ?string): PermissionsExtensionApprovalsRevokeResult` | Revoke a plugin extension approval |
+| `listCommands(?bool, ?bool): SlashCommandInfo[]` | Runtime slash command catalog (experimental; includeUnavailable, forgeAgentEnabled) |
+| `getContextBoardConsolidationPrompt(): string` | Context board consolidation prompt (experimental) |
 | `onLifecycle(callable): callable` | Subscribe to all lifecycle events |
 | `onLifecycleEvent(string, callable): callable` | Subscribe to specific lifecycle event |
 | `processMessages(float)` | Process pending server messages |
@@ -415,6 +525,8 @@ $session = $client->createSession(new SessionConfig(
 | `getMessages(): SessionEvent[]` | Get conversation history |
 | `setAutoTier(?string): array` | Change the Auto routing preference |
 | `setPermissionMode(string): PermissionModeSetResult` | Change the permission mode |
+| `getPermissionCapabilities(): PermissionsCapabilities` | Permission capabilities (experimental) |
+| `configurePermissions(PermissionsConfigureParams\|array): array` | Patch the permission policy (experimental) |
 | `recheckPolicyHelper(): array` | Re-run the managed-settings policy helper |
 | `destroy()` | Detach from the session (state is kept for resume) |
 | `abort()` | Abort current processing |
@@ -431,8 +543,9 @@ Events received from the server include:
 | `session.idle` | Session finished processing |
 | `session.error` | Session error |
 | `session.resume` | Session resumed |
-| `tool.executing` | Tool execution started |
-| `tool.completed` | Tool execution completed |
+| `tool.execution_start` | Tool execution started |
+| `tool.execution_progress` | Tool progress (`toolCallId`, `progressMessage`) |
+| `tool.execution_complete` | Tool execution completed |
 
 ### Defining Tools
 
@@ -474,32 +587,74 @@ Tool handlers can return:
 - `ToolResultObject` - passed through directly
 - `array` with `textResultForLlm` + `resultType` - passed through
 - Any other value - JSON-encoded as success
-- Exceptions are caught and returned as failure results (details hidden from LLM)
+- Exceptions in `DefineTool` handlers are caught and returned as failure results (details hidden from LLM); a plain `Tool` handler that throws fails the call with the exception message
+
+The `ToolInvocation` passed to the handler carries `sessionId`, `toolCallId`, `toolName`, `arguments`, `requestId`, `traceparent` / `tracestate` and `reportProgress()` (see [Tool progress](#tool-progress-experimental)). A `Tool` without a handler is declared with `hasHandler: false` and left for the consumer of the `external_tool.requested` event.
 
 ### Permission Handling
 
-When the agent needs permission for operations (file writes, shell commands, etc.):
+When the agent needs permission for operations (file writes, shell commands, etc.), the runtime broadcasts a `permission.requested` session event and the SDK answers it with `session.permissions.handlePendingPermissionRequest`:
 
 ```php
+use GitHub\Copilot\PermissionKind;
 use GitHub\Copilot\PermissionRequest;
 use GitHub\Copilot\PermissionRequestResult;
 
 $session = $client->createSession(new SessionConfig(
     onPermissionRequest: function (PermissionRequest $request, array $context): PermissionRequestResult {
-        // Auto-approve reads, deny everything else
+        // $context: sessionId, requestId, and when sent promptRequest, agentMode, permissionMode, ...
+        // Auto-approve reads, reject everything else
         if ($request->kind === 'read') {
-            return new PermissionRequestResult(kind: 'approved');
+            return new PermissionRequestResult(kind: PermissionKind::APPROVE_ONCE);
         }
-        return new PermissionRequestResult(kind: 'denied-interactively-by-user');
+        return new PermissionRequestResult(kind: PermissionKind::REJECT, feedback: 'Only reads are allowed');
     },
 ));
 ```
 
-Permission result kinds:
-- `approved`
-- `denied-by-rules`
-- `denied-no-approval-rule-and-could-not-request-from-user`
-- `denied-interactively-by-user`
+Permission result kinds (`PermissionKind` constants):
+
+| Constant | Wire `kind` | Meaning |
+|---|---|---|
+| `APPROVE_ONCE` | `approve-once` | Approve this request only |
+| `APPROVE_FOR_SESSION` | `approve-for-session` | Approve and remember for the session |
+| `APPROVE_FOR_LOCATION` | `approve-for-location` | Approve and persist for the project location (array form with `approval` and `locationKey`) |
+| `REJECT` | `reject` | Reject, with optional `feedback` |
+| `USER_NOT_AVAILABLE` | `user-not-available` | No user could answer |
+| `NO_RESULT` | (not sent) | Leave the request unanswered, for example for another client |
+
+The legacy values remain accepted as aliases and are mapped on the wire: `'approved'` (`PermissionKind::APPROVED`) is sent as `approve-once`, and `'denied-by-rules'`, `'denied-no-approval-rule-and-could-not-request-from-user'`, `'denied-interactively-by-user'` (any `denied-*` value) are sent as `reject`. If the handler throws, the SDK answers `user-not-available`. Requests already resolved by a permission hook are not passed to the handler.
+
+### Slash Commands and Elicitation
+
+Register slash commands with handlers and answer elicitation (form or URL) requests:
+
+```php
+use GitHub\Copilot\CommandContext;
+use GitHub\Copilot\CommandDefinition;
+use GitHub\Copilot\ElicitationContext;
+use GitHub\Copilot\ElicitationResult;
+
+$session = $client->createSession(new SessionConfig(
+    commands: [
+        new CommandDefinition(
+            name: 'deploy',
+            description: 'Deploy the current project',
+            handler: function (CommandContext $context): void {
+                echo "Deploying {$context->args}\n";
+            },
+        ),
+    ],
+    onElicitationRequest: fn (ElicitationContext $context) => new ElicitationResult(
+        action: 'accept',
+        content: ['environment' => 'staging'],
+    ),
+));
+```
+
+A command handler that throws answers the command with its error; a command without a handler is answered with `Unknown command: <name>`. An elicitation handler returns `action` `'accept'` (with `content`), `'decline'` or `'cancel'`; if it throws, the SDK answers `cancel`.
+
+`onMcpAuthRequest:` handles MCP OAuth requests (`mcp.oauth_required`): it receives a `McpAuthRequest` (`serverName`, `serverUrl`, `reason`, ...) and a `['sessionId' => ...]` context and returns an access token string, `['accessToken' => ..., 'tokenType' => ..., 'expiresIn' => ...]`, `['kind' => 'cancelled']`, or `['kind' => 'runtimeRefresh']` for a refresh request with `runtimeRefreshSupported`. Anything else cancels the request.
 
 ### User Input Handling
 
@@ -792,6 +947,8 @@ php/
     CopilotClient.php        # Main client class
     CopilotSession.php       # Session class
     DefineTool.php           # Tool definition helper
+  tests/                     # Unit tests (fake CLI over TCP)
+  conformance/               # Real-CLI conformance client (see conformance/README.md)
   examples/
     basic_example.php        # Full working example
 ```

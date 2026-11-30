@@ -48,8 +48,12 @@ let () =
      let client = Client.create () in
      let* () = Client.start client in
 
-     let* session = Client.create_session client in
-     Session.register_permission_handler session Tools.approve_all;
+     (* The permission handler is part of the config so that
+        permissions.request is sent when the session is created. *)
+     let config =
+       { (Types.default_session_config ()) with on_permission_request = Some Tools.approve_all }
+     in
+     let* session = Client.create_session ~config client in
 
      Session.on session (fun event ->
        (match event.event_type with
@@ -72,9 +76,165 @@ let () =
           (try ev.data |> member "content" |> to_string with _ -> "")
       | None -> Printf.printf "Timed out\n");
 
-     let* () = Session.destroy session in
+     let* () = Client.disconnect_session client session in
      Client.stop client)
 ```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+These v3.2.0 additions are optional; existing code compiles unchanged. Items
+marked experimental may change in future runtime versions.
+
+### Tool progress (experimental)
+
+A tool handler can report progress while it runs with `Session.report_progress`,
+passing the `Types.tool_invocation` it received:
+
+```ocaml
+let _defn, handler =
+  Tools.define_tool ~name:"index_repo" ~description:"Index the repository"
+    (fun invocation ->
+      let open Lwt.Syntax in
+      let* () = Session.report_progress invocation "Scanning files" in
+      (* ... work ... *)
+      let* () = Session.report_progress invocation "Building the index" in
+      Lwt.return (Types.make_tool_result "done"))
+```
+
+The SDK sends `session.tools.reportProgress` (`sessionId`, the call's
+`requestId`, `message`) and the runtime emits a `tool.execution_progress`
+session event (`Types.Unknown "tool.execution_progress"`) with the call's
+`toolCallId` and the message as `progressMessage`. Reporting is best effort:
+failures, including runtimes without the method (CLI 1.0.113 answers
+method-not-found), are ignored and never fail the tool call. Calls after the
+handler returned or after the session disconnected do nothing.
+`Session.tool_request_id invocation` returns the call's `requestId` while the
+handler runs. `Types.tool_invocation` keeps its fields, so code that builds
+invocations still compiles.
+
+### MCP tool deferral
+
+`mcp_defer_tools` sets `deferTools` for servers in `mcp_servers`, by server
+name, for local (stdio) and remote (http) servers alike: `Types.DeferNever`
+keeps a server's tools in the model's initial tool list even when tool search is
+enabled, and `Types.DeferAuto` lets the runtime defer them behind tool search.
+A server without an entry uses the runtime default. (The `mcp_server_config`
+record keeps its fields, so this is a separate option.)
+
+```ocaml
+let config =
+  { (Types.default_session_config ()) with
+    mcp_servers = [ ("docs", docs_server) ]
+  ; mcp_defer_tools = [ ("docs", Types.DeferNever) ]
+  }
+```
+
+### Extension sources and host extension paths
+
+`extension_sources` (`Types.make_extension_sources ?user ?project ?plugins ()`)
+selects extension discovery sources and is sent as the root-level
+`extensionSources` with only the members you set; for example
+`~plugins:false` excludes plugin extension processes. `extension_paths`
+supplies standalone `extension.mjs` / `extension.cjs` / `extension.js` modules
+trusted by the host and is sent whenever it is `Some`, including `Some []` (on
+resume an empty list removes previously supplied entries). Neither option
+enables extensions or grants trust, relative paths resolve against the session
+working directory, warm resumes cannot change source overrides, and both need a
+supporting runtime. Both work for `Client.create_session` and
+`Client.resume_session`.
+
+### Host policy pre-check (experimental)
+
+`host_policy_pre_check` takes `{ Types.hp_policy_revision; hp_on_request }`.
+It is never sent in the create or resume payload: after the session is created
+or resumed the SDK calls `session.permissions.getCapabilities` and, only when
+the runtime reports `hostPolicyPreCheck: true`, enables it with
+`session.permissions.configure`. The runtime then sends `hostPolicy.preCheck`
+requests; your callback receives a `Types.host_policy_pre_check_request` and
+must decide without prompting or side effects, answering
+`Types.Host_policy_approve` (the request proceeds) or `Types.Host_policy_defer`
+(the normal Assisted Permissions flow decides) with the policy revision used. A
+request for a session without a callback gets JSON-RPC error -32600
+`Host policy pre-check owner is unavailable`. Re-supply the option on every
+resume; unsupported and remote runtimes ignore it.
+
+```ocaml
+let pre_check =
+  { Types.hp_policy_revision = 3
+  ; hp_on_request =
+      (fun request ->
+        Lwt.return
+          { Types.hpd_decision = Types.Host_policy_defer
+          ; hpd_policy_revision = request.Types.hpr_policy_revision
+          })
+  }
+in
+let config = { (Types.default_session_config ()) with host_policy_pre_check = Some pre_check } in
+```
+
+The two session RPCs are also public: `Session.get_permission_capabilities`
+(returns `Types.permissions_capabilities`) and `Session.configure_permissions`
+(any `PermissionsConfigureParams` members as a JSON object; returns the
+`success` flag).
+
+### Runtime command catalog (experimental)
+
+`Client.list_runtime_commands ~include_unavailable:true client` calls the
+server-scoped `commands.list` (each parameter only when given, `{}` by default)
+and returns the raw `CommandList` (`commands`: `name`, `description`, `kind`,
+`allowDuringAgentExecution`, and optional members such as `aliases` and
+`input`). It is not a session's command list.
+
+### Context board consolidation prompt (experimental)
+
+`Client.get_context_board_consolidation_prompt client` returns the
+runtime-owned instructions for an agent that consolidates a session context
+board (`contextBoard.getConsolidationPrompt`).
+
+### Event `occurredAt`
+
+`Types.session_event_occurred_at event` is the envelope's `occurredAt` (ISO
+8601) when the runtime sends it. For copies recorded later, such as a
+sub-agent's event forwarded to its parent, `timestamp` is when the copy was
+recorded and `occurredAt` is when the event happened. The `session_event`
+record keeps its fields, so code that builds events still compiles (such events
+have no `occurredAt`).
+
+### Other changes in this release
+
+- Custom tools, permission prompts, elicitation, and slash commands work with
+  the protocol 4 CLI. They arrive as broadcast session events, which the client
+  now routes to the right session by id (previously only the most recently
+  created session received events, and notifications were mistaken for
+  requests, so no events reached any session). Each kind is answered with its
+  session RPC: `session.tools.handlePendingToolCall`,
+  `session.permissions.handlePendingPermissionRequest`,
+  `session.ui.handlePendingElicitation`, and
+  `session.commands.handlePendingCommand`. The invented
+  `tools/handlePendingToolCall` and `permission/handlePermissionRequest`
+  handlers are gone.
+- New session options: `on_permission_request` (sends `permissions.request`),
+  `elicitation_handler`, `extension_sources`, `extension_paths`,
+  `mcp_defer_tools`, and `host_policy_pre_check`. New session functions:
+  `Session.register_command`, `Session.register_elicitation_handler`,
+  `Session.report_progress`, `Session.tool_request_id`,
+  `Session.get_permission_capabilities`, and `Session.configure_permissions`.
+- Declared tools are sent with `hasHandler: true`. `exitPlanMode.request` is
+  routed to the session it names.
+- `Client.start_on_channels` connects over channels you already have (a CLI
+  server started separately, or an in-process fake in tests).
+- The CLI is spawned with `--headless --no-auto-update [--log-level L] --stdio`
+  like the other SDKs. It was spawned with `--stdio` alone before, which the
+  CLI never answers, so `Client.start` hung. The existing `github_token`
+  (`--auth-token-env COPILOT_SDK_AUTH_TOKEN`), `use_logged_in_user`
+  (`--no-auto-login`; the default is false when a token is set),
+  `session_idle_timeout_seconds` (`--session-idle-timeout`), and
+  `copilot_home` (`COPILOT_HOME`) options are now applied to the spawned CLI.
+  `Client.cli_command` and `Client.cli_environment` show what is used.
+- The CLI's stderr is drained so a chatty CLI never blocks, and a request
+  handler that raises `Jsonrpc.Jsonrpc_error` answers with that error's code.
+  If reading from the CLI fails, requests waiting for a response fail with
+  `Jsonrpc.Process_exited` instead of waiting forever.
 
 ## What's New in v3.1.0
 
@@ -383,31 +543,46 @@ let () =
                 (Printf.sprintf "{\"city\": \"%s\", \"temp\": 22}" loc)))
      in
 
-     (* Create session with the tool *)
+     (* Create session with the tool; the permission handler is part of the
+        config, so the runtime asks it before running custom tools *)
      let config =
-       { (Types.default_session_config ()) with tools = [ defn ] }
+       { (Types.default_session_config ()) with
+         tools = [ defn ]
+       ; on_permission_request = Some Tools.approve_all
+       }
      in
      let* session = Client.create_session ~config client in
      Session.register_tool session "get_weather" handler;
-     Session.register_permission_handler session Tools.approve_all;
 
      let msg = Types.make_message "What is the weather in Paris?" in
      let* _ = Session.send_and_wait session msg in
 
-     let* () = Session.destroy session in
+     let* () = Client.disconnect_session client session in
      Client.stop client)
 ```
 
+The runtime requests a call with the `external_tool.requested` session event;
+the session runs the handler registered for the tool name and answers with
+`session.tools.handlePendingToolCall` (an exception becomes the call's
+`error`). Declared tools are sent with `hasHandler: true`, and events for tools
+this session has no handler for are left to other connections. Handlers can
+report progress with `Session.report_progress` (see
+[Tool Progress, MCP Tool Deferral, and Extension Sources](#tool-progress-mcp-tool-deferral-and-extension-sources)).
+
 ## Permission Handling
 
-Control which operations the agent is allowed to perform:
+Control which operations the agent is allowed to perform. Set the handler in
+the session config: `on_permission_request` sends `permissions.request: true`
+when the session is created, without which the runtime denies custom tools
+without asking. `Session.register_permission_handler` replaces the handler of
+such a session later.
 
 ```ocaml
 (* Approve everything (development) *)
-Session.register_permission_handler session Tools.approve_all;
+let config = { (Types.default_session_config ()) with on_permission_request = Some Tools.approve_all } in
 
 (* Selective approval *)
-let my_handler : Session.permission_handler =
+let my_handler : Types.permission_request_handler =
   fun request _session_id ->
     let open Yojson.Safe.Util in
     let kind =
@@ -418,8 +593,31 @@ let my_handler : Session.permission_handler =
     else
       Lwt.return Types.{ decision = DeniedByUser; rules = None }
 in
-Session.register_permission_handler session my_handler;
+let config = { (Types.default_session_config ()) with on_permission_request = Some my_handler } in
 ```
+
+Prompts arrive as `permission.requested` session events; the handler receives
+the event's `permissionRequest` object (its `kind` is for example
+`custom-tool`, `read`, `write`, `shell`, `url`, or `mcp`) and the session id,
+and the SDK answers with `session.permissions.handlePendingPermissionRequest`.
+Decisions are sent as protocol 4 kinds: `Approved` as `approve-once`, and
+`DeniedByUser` and `DeniedByPolicy` as `reject`. A handler that raises answers
+`user-not-available`; requests already resolved by a hook are not passed to the
+handler. `rules` is not sent with protocol 4 answers.
+
+## Elicitation and Slash Commands
+
+`elicitation_handler` answers `elicitation.requested` events (forms the agent
+asks the user to fill in) and sends `requestElicitation` when the session is
+created; `Session.register_elicitation_handler` replaces it. Return
+`Types.make_elicitation_result ~content "accept"`, `"decline"`, or `"cancel"`;
+a handler that raises answers `cancel`.
+
+Slash commands declared in `commands` run the handler registered with
+`Session.register_command session name handler` when the runtime emits
+`command.execute`; the handler receives a `Types.command_context`
+(`cc_command_name`, `cc_args`, ...). Raising reports the error; a command
+without a handler answers `Unknown command: <name>`.
 
 ## Streaming
 
@@ -583,12 +781,14 @@ Copilot CLI             -- via stdio or TCP
 # Build
 cd ocaml && dune build
 
-# Run tests
+# Run tests (unit tests, including protocol 4 dispatch against an in-process fake server)
 cd ocaml && dune runtest
 
 # Format (if ocamlformat is installed)
 cd ocaml && dune fmt
 ```
+
+The real-CLI conformance client is in [`conformance/`](conformance/README.md).
 
 ## Cookbook
 

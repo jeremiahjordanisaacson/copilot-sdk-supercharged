@@ -12,7 +12,9 @@ COPILOT_CLIENT_CLI_PATH=""
 COPILOT_CLIENT_LOG_LEVEL="info"
 
 # --- Client Config Variables ---
-# Path to the Copilot home directory (string, optional)
+# Path to the Copilot home directory (string, optional): passed to the CLI process as its
+# COPILOT_HOME environment variable. When empty, the CLI gets the COPILOT_HOME exported when the
+# SDK was sourced (if any); the same holds for COPILOT_GITHUB_TOKEN and COPILOT_AUTO_TIER below.
 COPILOT_HOME=""
 # TCP connection token for authenticated server connections (string, optional)
 COPILOT_TCP_CONNECTION_TOKEN=""
@@ -74,7 +76,9 @@ COPILOT_INCLUDE_SUB_AGENT_STREAMING_EVENTS=""
 # For remote HTTP/SSE servers, include: tools, type ("http"/"sse"), url, and optionally timeout, headers
 COPILOT_MCP_SERVERS=""
 # GitHub token for authentication (string, optional)
-# When set, overrides the client-level token for this session only.
+# When set, overrides the client-level token for this session only. This option is not the
+# CLI's COPILOT_GITHUB_TOKEN environment variable: one exported when the SDK was sourced is still
+# passed to the CLI process while this option is empty.
 COPILOT_GITHUB_TOKEN=""
 
 # Instruction directories (JSON array string of directory paths, optional)
@@ -253,6 +257,32 @@ COPILOT_PERMISSION_HANDLER=""
 # A failing handler fails the ask_user tool call.
 COPILOT_USER_INPUT_HANDLER=""
 
+# --- v3.2.0 Session Config (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5) ---
+# Session working directory (string, optional; wire: workingDirectory). The runtime uses the
+# CLI process's directory when unset.
+COPILOT_WORKING_DIRECTORY=""
+# Extension discovery sources (JSON object string with optional "user", "project", and
+# "plugins" booleans; only set keys are sent; wire: extensionSources), for example
+# '{"plugins":false}' to exclude plugin extension processes. Selecting sources does not enable
+# extensions or grant trust; a warm resume cannot change source overrides.
+COPILOT_EXTENSION_SOURCES=""
+# Standalone extension modules trusted by the host (JSON array string of extension.mjs,
+# extension.cjs, or extension.js paths; relative paths resolve against the session working
+# directory; wire: extensionPaths). Sent whenever set, including '[]' (on resume an empty list
+# removes the previously supplied entries).
+COPILOT_EXTENSION_PATHS=""
+
+# --- MCP Tool Deferral Constants (deferTools) ---
+# Set MCP_DEFER_TOOLS before copilot_mcp_stdio_config / copilot_mcp_http_config:
+COPILOT_MCP_DEFER_TOOLS_AUTO="auto"    # the runtime may defer the server's tools behind tool search
+COPILOT_MCP_DEFER_TOOLS_NEVER="never"  # keep them in the model's initial tool list
+
+# --- Runtime Command Catalog / Context Board Results (experimental) ---
+# JSON array of SlashCommandInfo objects from the last copilot_client_list_commands.
+COPILOT_COMMANDS_CATALOG=""
+# Prompt text from the last copilot_client_get_context_board_consolidation_prompt.
+COPILOT_CONTEXT_BOARD_PROMPT=""
+
 # --- MCP Secret Store / Plugin Extension Approval Results ---
 # "true" when the last copilot_client_mcp_secrets_save stored the credential in the OS
 # keychain, "false" when the runtime used its file backend.
@@ -314,6 +344,9 @@ COPILOT_SESSION_FS_PROVIDER=""
 #   MCP_TIMEOUT - timeout in ms
 #   MCP_ENV     - JSON object of env vars
 #   MCP_CWD     - working directory
+#   MCP_DEFER_TOOLS - "never" (keep the server's tools in the model's initial tool list even
+#                 when tool search is enabled) or "auto" (let the runtime defer them behind
+#                 tool search); unset uses the runtime default (wire: deferTools)
 #
 # Outputs the JSON object to stdout.
 copilot_mcp_stdio_config() {
@@ -340,6 +373,9 @@ copilot_mcp_stdio_config() {
     if [[ -n "${MCP_CWD:-}" ]]; then
         json=$(echo "$json" | jq -c --arg c "$MCP_CWD" '. + {"cwd":$c}')
     fi
+    if [[ -n "${MCP_DEFER_TOOLS:-}" ]]; then
+        json=$(echo "$json" | jq -c --arg d "$MCP_DEFER_TOOLS" '. + {"deferTools":$d}')
+    fi
 
     echo "$json"
 }
@@ -354,6 +390,7 @@ copilot_mcp_stdio_config() {
 # Optional env vars to set before calling:
 #   MCP_TIMEOUT - timeout in ms
 #   MCP_HEADERS - JSON object of HTTP headers
+#   MCP_DEFER_TOOLS - "never" or "auto" (see copilot_mcp_stdio_config; wire: deferTools)
 #
 # Outputs the JSON object to stdout.
 copilot_mcp_http_config() {
@@ -374,6 +411,9 @@ copilot_mcp_http_config() {
     if [[ -n "${MCP_HEADERS:-}" ]]; then
         json=$(echo "$json" | jq -c --argjson h "$MCP_HEADERS" '. + {"headers":$h}')
     fi
+    if [[ -n "${MCP_DEFER_TOOLS:-}" ]]; then
+        json=$(echo "$json" | jq -c --arg d "$MCP_DEFER_TOOLS" '. + {"deferTools":$d}')
+    fi
 
     echo "$json"
 }
@@ -385,12 +425,12 @@ copilot_mcp_http_config() {
 # Spawns the CLI server process and verifies the protocol version.
 #
 # Arguments:
-#   $1 - Path to the copilot CLI binary (default: "copilot" from PATH)
+#   $1 - Path to the copilot CLI binary (default: $COPILOT_CLI_PATH, else "copilot" from PATH)
 #   $2 - Log level (default: "info")
 #
 # Returns 0 on success, 1 on failure.
 copilot_client_start() {
-    local cli_path="${1:-copilot}"
+    local cli_path="${1:-${COPILOT_CLI_PATH:-copilot}}"
     local log_level="${2:-info}"
 
     if [[ "$COPILOT_CLIENT_STATE" == "connected" ]]; then
@@ -460,8 +500,13 @@ copilot_client_start() {
 #
 # Returns 0 on success.
 copilot_client_stop() {
+    # Running tool calls are not answered once the connection is gone
+    if declare -f _copilot_tool_jobs_cancel_all > /dev/null 2>&1; then
+        _copilot_tool_jobs_cancel_all
+    fi
     copilot_jsonrpc_stop
     COPILOT_GITHUB_TOKEN_PROVIDER_REGISTRY=""
+    _COPILOT_HOST_POLICY_SESSIONS=""
     COPILOT_CLIENT_STATE="disconnected"
     return 0
 }
@@ -552,9 +597,7 @@ copilot_client_create_session() {
     if [[ -n "$COPILOT_AVAILABLE_TOOLS" ]]; then
         params=$(echo "$params" | jq -c --argjson at "$COPILOT_AVAILABLE_TOOLS" '. + {"availableTools":$at}')
     fi
-    if [[ -n "$COPILOT_COMMANDS" ]]; then
-        params=$(echo "$params" | jq -c --argjson cmds "$COPILOT_COMMANDS" '. + {"commands":$cmds}')
-    fi
+    # COPILOT_COMMANDS is sent by _copilot_client_add_common_session_options (create and resume)
     if [[ -n "$COPILOT_INSTRUCTION_DIRECTORIES" ]]; then
         params=$(echo "$params" | jq -c --argjson id "$COPILOT_INSTRUCTION_DIRECTORIES" '. + {"instructionDirectories":$id}')
     fi
@@ -725,6 +768,16 @@ copilot_client_create_session() {
         _copilot_github_token_provider_commit "$gh_registration_id" "$COPILOT_SESSION_ID"
     fi
 
+    local create_response="$COPILOT_JSONRPC_LAST_RESPONSE"
+    if ! _copilot_client_finish_session_setup "$COPILOT_SESSION_ID"; then
+        if [[ -n "$gh_registration_id" ]]; then
+            _copilot_github_token_provider_unregister "$gh_registration_id"
+        fi
+        COPILOT_SESSION_ID=""
+        return 1
+    fi
+    COPILOT_JSONRPC_LAST_RESPONSE="$create_response"
+
     return 0
 }
 
@@ -809,9 +862,15 @@ copilot_client_resume_session() {
     fi
 
     COPILOT_POLICY_HELPER_FAILURE=""
+    # A host policy pre-check that arrives while the resume is pending is routed to this session
+    if [[ -n "${COPILOT_HOST_POLICY_PRE_CHECK_HANDLER:-}" ]] && [[ -n "${COPILOT_HOST_POLICY_PRE_CHECK_REVISION:-}" ]]; then
+        _copilot_host_policy_register "$session_id" "$COPILOT_HOST_POLICY_PRE_CHECK_HANDLER" \
+            "$COPILOT_HOST_POLICY_PRE_CHECK_REVISION"
+    fi
     if ! copilot_jsonrpc_request "session.resume" "$wire_params"; then
         echo "ERROR: Failed to resume session $session_id" >&2
         _copilot_client_capture_policy_helper_failure
+        _copilot_host_policy_unregister "$session_id"
         if [[ -n "$gh_registration_id" ]]; then
             _copilot_github_token_provider_unregister "$gh_registration_id"
         fi
@@ -821,6 +880,7 @@ copilot_client_resume_session() {
     COPILOT_SESSION_ID=$(copilot_jsonrpc_get_result_field '.sessionId')
     if [[ -z "$COPILOT_SESSION_ID" ]] || [[ "$COPILOT_SESSION_ID" == "null" ]]; then
         echo "ERROR: No sessionId in resume response" >&2
+        _copilot_host_policy_unregister "$session_id"
         if [[ -n "$gh_registration_id" ]]; then
             _copilot_github_token_provider_unregister "$gh_registration_id"
         fi
@@ -830,6 +890,17 @@ copilot_client_resume_session() {
     if [[ -n "$gh_registration_id" ]]; then
         _copilot_github_token_provider_commit "$gh_registration_id" "$COPILOT_SESSION_ID"
     fi
+
+    local resume_response="$COPILOT_JSONRPC_LAST_RESPONSE"
+    if ! _copilot_client_finish_session_setup "$COPILOT_SESSION_ID"; then
+        _copilot_host_policy_unregister "$session_id"
+        if [[ -n "$gh_registration_id" ]]; then
+            _copilot_github_token_provider_unregister "$gh_registration_id"
+        fi
+        COPILOT_SESSION_ID=""
+        return 1
+    fi
+    COPILOT_JSONRPC_LAST_RESPONSE="$resume_response"
 
     return 0
 }
@@ -991,6 +1062,122 @@ copilot_client_clear_managed_settings_cache() {
     if ! copilot_jsonrpc_request "managedSettings.clearCache" "{}"; then
         echo "ERROR: Failed to clear managed settings cache" >&2
         return 1
+    fi
+
+    return 0
+}
+
+# List the runtime's slash command catalog (commands.list, experimental; no session).
+#
+# Arguments:
+#   $1 - Optional includeUnavailable ("true"/"false"): "true" adds the commands that need
+#        session state, authentication, or a synced session, with their argument grammar
+#   $2 - Optional forgeAgentEnabled ("true"/"false"): shows Forge chronicle choices (metadata
+#        only)
+#   Each is sent only when given.
+#
+# Sets:
+#   COPILOT_COMMANDS_CATALOG      - JSON array of SlashCommandInfo objects ({"name",
+#                                   "description","kind","allowDuringAgentExecution",
+#                                   "displayName"?,"aliases"?,"input"?,...})
+#   COPILOT_JSONRPC_LAST_RESPONSE - The full commands.list response
+#
+# Usage:
+#   copilot_client_list_commands true
+#   echo "$COPILOT_COMMANDS_CATALOG" | jq -r '.[] | "/\(.name) \(.description)"'
+#
+# Returns 0 on success, 1 on failure.
+copilot_client_list_commands() {
+    local include_unavailable="${1:-}"
+    local forge_agent_enabled="${2:-}"
+
+    COPILOT_COMMANDS_CATALOG=""
+    _copilot_client_ensure_connected || return 1
+
+    local params='{}'
+    if [[ -n "$include_unavailable" ]]; then
+        params=$(echo "$params" | jq -c --argjson v "$(_copilot_json_bool "$include_unavailable")" \
+            '. + {"includeUnavailable":$v}') || return 1
+    fi
+    if [[ -n "$forge_agent_enabled" ]]; then
+        params=$(echo "$params" | jq -c --argjson v "$(_copilot_json_bool "$forge_agent_enabled")" \
+            '. + {"forgeAgentEnabled":$v}') || return 1
+    fi
+
+    if ! copilot_jsonrpc_request "commands.list" "$params"; then
+        echo "ERROR: Failed to list the runtime command catalog" >&2
+        return 1
+    fi
+
+    COPILOT_COMMANDS_CATALOG=$(copilot_jsonrpc_get_result | jq -c 'if (.commands | type) == "array"
+        then .commands else [] end' 2>/dev/null) || COPILOT_COMMANDS_CATALOG='[]'
+    return 0
+}
+
+# Get the runtime-owned instructions for an agent that consolidates a session context board
+# (contextBoard.getConsolidationPrompt, experimental; no session).
+#
+# Sets:
+#   COPILOT_CONTEXT_BOARD_PROMPT  - The prompt text
+#   COPILOT_JSONRPC_LAST_RESPONSE - The full response
+#
+# Returns 0 on success, 1 on failure.
+copilot_client_get_context_board_consolidation_prompt() {
+    COPILOT_CONTEXT_BOARD_PROMPT=""
+    _copilot_client_ensure_connected || return 1
+
+    if ! copilot_jsonrpc_request "contextBoard.getConsolidationPrompt" "{}"; then
+        echo "ERROR: Failed to get the context board consolidation prompt" >&2
+        return 1
+    fi
+
+    COPILOT_CONTEXT_BOARD_PROMPT=$(copilot_jsonrpc_get_result_field '.prompt // ""')
+    return 0
+}
+
+# After create/resume: enable the host policy pre-check when the runtime supports it and
+# register interest in MCP OAuth requests (mcp.oauth_required events) when
+# COPILOT_ON_MCP_AUTH_REQUEST is set. Failures are reported like any other session-creation
+# error.
+#
+# Arguments:
+#   $1 - Session ID
+#
+# Returns 0 on success, 1 on failure.
+_copilot_client_finish_session_setup() {
+    local session_id="$1"
+
+    if [[ -n "${COPILOT_HOST_POLICY_PRE_CHECK_HANDLER:-}" ]] && [[ -n "${COPILOT_HOST_POLICY_PRE_CHECK_REVISION:-}" ]]; then
+        if [[ ! "$COPILOT_HOST_POLICY_PRE_CHECK_REVISION" =~ ^[0-9]{1,16}$ ]] || \
+            (( 10#$COPILOT_HOST_POLICY_PRE_CHECK_REVISION > 9007199254740991 )); then
+            echo "ERROR: COPILOT_HOST_POLICY_PRE_CHECK_REVISION must be an integer from 0 through 2^53 - 1" >&2
+            return 1
+        fi
+        local revision=$(( 10#$COPILOT_HOST_POLICY_PRE_CHECK_REVISION ))
+        _copilot_host_policy_register "$session_id" "$COPILOT_HOST_POLICY_PRE_CHECK_HANDLER" "$revision"
+        if ! copilot_session_get_permission_capabilities "$session_id"; then
+            _copilot_host_policy_unregister "$session_id"
+            return 1
+        fi
+        if [[ "$(echo "$COPILOT_PERMISSION_CAPABILITIES" | jq -r '.hostPolicyPreCheck == true' 2>/dev/null)" == "true" ]]; then
+            local configure
+            configure=$(jq -c -n --argjson rev "$revision" \
+                '{"hostPolicyPreCheck":{"enabled":true,"policyRevision":$rev}}')
+            if ! copilot_session_configure_permissions "$configure" "$session_id"; then
+                _copilot_host_policy_unregister "$session_id"
+                return 1
+            fi
+        fi
+    fi
+
+    if [[ -n "${COPILOT_ON_MCP_AUTH_REQUEST:-}" ]]; then
+        local interest
+        interest=$(jq -c -n --arg sid "$session_id" '{"sessionId":$sid,"eventType":"mcp.oauth_required"}')
+        if ! copilot_jsonrpc_request "session.eventLog.registerInterest" "$interest"; then
+            echo "ERROR: Failed to register interest in MCP OAuth requests" >&2
+            _copilot_host_policy_unregister "$session_id"
+            return 1
+        fi
     fi
 
     return 0
@@ -1472,7 +1659,17 @@ _copilot_client_add_common_session_options() {
 
     # --- v3.0.0 (SDK protocol 4) options ---
     if [[ -n "${COPILOT_TOOLS:-}" ]]; then
-        params=$(echo "$params" | jq -c --argjson tl "$COPILOT_TOOLS" '. + {"tools":$tl}') || return 1
+        # Tools registered with a handler (copilot_register_tool) declare "hasHandler": true;
+        # an explicit hasHandler in a definition is kept.
+        local handled='[]' line
+        while IFS= read -r line; do
+            if [[ -n "$line" ]]; then
+                handled=$(echo "$handled" | jq -c --arg n "${line%%|*}" '. + [$n]') || return 1
+            fi
+        done <<< "${COPILOT_TOOL_HANDLER_REGISTRY:-}"
+        params=$(echo "$params" | jq -c --argjson tl "$COPILOT_TOOLS" --argjson handled "$handled" \
+            '. + {"tools": [$tl[] | if type == "object" and (has("hasHandler") | not)
+                then . + {"hasHandler": (.name as $n | $handled | index($n) != null)} else . end]}') || return 1
     fi
     if [[ -n "${COPILOT_PROVIDERS:-}" ]]; then
         params=$(echo "$params" | jq -c --argjson pv "$COPILOT_PROVIDERS" '. + {"providers":$pv}') || return 1
@@ -1498,6 +1695,32 @@ _copilot_client_add_common_session_options() {
     # --- v3.1.0 options ---
     if [[ -n "${COPILOT_USER_INPUT_HANDLER:-}" ]]; then
         params=$(echo "$params" | jq -c '. + {"requestUserInput":true}') || return 1
+    fi
+
+    # --- v3.2.0 options ---
+    # Elicitation requests arrive as elicitation.requested events answered by the handler
+    if [[ -n "${COPILOT_ELICITATION_HANDLER:-}" ]]; then
+        params=$(echo "$params" | jq -c '. + {"requestElicitation":true}') || return 1
+    fi
+    # Commands: only name and description are sent (a "handler" member stays local)
+    if [[ -n "${COPILOT_COMMANDS:-}" ]]; then
+        params=$(echo "$params" | jq -c --argjson cmds "$COPILOT_COMMANDS" \
+            '. + {"commands": [$cmds[] | if type == "object"
+                then {"name": .name, "description": (.description // "")} else . end]}') || return 1
+    fi
+    if [[ -n "${COPILOT_WORKING_DIRECTORY:-}" ]]; then
+        params=$(echo "$params" | jq -c --arg wd "$COPILOT_WORKING_DIRECTORY" '. + {"workingDirectory":$wd}') || return 1
+    fi
+    # MCP servers (wire: mcp.servers, with env values passed through as given)
+    if [[ -n "${COPILOT_MCP_SERVERS:-}" ]]; then
+        params=$(echo "$params" | jq -c --argjson ms "$COPILOT_MCP_SERVERS" '. + {"mcpServers":$ms}') || return 1
+    fi
+    if [[ -n "${COPILOT_EXTENSION_SOURCES:-}" ]]; then
+        params=$(echo "$params" | jq -c --argjson es "$COPILOT_EXTENSION_SOURCES" \
+            '. + {"extensionSources": ($es | with_entries(select(.value != null)))}') || return 1
+    fi
+    if [[ -n "${COPILOT_EXTENSION_PATHS:-}" ]]; then
+        params=$(echo "$params" | jq -c --argjson ep "$COPILOT_EXTENSION_PATHS" '. + {"extensionPaths":$ep}') || return 1
     fi
 
     echo "$params"

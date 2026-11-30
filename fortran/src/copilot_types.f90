@@ -5,7 +5,9 @@
 !> Derived types for the Copilot SDK.
 !! Defines options, configuration, metadata, events, tools, and permissions.
 module copilot_types
+  use iso_fortran_env, only: int64
   use copilot_json
+  use copilot_jsonrpc, only: jsonrpc_client
   implicit none
   private
 
@@ -70,6 +72,23 @@ module copilot_types
   public :: permissions_extension_approvals_list_result
   public :: permissions_extension_approvals_revoke_result
   public :: parse_permissions_extension_approval
+  ! --- v3.2.0 surface (protocol 4 event dispatch, parity with the Microsoft Copilot SDK
+  !     2.0.3-preview.5) ---
+  public :: permission_handler_interface, elicitation_handler_interface
+  public :: command_context, command_result, command_handler_interface
+  public :: PERMISSION_KIND_APPROVE_ONCE, PERMISSION_KIND_APPROVE_FOR_SESSION
+  public :: PERMISSION_KIND_APPROVE_FOR_LOCATION, PERMISSION_KIND_REJECT
+  public :: PERMISSION_KIND_USER_NOT_AVAILABLE, PERMISSION_KIND_NO_RESULT
+  public :: permission_decision_json
+  public :: ELICITATION_ACTION_ACCEPT, ELICITATION_ACTION_DECLINE, ELICITATION_ACTION_CANCEL
+  public :: elicitation_answer_json
+  public :: extension_sources_config, mcp_servers_json
+  public :: host_policy_pre_check_request, host_policy_pre_check_result
+  public :: host_policy_pre_check_options, host_policy_pre_check_handler_interface
+  public :: HOST_POLICY_DECISION_APPROVE, HOST_POLICY_DECISION_DEFER
+  public :: permissions_capabilities
+  public :: EVENT_TOOL_EXECUTION_PROGRESS, COPILOT_IOSTAT_TIMEOUT
+  public :: open_progress_route, close_progress_route
 
   ! --------------------------------------------------------------------------
   ! Connection state enum
@@ -150,6 +169,29 @@ module copilot_types
   integer, parameter :: COPILOT_IOSTAT_RPC_ERROR         = -101
   integer, parameter :: COPILOT_IOSTAT_PROTOCOL_MISMATCH = -102
   integer, parameter :: COPILOT_IOSTAT_INVALID_CONFIG    = -103
+  !> No answer within the requested time (same value as JSONRPC_READ_TIMEOUT).
+  integer, parameter :: COPILOT_IOSTAT_TIMEOUT           = -104
+
+  !> Protocol 4 permission decisions (permission_result%kind). PERMISSION_KIND_NO_RESULT
+  !! leaves the request unanswered (another client may answer it).
+  character(len=*), parameter :: PERMISSION_KIND_APPROVE_ONCE         = 'approve-once'
+  character(len=*), parameter :: PERMISSION_KIND_APPROVE_FOR_SESSION  = 'approve-for-session'
+  character(len=*), parameter :: PERMISSION_KIND_APPROVE_FOR_LOCATION = 'approve-for-location'
+  character(len=*), parameter :: PERMISSION_KIND_REJECT               = 'reject'
+  character(len=*), parameter :: PERMISSION_KIND_USER_NOT_AVAILABLE   = 'user-not-available'
+  character(len=*), parameter :: PERMISSION_KIND_NO_RESULT            = 'no-result'
+
+  !> Elicitation answers (elicitation_result%action).
+  character(len=*), parameter :: ELICITATION_ACTION_ACCEPT  = 'accept'
+  character(len=*), parameter :: ELICITATION_ACTION_DECLINE = 'decline'
+  character(len=*), parameter :: ELICITATION_ACTION_CANCEL  = 'cancel'
+
+  !> Host policy pre-check decisions (host_policy_pre_check_result%decision).
+  character(len=*), parameter :: HOST_POLICY_DECISION_APPROVE = 'approve'
+  character(len=*), parameter :: HOST_POLICY_DECISION_DEFER   = 'defer'
+
+  !> Tool progress event type: data.toolCallId and data.progressMessage.
+  character(len=*), parameter :: EVENT_TOOL_EXECUTION_PROGRESS = 'tool.execution_progress'
 
   type :: copilot_connection_state
     integer :: value = COPILOT_STATE_DISCONNECTED
@@ -245,20 +287,98 @@ module copilot_types
   ! --------------------------------------------------------------------------
   ! MCP server configuration
   ! --------------------------------------------------------------------------
+  !> One MCP server; mcp_servers_json turns a list of named servers into the
+  !! session_config%mcp_servers_json object. Local servers set command (and args), remote
+  !! servers set server_type ('http' or 'sse') and url.
   type :: mcp_server_config
     character(len=:), allocatable :: command
     character(len=:), allocatable :: server_type
     character(len=:), allocatable :: url
     integer :: timeout = 0
+    !> Whether the server's tools may be deferred behind tool search (wire: deferTools):
+    !! TOOL_DEFER_NEVER keeps them in the model's initial tool list even when tool search is
+    !! enabled, TOOL_DEFER_AUTO lets the runtime defer them; unallocated uses the runtime default.
+    character(len=:), allocatable :: defer_tools
+    !> Server name: its key in the mcpServers object.
+    character(len=:), allocatable :: name
+    !> Command arguments of a local server (blank padded; each is trimmed).
+    character(len=:), allocatable :: args(:)
+    !> Tools to include; unallocated includes every tool of the server.
+    character(len=:), allocatable :: tools(:)
   end type mcp_server_config
 
   ! --------------------------------------------------------------------------
   ! Command definition
   ! --------------------------------------------------------------------------
+  !> A slash command. Commands with a handler are declared to the runtime
+  !! (interaction.commands) and run when a command.execute event names them.
   type :: command_definition
     character(len=:), allocatable :: name
     character(len=:), allocatable :: description
+    procedure(command_handler_interface), pointer, nopass :: handler => null()
   end type command_definition
+
+  !> The command.execute event passed to a command handler.
+  type :: command_context
+    character(len=:), allocatable :: session_id
+    !> The full command text, for example '/deploy staging'.
+    character(len=:), allocatable :: command
+    !> Command name without the leading slash.
+    character(len=:), allocatable :: command_name
+    !> Raw argument text after the command name.
+    character(len=:), allocatable :: args
+  end type command_context
+
+  !> Outcome of a command handler: error unallocated or '' means success.
+  type :: command_result
+    character(len=:), allocatable :: error
+  end type command_result
+
+  ! --------------------------------------------------------------------------
+  ! Extension discovery and host policy pre-check (v3.2.0)
+  ! --------------------------------------------------------------------------
+  !> Extension discovery sources (wire: extensionSources); only allocated members are sent.
+  !! For example plugins = .false. excludes plugin extension processes.
+  type :: extension_sources_config
+    logical, allocatable :: user
+    logical, allocatable :: project
+    logical, allocatable :: plugins
+  end type extension_sources_config
+
+  !> A hostPolicy.preCheck request: decide without prompting and without side effects.
+  type :: host_policy_pre_check_request
+    character(len=:), allocatable :: session_id
+    character(len=:), allocatable :: request_id
+    !> The exact permissionRequest and promptRequest objects as JSON.
+    character(len=:), allocatable :: permission_request_json
+    character(len=:), allocatable :: prompt_request_json
+    !> Agent mode of the request; unallocated when the runtime omits it.
+    character(len=:), allocatable :: agent_mode
+    integer(int64) :: policy_revision = 0
+  end type host_policy_pre_check_request
+
+  !> Answer of a host policy pre-check: HOST_POLICY_DECISION_APPROVE lets the request proceed,
+  !! HOST_POLICY_DECISION_DEFER (also used when decision is unallocated) hands it to the normal
+  !! Assisted Permissions flow. A negative policy_revision answers with the request's revision.
+  type :: host_policy_pre_check_result
+    character(len=:), allocatable :: decision
+    integer(int64) :: policy_revision = -1
+  end type host_policy_pre_check_result
+
+  !> Host policy pre-check option (experimental): the policy revision (0 to 2**53 - 1) and the
+  !! callback answering hostPolicy.preCheck. Never sent in the create/resume payload.
+  type :: host_policy_pre_check_options
+    integer(int64) :: policy_revision = 0
+    procedure(host_policy_pre_check_handler_interface), pointer, nopass :: on_request => null()
+  end type host_policy_pre_check_options
+
+  !> Result of session%get_permission_capabilities (session.permissions.getCapabilities).
+  type :: permissions_capabilities
+    logical :: assisted_approval = .false.
+    logical :: bypass_permissions = .false.
+    !> Allocated when the runtime reports hostPolicyPreCheck.
+    logical, allocatable :: host_policy_pre_check
+  end type permissions_capabilities
 
   ! --------------------------------------------------------------------------
   ! Image options
@@ -717,6 +837,24 @@ module copilot_types
     !> Ask-user handler answering userInput.request (enables interaction.requestUserInput).
     !! The request carries image_attachment_constraints when the runtime accepts images.
     procedure(user_input_handler_interface), pointer, nopass :: on_user_input_request => null()
+    ! --- v3.2.0 session options (protocol 4 event dispatch) ---
+    !> Permission handler for permission.requested events (sends permissions.request = true).
+    !! Without one the runtime denies custom tools that need permission.
+    procedure(permission_handler_interface), pointer, nopass :: on_permission_request => null()
+    !> Elicitation handler for elicitation.requested events (sends interaction.requestElicitation).
+    procedure(elicitation_handler_interface), pointer, nopass :: on_elicitation_request => null()
+    !> Session working directory (wire: workingDirectory).
+    character(len=:), allocatable :: working_directory
+    !> Extension discovery sources (wire: extensionSources, a root key).
+    type(extension_sources_config), allocatable :: extension_sources
+    !> Standalone extension modules (extension.mjs, .cjs or .js) trusted by the host (wire:
+    !! extensionPaths, a root key). Sent whenever allocated, including an empty list, which on
+    !! resume removes previously supplied entries. Relative paths resolve against the session
+    !! working directory.
+    character(len=:), allocatable :: extension_paths(:)
+    !> Host policy pre-check (experimental). Answers hostPolicy.preCheck; configured with
+    !! session.permissions.configure after create and resume when the runtime supports it.
+    type(host_policy_pre_check_options), allocatable :: host_policy_pre_check
   end type session_config
 
   ! --------------------------------------------------------------------------
@@ -741,7 +879,12 @@ module copilot_types
     character(len=:), allocatable :: agent_id
     logical :: ephemeral = .false.
     character(len=:), allocatable :: session_id
+    !> The whole session.event notification (JSON-RPC message) as JSON.
     character(len=:), allocatable :: data_json
+    !> When the event originally happened (ISO 8601, wire: occurredAt); unallocated when the
+    !! runtime omits it. For a copy recorded later, such as a sub-agent event forwarded to its
+    !! parent, timestamp is when the copy was recorded and occurred_at when the event happened.
+    character(len=:), allocatable :: occurred_at
   end type session_event
 
   ! --------------------------------------------------------------------------
@@ -778,10 +921,21 @@ module copilot_types
   ! --------------------------------------------------------------------------
   ! Tool invocation context
   ! --------------------------------------------------------------------------
+  !> Context of one tool call, passed to the tool callback. Call report_progress to send a
+  !! progress message while the callback runs (experimental).
   type :: tool_invocation
+    !> The tool call id (same value as tool_call_id; kept for existing callers).
     character(len=:), allocatable :: invocation_id
     character(len=:), allocatable :: session_id
     character(len=:), allocatable :: arguments_json
+    !> Tool call id from the model (wire: toolCallId).
+    character(len=:), allocatable :: tool_call_id
+    character(len=:), allocatable :: tool_name
+    !> The runtime's pending external tool request id (wire: requestId).
+    character(len=:), allocatable :: request_id
+    integer, private :: progress_token = 0
+  contains
+    procedure :: report_progress => tool_invocation_report_progress
   end type tool_invocation
 
   ! --------------------------------------------------------------------------
@@ -810,31 +964,70 @@ module copilot_types
   ! --------------------------------------------------------------------------
   ! Permission request / result
   ! --------------------------------------------------------------------------
+  !> A permission request from a permission.requested event (session_config%on_permission_request).
   type :: permission_request
+    !> Request kind, for example 'custom-tool', 'read', 'write', 'shell', 'url', 'mcp'.
     character(len=:), allocatable :: kind
     character(len=:), allocatable :: description
     character(len=:), allocatable :: resource
     character(len=:), allocatable :: session_id
+    !> The runtime's pending permission request id (wire: requestId).
+    character(len=:), allocatable :: request_id
+    !> Tool call id and tool name, when the request comes from a tool call.
+    character(len=:), allocatable :: tool_call_id
+    character(len=:), allocatable :: tool_name
+    !> The complete permissionRequest object as JSON (kind-specific fields included).
+    character(len=:), allocatable :: request_json
+    !> Optional event fields as received (promptRequest and assistedApprovalAssessment as JSON).
+    character(len=:), allocatable :: prompt_request_json
+    character(len=:), allocatable :: agent_mode
+    character(len=:), allocatable :: permission_mode
+    character(len=:), allocatable :: owner_session_id
+    character(len=:), allocatable :: program_tool_call_id
+    character(len=:), allocatable :: assisted_approval_assessment_json
   end type permission_request
 
+  !> Answer of a permission handler. Set kind to a PERMISSION_KIND_* value (feedback is sent
+  !! with PERMISSION_KIND_REJECT). When kind is unallocated the legacy granted flag decides:
+  !! .true. is sent as approve-once, .false. as reject (reason becomes the feedback). result_json,
+  !! when allocated, is sent verbatim as the result object (for approve-for-session or
+  !! approve-for-location with their approval details).
   type :: permission_result
     logical :: granted = .false.
     character(len=:), allocatable :: reason
+    character(len=:), allocatable :: kind
+    character(len=:), allocatable :: feedback
+    character(len=:), allocatable :: result_json
   end type permission_result
 
   ! --------------------------------------------------------------------------
   ! Elicitation request / result
   ! --------------------------------------------------------------------------
+  !> An elicitation.requested event (session_config%on_elicitation_request).
   type :: elicitation_request
     character(len=:), allocatable :: session_id
     character(len=:), allocatable :: message
+    !> 'form' (default) or 'url'.
     character(len=:), allocatable :: mode
+    !> requestedSchema as JSON (form mode).
     character(len=:), allocatable :: schema_json
+    !> The runtime's pending elicitation request id (wire: requestId).
+    character(len=:), allocatable :: request_id
+    !> Who asked (an MCP server name); unallocated for agent-initiated requests.
+    character(len=:), allocatable :: elicitation_source
+    !> URL to open (url mode).
+    character(len=:), allocatable :: url
+    !> The request's _meta object as JSON; unallocated when absent.
+    character(len=:), allocatable :: meta_json
   end type elicitation_request
 
+  !> Answer of an elicitation handler: action ELICITATION_ACTION_ACCEPT (with content_json,
+  !! the form values as a JSON object), ELICITATION_ACTION_DECLINE, or ELICITATION_ACTION_CANCEL.
+  !! An unallocated or unknown action is answered as cancel.
   type :: elicitation_result
     character(len=:), allocatable :: action
     character(len=:), allocatable :: content_json
+    character(len=:), allocatable :: meta_json
   end type elicitation_result
 
   ! --------------------------------------------------------------------------
@@ -955,11 +1148,52 @@ module copilot_types
       type(user_input_request), intent(in) :: request
       type(user_input_response) :: response
     end function user_input_handler_interface
+
+    !> Permission handler: decide a permission.requested event (see permission_result).
+    function permission_handler_interface(request) result(answer)
+      import :: permission_request, permission_result
+      type(permission_request), intent(in) :: request
+      type(permission_result) :: answer
+    end function permission_handler_interface
+
+    !> Elicitation handler: answer an elicitation.requested event (see elicitation_result).
+    function elicitation_handler_interface(request) result(answer)
+      import :: elicitation_request, elicitation_result
+      type(elicitation_request), intent(in) :: request
+      type(elicitation_result) :: answer
+    end function elicitation_handler_interface
+
+    !> Command handler: run a command.execute event. Leave outcome%error unallocated (or '')
+    !! on success, or set the error message.
+    function command_handler_interface(context) result(outcome)
+      import :: command_context, command_result
+      type(command_context), intent(in) :: context
+      type(command_result) :: outcome
+    end function command_handler_interface
+
+    !> Host policy pre-check: approve or defer without prompting and without side effects.
+    function host_policy_pre_check_handler_interface(request) result(answer)
+      import :: host_policy_pre_check_request, host_policy_pre_check_result
+      type(host_policy_pre_check_request), intent(in) :: request
+      type(host_policy_pre_check_result) :: answer
+    end function host_policy_pre_check_handler_interface
   end interface
+
+  !> Tool calls whose callback is running and may report progress (see report_progress).
+  type :: progress_route
+    integer :: token = 0
+    type(jsonrpc_client), pointer :: rpc => null()
+    character(len=:), allocatable :: session_id
+    character(len=:), allocatable :: request_id
+  end type progress_route
+
+  integer, parameter :: MAX_PROGRESS_ROUTES = 64
+  type(progress_route), save :: progress_routes(MAX_PROGRESS_ROUTES)
+  integer, save :: last_progress_token = 0
 
 contains
 
-  !> Set sensible defaults for client options.
+  !> Set sensible defaults for client options. Options the caller set are kept.
   subroutine client_options_set_defaults(self)
     class(copilot_client_options), intent(inout) :: self
 
@@ -969,7 +1203,6 @@ contains
     if (.not. allocated(self%cwd)) then
       self%cwd = '.'
     end if
-    self%auto_start = .true.
     self%use_stdio  = .true.
   end subroutine client_options_set_defaults
 
@@ -1156,5 +1389,195 @@ contains
     text = json_get_string(raw, 'installationLabel', found)
     if (found) approval%installation_label = text
   end subroutine parse_permissions_extension_approval
+
+  ! --------------------------------------------------------------------------
+  ! Tool progress (experimental)
+  ! --------------------------------------------------------------------------
+
+  !> Report progress of the running tool call (experimental, best-effort). The runtime turns
+  !! the message into a tool.execution_progress event for this call's toolCallId, with the
+  !! message verbatim in data.progressMessage. Failures are ignored and never fail the tool
+  !! call; after the callback returns, or once the client is disconnected, the call does
+  !! nothing. Runtimes without session.tools.reportProgress (Copilot CLI 1.0.113) ignore it.
+  subroutine tool_invocation_report_progress(self, message)
+    class(tool_invocation), intent(in) :: self
+    character(len=*), intent(in) :: message
+    integer :: i, id, ios
+
+    if (self%progress_token <= 0) return
+    do i = 1, MAX_PROGRESS_ROUTES
+      if (progress_routes(i)%token /= self%progress_token) cycle
+      if (.not. associated(progress_routes(i)%rpc)) return
+      if (.not. progress_routes(i)%rpc%connected) return
+      call progress_routes(i)%rpc%send_request('session.tools.reportProgress', &
+        '{"sessionId":' // json_quote(progress_routes(i)%session_id) // ',"requestId":' // &
+        json_quote(progress_routes(i)%request_id) // ',"message":' // json_quote(message) // '}', id, ios)
+      return
+    end do
+  end subroutine tool_invocation_report_progress
+
+  !> Let invocation%report_progress reach the runtime while its tool callback runs
+  !! (used by the session's event dispatch).
+  subroutine open_progress_route(invocation, rpc, session_id, request_id)
+    type(tool_invocation), intent(inout) :: invocation
+    type(jsonrpc_client), pointer, intent(in) :: rpc
+    character(len=*), intent(in) :: session_id, request_id
+    integer :: i
+
+    invocation%progress_token = 0
+    if (.not. associated(rpc)) return
+    do i = 1, MAX_PROGRESS_ROUTES
+      if (progress_routes(i)%token /= 0) cycle
+      last_progress_token = last_progress_token + 1
+      progress_routes(i)%token = last_progress_token
+      progress_routes(i)%rpc => rpc
+      progress_routes(i)%session_id = session_id
+      progress_routes(i)%request_id = request_id
+      invocation%progress_token = last_progress_token
+      return
+    end do
+  end subroutine open_progress_route
+
+  !> Disable report_progress for this invocation and any copy of it.
+  subroutine close_progress_route(invocation)
+    type(tool_invocation), intent(in) :: invocation
+    integer :: i
+
+    if (invocation%progress_token <= 0) return
+    do i = 1, MAX_PROGRESS_ROUTES
+      if (progress_routes(i)%token /= invocation%progress_token) cycle
+      progress_routes(i)%token = 0
+      progress_routes(i)%rpc => null()
+      return
+    end do
+  end subroutine close_progress_route
+
+  ! --------------------------------------------------------------------------
+  ! Protocol 4 answers
+  ! --------------------------------------------------------------------------
+
+  !> The result object sent with session.permissions.handlePendingPermissionRequest for a
+  !! permission handler answer, or '' for PERMISSION_KIND_NO_RESULT (do not answer).
+  !! Legacy values are mapped: granted = .true., 'approved' and 'allow' become approve-once;
+  !! granted = .false. and every denied variant ('denied-interactively-by-user',
+  !! 'denied-by-rules', ...) or 'deny' become reject. An unknown kind becomes
+  !! user-not-available.
+  function permission_decision_json(answer) result(json)
+    type(permission_result), intent(in) :: answer
+    character(len=:), allocatable :: json
+    character(len=:), allocatable :: kind
+
+    json = ''
+    if (allocated(answer%result_json)) then
+      if (len_trim(answer%result_json) > 0) then
+        json = trim(answer%result_json)
+        return
+      end if
+    end if
+    if (allocated(answer%kind)) then
+      kind = protocol_permission_kind(trim(answer%kind))
+    else if (answer%granted) then
+      kind = PERMISSION_KIND_APPROVE_ONCE
+    else
+      kind = PERMISSION_KIND_REJECT
+    end if
+    if (kind == PERMISSION_KIND_NO_RESULT) return
+    json = '{"kind":' // json_quote(kind)
+    if (kind == PERMISSION_KIND_REJECT) then
+      if (allocated(answer%feedback)) then
+        json = json // ',"feedback":' // json_quote(answer%feedback)
+      else if (allocated(answer%reason)) then
+        if (len_trim(answer%reason) > 0) json = json // ',"feedback":' // json_quote(trim(answer%reason))
+      end if
+    end if
+    json = json // '}'
+  end function permission_decision_json
+
+  !> Protocol 4 permission kind for a handler kind, mapping legacy values.
+  function protocol_permission_kind(kind) result(mapped)
+    character(len=*), intent(in) :: kind
+    character(len=:), allocatable :: mapped
+
+    select case (kind)
+    case (PERMISSION_KIND_APPROVE_ONCE, 'approved', 'allow')
+      mapped = PERMISSION_KIND_APPROVE_ONCE
+    case (PERMISSION_KIND_APPROVE_FOR_SESSION, 'approved-for-session')
+      mapped = PERMISSION_KIND_APPROVE_FOR_SESSION
+    case (PERMISSION_KIND_APPROVE_FOR_LOCATION, 'approved-for-location')
+      mapped = PERMISSION_KIND_APPROVE_FOR_LOCATION
+    case (PERMISSION_KIND_REJECT, 'deny', 'denied')
+      mapped = PERMISSION_KIND_REJECT
+    case (PERMISSION_KIND_USER_NOT_AVAILABLE, PERMISSION_KIND_NO_RESULT)
+      mapped = kind
+    case default
+      if (index(kind, 'denied-') == 1) then
+        mapped = PERMISSION_KIND_REJECT
+      else
+        mapped = PERMISSION_KIND_USER_NOT_AVAILABLE
+      end if
+    end select
+  end function protocol_permission_kind
+
+  !> The result object sent with session.ui.handlePendingElicitation for an elicitation
+  !! handler answer: {action, content?, _meta?}; an unallocated or unknown action is cancel.
+  function elicitation_answer_json(answer) result(json)
+    type(elicitation_result), intent(in) :: answer
+    character(len=:), allocatable :: json
+    character(len=:), allocatable :: action
+
+    action = ELICITATION_ACTION_CANCEL
+    if (allocated(answer%action)) then
+      select case (trim(answer%action))
+      case (ELICITATION_ACTION_ACCEPT, ELICITATION_ACTION_DECLINE)
+        action = trim(answer%action)
+      end select
+    end if
+    json = '{"action":' // json_quote(action)
+    if (action == ELICITATION_ACTION_ACCEPT .and. allocated(answer%content_json)) then
+      if (json_is_object(answer%content_json)) json = json // ',"content":' // trim(answer%content_json)
+    end if
+    if (allocated(answer%meta_json)) then
+      if (json_is_object(answer%meta_json)) json = json // ',"_meta":' // trim(answer%meta_json)
+    end if
+    json = json // '}'
+  end function elicitation_answer_json
+
+  !> The mcpServers JSON object for session_config%mcp_servers_json, keyed by server name:
+  !! {"name":{"type","command","args","url","tools","timeout","deferTools"}} with only the
+  !! members that are set.
+  function mcp_servers_json(servers) result(json)
+    type(mcp_server_config), intent(in) :: servers(:)
+    character(len=:), allocatable :: json
+    character(len=:), allocatable :: name, members
+    character(len=20) :: buf
+    integer :: i
+
+    json = '{'
+    do i = 1, size(servers)
+      if (i > 1) json = json // ','
+      if (allocated(servers(i)%name)) then
+        name = trim(servers(i)%name)
+      else
+        write(buf, '(I0)') i
+        name = 'mcp-server-' // trim(buf)
+      end if
+      members = ''
+      if (allocated(servers(i)%server_type)) members = members // ',"type":' // json_quote(trim(servers(i)%server_type))
+      if (allocated(servers(i)%command)) members = members // ',"command":' // json_quote(trim(servers(i)%command))
+      if (allocated(servers(i)%args)) members = members // ',"args":' // json_string_array(servers(i)%args)
+      if (allocated(servers(i)%url)) members = members // ',"url":' // json_quote(trim(servers(i)%url))
+      if (allocated(servers(i)%tools)) members = members // ',"tools":' // json_string_array(servers(i)%tools)
+      if (servers(i)%timeout > 0) then
+        write(buf, '(I0)') servers(i)%timeout
+        members = members // ',"timeout":' // trim(buf)
+      end if
+      if (allocated(servers(i)%defer_tools)) then
+        members = members // ',"deferTools":' // json_quote(trim(servers(i)%defer_tools))
+      end if
+      if (len(members) > 0) members = members(2:)
+      json = json // json_quote(name) // ':{' // members // '}'
+    end do
+    json = json // '}'
+  end function mcp_servers_json
 
 end module copilot_types

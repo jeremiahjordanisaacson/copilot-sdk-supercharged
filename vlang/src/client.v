@@ -74,6 +74,7 @@ pub fn (mut c CopilotClient) stop() ! {
 	}
 	for mut session in active {
 		session.disconnect() or {}
+		session.mark_stopped()
 	}
 
 	if !isnil(c.tcp_conn) {
@@ -93,6 +94,7 @@ pub fn (mut c CopilotClient) create_session(config SessionConfig) !&CopilotSessi
 		return error('client is not connected -- call start() first')
 	}
 	c.require_available_tools(config)!
+	validate_host_policy_pre_check(config)!
 
 	mut params := build_session_params(config)
 	registration_id := c.prepare_token_provider(config, mut params)!
@@ -119,6 +121,11 @@ pub fn (mut c CopilotClient) create_session(config SessionConfig) !&CopilotSessi
 		}
 	}
 	c.track_session(session)
+	c.complete_session_setup(mut session, config) or {
+		c.untrack_session(mut session)
+		c.dispatcher.unregister_token_provider(registration_id)
+		return err
+	}
 	return session
 }
 
@@ -129,6 +136,7 @@ pub fn (mut c CopilotClient) resume_session_with(opts ResumeSessionOptions) !&Co
 		return error('client is not connected -- call start() first')
 	}
 	c.require_available_tools(opts.config)!
+	validate_host_policy_pre_check(opts.config)!
 
 	mut params := build_session_params(opts.config)
 	params['sessionId'] = json_str(opts.session_id)
@@ -165,7 +173,47 @@ pub fn (mut c CopilotClient) resume_session_with(opts ResumeSessionOptions) !&Co
 		}
 	}
 	c.track_session(session)
+	c.complete_session_setup(mut session, opts.config) or {
+		c.untrack_session(mut session)
+		c.dispatcher.unregister_token_provider(registration_id)
+		return err
+	}
 	return session
+}
+
+// complete_session_setup finishes create or resume: it enables the host
+// policy pre-check when the runtime supports it and registers interest in MCP
+// OAuth requests. Errors fail the create or resume.
+fn (mut c CopilotClient) complete_session_setup(mut session CopilotSession, config SessionConfig) ! {
+	if options := config.host_policy_pre_check {
+		capabilities := session.get_permission_capabilities()!
+		if supported := capabilities.host_policy_pre_check {
+			if supported {
+				session.configure_permissions(PermissionsConfigureParams{
+					host_policy_pre_check: PermissionsConfigureHostPolicyPreCheck{
+						enabled:         true
+						policy_revision: options.policy_revision
+					}
+				})!
+			}
+		}
+	}
+	if !isnil(config.on_mcp_auth_request) {
+		c.transport.send_request('session.eventLog.registerInterest', '{"sessionId":${json_str(session.id())},"eventType":"mcp.oauth_required"}')!
+	}
+}
+
+// validate_host_policy_pre_check rejects an incomplete pre-check option
+// before contacting the runtime.
+fn validate_host_policy_pre_check(config SessionConfig) ! {
+	if options := config.host_policy_pre_check {
+		if isnil(options.on_request) {
+			return error('host_policy_pre_check.on_request is required')
+		}
+		if options.policy_revision < 0 || options.policy_revision > 9_007_199_254_740_991 {
+			return error('host_policy_pre_check.policy_revision must be between 0 and 2^53 - 1')
+		}
+	}
 }
 
 // get_status retrieves the server status.
@@ -264,6 +312,23 @@ pub fn (mut c CopilotClient) list_sessions() !string {
 // (`managedSettings.clearCache`).
 pub fn (mut c CopilotClient) clear_managed_settings_cache() ! {
 	c.transport.send_request('managedSettings.clearCache', '{}')!
+}
+
+// list_commands lists the runtime's slash-command catalog (`commands.list`,
+// experimental). Set `include_unavailable` to also list commands that are
+// unavailable before a session exists; unset fields are not sent. This is not
+// the session-scoped `session.commands.list`.
+pub fn (mut c CopilotClient) list_commands(request RuntimeCommandCatalogRequest) !CommandList {
+	raw := c.transport.send_request('commands.list', request.to_json())!
+	return parse_command_list(raw)
+}
+
+// get_context_board_consolidation_prompt returns the runtime-owned
+// instructions for an agent that consolidates a session context board
+// (`contextBoard.getConsolidationPrompt`, experimental).
+pub fn (mut c CopilotClient) get_context_board_consolidation_prompt() !string {
+	raw := c.transport.send_request('contextBoard.getConsolidationPrompt', '{}')!
+	return any_str(decode_object(raw), 'prompt')
 }
 
 // mcp_secrets_save saves a legacy MCP configuration credential in the
@@ -529,6 +594,32 @@ fn build_session_params(config SessionConfig) map[string]string {
 	if !isnil(config.on_user_input_request) {
 		params['requestUserInput'] = 'true'
 	}
+	// --- v3.2.0: protocol 4 event-path handlers and extension options ---
+	if !isnil(config.on_permission_request) {
+		params['requestPermission'] = 'true'
+	}
+	if !isnil(config.on_elicitation_request) {
+		params['requestElicitation'] = 'true'
+	}
+	if !isnil(config.exit_plan_mode_handler) {
+		params['requestExitPlanMode'] = 'true'
+	}
+	if config.commands.len > 0 {
+		params['commands'] = '[${config.commands.map(it.to_json()).join(',')}]'
+	}
+	if config.mcp_servers.len > 0 {
+		mut servers := map[string]string{}
+		for name, server in config.mcp_servers {
+			servers[json_str(name)] = server.to_json()
+		}
+		params['mcpServers'] = build_params(servers)
+	}
+	if sources := config.extension_sources {
+		params['extensionSources'] = sources.to_json()
+	}
+	if paths := config.extension_paths {
+		params['extensionPaths'] = string_list_json(paths)
+	}
 	return params
 }
 
@@ -561,6 +652,20 @@ fn (mut c CopilotClient) track_session(session &CopilotSession) {
 	c.dispatcher.add_session(session)
 	lock c.sessions {
 		c.sessions << session
+	}
+}
+
+// untrack_session undoes track_session after a failed create or resume.
+fn (mut c CopilotClient) untrack_session(mut session CopilotSession) {
+	session.mark_stopped()
+	c.dispatcher.remove_session(session.id())
+	lock c.sessions {
+		for i, s in c.sessions {
+			if voidptr(s) == voidptr(session) {
+				c.sessions.delete(i)
+				break
+			}
+		}
 	}
 }
 
@@ -778,7 +883,8 @@ fn (mut w ProcessWriter) write(buf []u8) !int {
 // --- server request and notification dispatch ---
 
 // Dispatcher answers server-to-client requests and routes notifications to
-// sessions. It runs on the transport's reader thread.
+// sessions. Notifications arrive on the transport's reader thread; each request
+// is answered on its own worker thread.
 @[heap]
 pub struct Dispatcher {
 mut:
@@ -887,8 +993,8 @@ fn (mut d Dispatcher) handle_request(method string, params string) !string {
 			return '{"action":"cancel"}'
 		}
 		'shellAuthentication.cancel' {
-			// Requests are answered synchronously on the reader thread, so a
-			// cancellation always refers to a request that was already answered.
+			// The SDK cannot interrupt a running handler; its answer is still
+			// sent when it returns, so the cancellation is only acknowledged.
 			return '{}'
 		}
 		'userInput.request' {
@@ -900,6 +1006,21 @@ fn (mut d Dispatcher) handle_request(method string, params string) !string {
 			}
 			answer := session.config.on_user_input_request(parse_user_input_request(params))
 			return answer.to_json()
+		}
+		'exitPlanMode.request' {
+			session := d.find_session(session_id) or {
+				return error('Session not found: ${session_id}')
+			}
+			return session.handle_exit_plan_mode(params)
+		}
+		'hostPolicy.preCheck' {
+			mut session := d.find_session(session_id) or {
+				return RpcError{
+					error_code: -32600
+					message:    'Host policy pre-check owner is unavailable'
+				}
+			}
+			return session.handle_host_policy_pre_check(params)
 		}
 		'memoryStore.store' {
 			session := d.find_session(session_id) or {
@@ -990,13 +1111,14 @@ fn (mut d Dispatcher) handle_notification(method string, params string) {
 		if raw_event := obj['event'] {
 			if raw_event is map[string]json2.Any {
 				ev = SessionEvent{
-					event_type: any_str(raw_event, 'type')
-					raw_data:   any_raw(raw_event, 'data')
-					id:         any_str(raw_event, 'id')
-					timestamp:  any_str(raw_event, 'timestamp')
-					parent_id:  any_str(raw_event, 'parentId')
-					agent_id:   any_str(raw_event, 'agentId')
-					ephemeral:  any_bool(raw_event, 'ephemeral')
+					event_type:  any_str(raw_event, 'type')
+					raw_data:    any_raw(raw_event, 'data')
+					id:          any_str(raw_event, 'id')
+					timestamp:   any_str(raw_event, 'timestamp')
+					parent_id:   any_str(raw_event, 'parentId')
+					agent_id:    any_str(raw_event, 'agentId')
+					ephemeral:   any_bool(raw_event, 'ephemeral')
+					occurred_at: any_str(raw_event, 'occurredAt')
 				}
 			}
 		}

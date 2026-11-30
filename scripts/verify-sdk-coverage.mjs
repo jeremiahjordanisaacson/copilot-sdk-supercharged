@@ -9,7 +9,7 @@
  */
 
 import { readFileSync, readdirSync, statSync } from 'fs';
-import { join, resolve } from 'path';
+import { join, relative, resolve } from 'path';
 import { execSync } from 'child_process';
 
 const ROOT = resolve(import.meta.dirname, '..');
@@ -134,6 +134,33 @@ const REQUIRED_FEATURES = [
   ['Extension approvals list',      ['permissions.extensionApprovals.list']],
   ['Extension approvals revoke',    ['permissions.extensionApprovals.revoke']],
   ['Ask-user image attachments',    ['imageAttachmentConstraints', 'image_attachment_constraints', 'ImageAttachmentConstraints']],
+  // --- Upstream-sync features (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5, 2026-11 / v3.2.0) ---
+  ['Tool progress reporting',       ['session.tools.reportProgress']],
+  ['MCP tool deferral',             ['deferTools']],
+  ['Extension discovery sources',   ['extensionSources']],
+  ['Host extension paths',          ['extensionPaths']],
+  ['Host policy pre-check',         ['hostPolicy.preCheck']],
+  ['Permission capabilities',       ['session.permissions.getCapabilities']],
+  ['Permission configure',          ['session.permissions.configure']],
+  ['Runtime command catalog',       ['includeUnavailable']],
+  ['Context board prompt',          ['contextBoard.getConsolidationPrompt']],
+  ['Event occurredAt',              ['occurredAt']],
+  // --- Protocol 4 dispatch: requests arrive as broadcast events answered by session RPCs (v3.2.0) ---
+  ['Event tool dispatch',           ['session.tools.handlePendingToolCall']],
+  ['Event permission dispatch',     ['session.permissions.handlePendingPermissionRequest']],
+  ['Event elicitation dispatch',    ['session.ui.handlePendingElicitation']],
+  ['Event command dispatch',        ['session.commands.handlePendingCommand']],
+];
+
+// Method names the protocol 4 CLI never sends (verified against CLI 1.0.113 wire logs) or never existed.
+// Handling them instead of the broadcast events above leaves custom tools and permission prompts hanging,
+// so any quoted occurrence in SDK source (tests excluded) fails the check.
+const FORBIDDEN_PROTOCOL_NAMES = [
+  '"tool.call"', "'tool.call'",
+  '"permission.request"', "'permission.request'",
+  '"session.toolCall"', '"session.toolCallResult"', '"toolCall"',
+  '"tools/handlePendingToolCall"', '"permission/handlePermissionRequest"',
+  '"session.permissionRequest"',
 ];
 
 // Every SDK must speak this SDK protocol version (canonical source: sdk-protocol-version.json).
@@ -251,9 +278,9 @@ function readSdkSources(sdk) {
 }
 
 function checkSdkFeatures(sdk) {
-  const { content, allContent } = readSdkSources(sdk);
+  const { content, allContent, files } = readSdkSources(sdk);
   if (!content.trim()) {
-    return { sdk, missing: REQUIRED_FEATURES.map(f => f[0]), found: [] };
+    return { sdk, missing: REQUIRED_FEATURES.map(f => f[0]), found: [], forbidden: [] };
   }
 
   const missing = [];
@@ -265,7 +292,13 @@ function checkSdkFeatures(sdk) {
       missing.push(name);
     }
   }
-  return { sdk, missing, found };
+  const forbidden = [];
+  for (const { path, text } of files) {
+    for (const name of FORBIDDEN_PROTOCOL_NAMES) {
+      if (text.includes(name)) forbidden.push(`${name} in ${relative(ROOT, path).replaceAll('\\', '/')}`);
+    }
+  }
+  return { sdk, missing, found, forbidden };
 }
 
 // Finds SDK protocol version constants across languages, for example
@@ -316,6 +349,7 @@ console.log('');
 
 let rpcFailures = 0;
 let featureFailures = 0;
+let forbiddenFailures = 0;
 let protocolFailures = 0;
 const rpcResults = [];
 const featureResults = [];
@@ -329,6 +363,7 @@ for (const sdk of Object.keys(SDK_CLIENT_FILES)) {
   const feat = checkSdkFeatures(sdk);
   featureResults.push(feat);
   if (feat.missing.length > 0) featureFailures++;
+  if (feat.forbidden.length > 0) forbiddenFailures++;
 
   const proto = checkProtocolVersion(sdk);
   protocolResults.push(proto);
@@ -377,17 +412,27 @@ for (const r of protocolResults) {
   console.log(`${status} ${r.sdk.padEnd(13)} ${detail}`);
 }
 
+// Print forbidden protocol names
+console.log('\n' + '━'.repeat(70));
+console.log('LEGACY OR INVALID PROTOCOL METHOD NAMES (must be none)');
+console.log('━'.repeat(70));
+for (const r of featureResults) {
+  const status = r.forbidden.length === 0 ? '✅' : '❌';
+  console.log(`${status} ${r.sdk.padEnd(13)} ${r.forbidden.join(', ')}`);
+}
+
 // Summary
 const totalSdks = Object.keys(SDK_CLIENT_FILES).length;
 const totalFailures = new Set([
   ...rpcResults.filter(r => r.missing.length > 0).map(r => r.sdk),
-  ...featureResults.filter(r => r.missing.length > 0).map(r => r.sdk),
+  ...featureResults.filter(r => r.missing.length > 0 || r.forbidden.length > 0).map(r => r.sdk),
   ...protocolResults.filter(r => !r.ok).map(r => r.sdk),
 ]).size;
 
 console.log('\n' + '━'.repeat(70));
 console.log(`RPC:      ${totalSdks - rpcFailures}/${totalSdks} SDKs fully covered`);
 console.log(`Features: ${totalSdks - featureFailures}/${totalSdks} SDKs fully covered`);
+console.log(`Names:    ${totalSdks - forbiddenFailures}/${totalSdks} SDKs free of legacy or invalid protocol names`);
 console.log(`Protocol: ${totalSdks - protocolFailures}/${totalSdks} SDKs on protocol ${REQUIRED_PROTOCOL_VERSION}`);
 console.log(`Overall:  ${totalSdks - totalFailures}/${totalSdks} SDKs pass all checks`);
 console.log('━'.repeat(70));

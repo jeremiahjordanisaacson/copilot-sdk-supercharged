@@ -16,6 +16,7 @@ Your application needs to maintain separate conversation contexts, for example o
        WORKING-STORAGE SECTION.
        COPY "COPILOT-TYPES.cpy".
        COPY "COPILOT-VERSION.cpy".
+       COPY "COPILOT-SESSION-WS.cpy".
 
       * Session state for each independent session
        01  WS-SESSION-A.
@@ -37,8 +38,7 @@ Your application needs to maintain separate conversation contexts, for example o
            MOVE "code-reviewer" TO WS-SESS-AGENT-NAME
            MOVE "Review COBOL code for best practices."
                TO WS-SESS-SYS-PROMPT
-           CALL "COPILOT-SESSION" USING WS-SESSION-CONFIG
-               WS-SESSION-STATE WS-RETURN-CODE
+           PERFORM CREATE-SESSION THRU CREATE-SESSION-EXIT
            MOVE WS-SESSION-ID TO SESS-A-ID
            MOVE 1 TO SESS-A-ACTIVE
 
@@ -46,37 +46,41 @@ Your application needs to maintain separate conversation contexts, for example o
            MOVE "doc-writer" TO WS-SESS-AGENT-NAME
            MOVE "Generate documentation for COBOL programs."
                TO WS-SESS-SYS-PROMPT
-           CALL "COPILOT-SESSION" USING WS-SESSION-CONFIG
-               WS-SESSION-STATE WS-RETURN-CODE
+           PERFORM CREATE-SESSION THRU CREATE-SESSION-EXIT
            MOVE WS-SESSION-ID TO SESS-B-ID
            MOVE 1 TO SESS-B-ACTIVE
 
       *    Use session A
            MOVE SESS-A-ID TO WS-SESSION-ID
            MOVE "Review this PERFORM loop" TO WS-SEND-MESSAGE
-           CALL "COPILOT-SESSION" USING WS-SEND-OPTIONS
-               WS-SEND-RESULT WS-RETURN-CODE
+           PERFORM SEND-MESSAGE THRU SEND-MESSAGE-EXIT
            DISPLAY "Reviewer: " FUNCTION TRIM(WS-RESULT-MESSAGE)
 
       *    Use session B
            MOVE SESS-B-ID TO WS-SESSION-ID
            MOVE "Document the COPY statement" TO WS-SEND-MESSAGE
-           CALL "COPILOT-SESSION" USING WS-SEND-OPTIONS
-               WS-SEND-RESULT WS-RETURN-CODE
+           PERFORM SEND-MESSAGE THRU SEND-MESSAGE-EXIT
            DISPLAY "Doc Writer: " FUNCTION TRIM(WS-RESULT-MESSAGE)
 
-      *    Destroy both sessions
+      *    Detach from both sessions (DESTROY-SESSION closes the
+      *    engine's session state, so mark it active again)
            MOVE SESS-A-ID TO WS-SESSION-ID
-           CALL "COPILOT-SESSION" USING WS-SESSION-STATE
-               WS-RETURN-CODE
+           PERFORM DESTROY-SESSION THRU DESTROY-SESSION-EXIT
            MOVE SESS-B-ID TO WS-SESSION-ID
-           CALL "COPILOT-SESSION" USING WS-SESSION-STATE
-               WS-RETURN-CODE
+           SET SESSION-IS-ACTIVE TO TRUE
+           PERFORM DESTROY-SESSION THRU DESTROY-SESSION-EXIT
 
            CALL "COPILOT-CLIENT-STOP" USING WS-RETURN-CODE
            STOP RUN
            .
+
+      *    The session engine paragraphs
+       COPY "COPILOT-SESSION-PROC.cpy".
 ```
+
+One copy of the session engine serves one session at a time: it answers the events and
+requests of the session in `WS-SESSION-ID` while a paragraph such as `SEND-MESSAGE` runs, so
+switch `WS-SESSION-ID` between turns.
 
 ## Session Table Pattern
 

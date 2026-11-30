@@ -229,8 +229,11 @@ class JsonRpcClient {
                         Map<String, Object> result = (Map<String, Object>) raw
                         sendResponse(id, result ?: [:] as Map<String, Object>)
                     }
-                } catch (Exception e) {
-                    try { sendErrorResponse(id, -32603, e.message) }
+                } catch (ResponseError e) {
+                    try { sendErrorResponse(id, e.code, e.message) }
+                    catch (Exception ignored) {}
+                } catch (Throwable e) {
+                    try { sendErrorResponse(id, -32603, e.message ?: e.class.name) }
                     catch (Exception ignored) {}
                 }
             }
@@ -286,6 +289,20 @@ class JsonRpcClient {
             super("JSON-RPC Error ${code}: ${message}".toString())
             this.code = code
             this.data = data
+        }
+    }
+
+    /**
+     * Thrown by a request handler to answer with a specific JSON-RPC error {@code code} and
+     * {@code message} (other failures answer {@code -32603} with the exception message).
+     */
+    @CompileStatic
+    static class ResponseError extends RuntimeException {
+        final int code
+
+        ResponseError(int code, String message) {
+            super(message)
+            this.code = code
         }
     }
 }

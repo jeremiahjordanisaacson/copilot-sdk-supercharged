@@ -110,6 +110,42 @@ if(COPILOT_SDK_BUILD_EXAMPLES)
 endif()
 
 # ============================================================================
+# Tests
+# ============================================================================
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(COPILOT_SDK_IS_TOP_LEVEL ON)
+else()
+    set(COPILOT_SDK_IS_TOP_LEVEL OFF)
+endif()
+
+# Unit tests: `ctest --test-dir build --output-on-failure` runs them against
+# tests/fake_cli.c, a scripted stand-in for the Copilot CLI.
+option(COPILOT_SDK_BUILD_TESTS "Build the unit tests" ${COPILOT_SDK_IS_TOP_LEVEL})
+if(COPILOT_SDK_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(copilot_fake_cli tests/fake_cli.c)
+    target_link_libraries(copilot_fake_cli PRIVATE cjson)
+    target_include_directories(copilot_fake_cli PRIVATE ${cjson_SOURCE_DIR})
+
+    add_executable(copilot_unit_tests tests/unit_tests.c)
+    target_link_libraries(copilot_unit_tests PRIVATE copilot_sdk cjson Threads::Threads)
+    target_include_directories(copilot_unit_tests PRIVATE ${cjson_SOURCE_DIR})
+
+    add_test(NAME copilot_unit_tests COMMAND copilot_unit_tests $<TARGET_FILE:copilot_fake_cli>)
+    set_tests_properties(copilot_unit_tests PROPERTIES TIMEOUT 180)
+endif()
+
+# Real-CLI conformance client (conformance/README.md), built by conformance/build.sh.
+option(COPILOT_SDK_BUILD_CONFORMANCE "Build the conformance client" OFF)
+if(COPILOT_SDK_BUILD_CONFORMANCE)
+    add_executable(copilot_conformance_client conformance/conformance_client.c)
+    target_link_libraries(copilot_conformance_client PRIVATE copilot_sdk cjson Threads::Threads)
+    target_include_directories(copilot_conformance_client PRIVATE ${cjson_SOURCE_DIR})
+endif()
+
+# ============================================================================
 # Install
 # ============================================================================
 

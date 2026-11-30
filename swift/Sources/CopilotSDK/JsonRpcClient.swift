@@ -118,7 +118,12 @@ public actor JsonRpcClient {
     // MARK: - Send Request
 
     /// Sends a JSON-RPC request and waits for the response.
+    ///
+    /// Fails with a `JsonRpcError` when the client is stopped or the connection has closed.
     public func sendRequest(method: String, params: [String: Any]) async throws -> [String: Any] {
+        guard isRunning else {
+            throw JsonRpcError(code: -32000, message: "Client not connected")
+        }
         let requestId = String(nextId)
         nextId += 1
 
@@ -157,6 +162,11 @@ public actor JsonRpcClient {
     private func sendMessage(_ message: [String: Any]) throws {
         guard let writeHandle = writeHandle else {
             throw JsonRpcError(code: -32000, message: "Client not connected")
+        }
+        // JSONSerialization raises an Objective-C exception (not a Swift error) for values
+        // that are not JSON, so reject them first.
+        guard JSONSerialization.isValidJSONObject(message) else {
+            throw JsonRpcError(code: -32603, message: "Message contains values that are not JSON")
         }
 
         let data = try JSONSerialization.data(withJSONObject: message, options: [])
@@ -227,6 +237,17 @@ public actor JsonRpcClient {
                 buffer = buffer.dropFirst(consumed) as Data
                 await handleIncomingMessage(message)
             }
+        }
+        connectionClosed()
+    }
+
+    /// Stops accepting requests and fails the pending ones once the peer closes the stream.
+    private func connectionClosed() {
+        isRunning = false
+        let pending = pendingRequests
+        pendingRequests.removeAll()
+        for (_, continuation) in pending {
+            continuation.resume(throwing: JsonRpcError(code: -32000, message: "Connection closed"))
         }
     }
 

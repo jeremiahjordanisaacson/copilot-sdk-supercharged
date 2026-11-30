@@ -1,5 +1,5 @@
 classdef CopilotClient < handle
-    % CopilotClient  MATLAB client for the GitHub Copilot CLI.
+    % CopilotClient  MATLAB / GNU Octave client for the GitHub Copilot CLI.
     %
     %   client = copilot.CopilotClient();
     %   client.start();
@@ -9,12 +9,15 @@ classdef CopilotClient < handle
     %   session.disconnect();
     %   client.stop();
     %
+    %   The CLI is spawned over stdio with java.lang.ProcessBuilder in MATLAB
+    %   and with popen2 in GNU Octave.
+    %
     %   See also copilot.CopilotClientOptions, copilot.SessionConfig,
     %            copilot.CopilotSession, copilot.DefineTool.
 
     properties
-        % Client configuration.
-        Options copilot.CopilotClientOptions
+        % Client configuration (copilot.CopilotClientOptions).
+        Options
     end
 
     properties (SetAccess = private)
@@ -27,7 +30,7 @@ classdef CopilotClient < handle
     end
 
     properties (Access = private)
-        Process          % java.lang.Process
+        Process          % java.lang.Process (MATLAB), [] otherwise
         RpcClient        % copilot.JsonRpcClient
         Sessions         % containers.Map  sessionId -> CopilotSession
         TokenProviders   % containers.Map  registrationId -> function handle
@@ -49,22 +52,26 @@ classdef CopilotClient < handle
             %   client = copilot.CopilotClient();
             %   client = copilot.CopilotClient(copilot.CopilotClientOptions(...
             %       'CliPath', '/usr/local/bin/copilot'));
-            arguments
-                options copilot.CopilotClientOptions = copilot.CopilotClientOptions()
+            if nargin < 1 || isempty(options)
+                options = copilot.CopilotClientOptions();
             end
             obj.Options  = options;
-            obj.Sessions = containers.Map();
+            obj.Sessions = containers.Map('KeyType', 'char', 'ValueType', 'any');
             obj.TokenProviders = containers.Map('KeyType', 'char', 'ValueType', 'any');
             obj.SessionCallbacks = containers.Map('KeyType', 'char', 'ValueType', 'any');
         end
 
-        function start(obj)
+        function start(obj, transport)
             %start  Launch the Copilot CLI process and initialize JSON-RPC.
             %
             %   client.start();
+            %   client.start(transport);   % advanced: use a caller-provided transport
             %
             %   The CLI must speak SDK protocol 4 (Copilot CLI 1.0.113 or
-            %   newer); older CLIs are rejected.
+            %   newer); older CLIs are rejected.  TRANSPORT is a struct of
+            %   function handles (write(bytes), read() returning the bytes
+            %   available now, and optional isAlive() and close()); without it
+            %   the client spawns the CLI over stdio.
             if obj.IsRunning
                 return;
             end
@@ -75,43 +82,31 @@ classdef CopilotClient < handle
                     obj.Options.Mode);
             end
 
-            cliPath = obj.resolveCliPath();
-            args    = obj.buildCliArgs();
-
-            % Build the command list for ProcessBuilder.  A ".js" entry point
-            % (npm-loader.js) runs through node; other paths (the native
-            % binary or the npm .bin shim) run directly.
-            cmdList = java.util.ArrayList();
-            if endsWith(lower(cliPath), '.js')
-                cmdList.add(java.lang.String('node'));
-            end
-            cmdList.add(java.lang.String(cliPath));
-            for i = 1:numel(args)
-                cmdList.add(java.lang.String(args{i}));
-            end
-
-            pb = java.lang.ProcessBuilder(cmdList);
-            pb.redirectErrorStream(false);
-
-            % Apply working directory.
-            if ~isempty(obj.Options.Cwd)
-                pb.directory(java.io.File(obj.Options.Cwd));
-            end
-
-            % Apply extra environment variables.
-            if isa(obj.Options.Env, 'containers.Map') && obj.Options.Env.Count > 0
-                env = pb.environment();
-                keys = obj.Options.Env.keys();
-                for i = 1:numel(keys)
-                    env.put(java.lang.String(keys{i}), ...
-                            java.lang.String(obj.Options.Env(keys{i})));
+            if nargin >= 2 && ~isempty(transport)
+                obj.RpcClient = copilot.JsonRpcClient(transport);
+            else
+                cliPath = obj.resolveCliPath();
+                args    = obj.buildCliArgs();
+                % A ".js" entry point (npm-loader.js) runs through node; other
+                % paths (the native binary or the npm .bin shim) run directly.
+                command = cliPath;
+                if endsWith(lower(cliPath), '.js')
+                    command = 'node';
+                    args = [{cliPath}, args];
+                end
+                if isOctave()
+                    obj.RpcClient = copilot.JsonRpcClient(spawnPipeTransport( ...
+                        command, args, obj.Options.Cwd, obj.Options.Env));
+                else
+                    obj.Process = spawnJavaProcess(command, args, ...
+                        obj.Options.Cwd, obj.Options.Env);
+                    obj.RpcClient = copilot.JsonRpcClient(obj.Process);
                 end
             end
 
-            obj.Process = pb.start();
-
-            obj.RpcClient = copilot.JsonRpcClient(obj.Process);
             obj.registerRequestHandlers();
+            obj.RpcClient.addNotificationListener( ...
+                @(method, params) obj.routeNotification(method, params));
             obj.RpcClient.start();
 
             % SDK protocol 4 handshake: connect (with clientInfo), falling
@@ -159,11 +154,11 @@ classdef CopilotClient < handle
                 catch
                 end
             end
-            obj.Sessions = containers.Map();
+            obj.Sessions = containers.Map('KeyType', 'char', 'ValueType', 'any');
 
             % Send shutdown notification and tear down.
             try
-                obj.RpcClient.notify('shutdown', struct());
+                obj.RpcClient.sendNotification('shutdown', struct());
             catch
             end
 
@@ -183,15 +178,24 @@ classdef CopilotClient < handle
             %   session = client.createSession(copilot.SessionConfig('Model','gpt-5'));
             %
             %   The flat options are translated to the SDK protocol 4 grouped
-            %   payload (copilot.groupSessionParams) before sending.
-            arguments
-                obj
-                config copilot.SessionConfig = copilot.SessionConfig()
+            %   payload (copilot.groupSessionParams) before sending.  The
+            %   session is registered before session.create is sent, so
+            %   requests and events the runtime sends while it opens the
+            %   session reach its handlers.
+            if nargin < 2 || isempty(config)
+                config = copilot.SessionConfig();
             end
             obj.assertRunning();
+            validateHostPolicyPreCheck(config.HostPolicyPreCheck);
 
             params = config.toStruct();
             obj.assertModeAllows(params);
+            % A client-chosen id lets the session be routed before the
+            % response; without an entropy source the server assigns it.
+            sessionId = newUuid();
+            if ~isempty(sessionId)
+                params.sessionId = sessionId;
+            end
             regId = obj.registerTokenProvider(config);
             if ~isempty(regId)
                 params.gitHubTokenProviderRegistrationId = regId;
@@ -205,25 +209,41 @@ classdef CopilotClient < handle
             end
 
             wire = copilot.groupSessionParams(params, false, obj.isEmptyMode());
-            result = obj.sendSessionRequest('session.create', wire, regId);
-
-            sessionId = '';
-            if isfield(result, 'sessionId')
-                sessionId = result.sessionId;
-            elseif isfield(result, 'id')
-                sessionId = result.id;
+            session = [];
+            previous = [];
+            if ~isempty(sessionId)
+                session = copilot.CopilotSession(obj.RpcClient, sessionId, config);
+                previous = obj.routeSession(session, config, regId);
             end
-
-            session = copilot.CopilotSession(obj.RpcClient, sessionId, ...
-                config.Tools, config.ExitPlanModeHandler);
-
-            % Register exitPlanMode.request handler if configured.
-            if ~isempty(config.ExitPlanModeHandler)
-                obj.RpcClient.onRequest('exitPlanMode.request', ...
-                    @(p) session.handleExitPlanMode(p));
+            try
+                result = obj.sendSessionRequest('session.create', wire, regId);
+                returned = '';
+                if isfield(result, 'sessionId')
+                    returned = char(result.sessionId);
+                elseif isfield(result, 'id')
+                    returned = char(result.id);
+                end
+                if isempty(session)
+                    session = copilot.CopilotSession(obj.RpcClient, returned, config);
+                    previous = obj.routeSession(session, config, regId);
+                elseif ~isempty(returned) && ~strcmp(returned, sessionId)
+                    obj.unrouteSession(session, previous);
+                    session.SessionId = returned;
+                    previous = obj.routeSession(session, config, regId);
+                end
+                obj.configureHostPolicyPreCheck(session, config.HostPolicyPreCheck);
+            catch me
+                if ~isempty(session)
+                    obj.unrouteSession(session, previous);
+                end
+                if ~isempty(regId) && obj.TokenProviders.isKey(regId)
+                    obj.TokenProviders.remove(regId);
+                end
+                rethrow(me);
             end
-
-            obj.attachSession(session, sessionId, config, regId);
+            if ~isempty(config.OnMcpAuthRequest)
+                obj.registerMcpAuthInterest(session);
+            end
         end
 
         function session = resumeSession(obj, sessionId, config)
@@ -232,12 +252,12 @@ classdef CopilotClient < handle
             %   session = client.resumeSession('abc-123');
             %   session = client.resumeSession('abc-123', copilot.SessionConfig( ...
             %       'DisableResume', true, 'AllowTranscriptRecovery', true));
-            arguments
-                obj
-                sessionId (1,:) char
-                config copilot.SessionConfig = copilot.SessionConfig()
+            if nargin < 3 || isempty(config)
+                config = copilot.SessionConfig();
             end
+            sessionId = char(sessionId);
             obj.assertRunning();
+            validateHostPolicyPreCheck(config.HostPolicyPreCheck);
 
             params = config.toStruct();
             params.sessionId = sessionId;
@@ -260,15 +280,92 @@ classdef CopilotClient < handle
             end
 
             wire = copilot.groupSessionParams(params, true, obj.isEmptyMode());
-            result = obj.sendSessionRequest('session.resume', wire, regId);
-
-            sid = sessionId;
-            if isfield(result, 'sessionId')
-                sid = result.sessionId;
+            session = copilot.CopilotSession(obj.RpcClient, sessionId, config);
+            previous = obj.routeSession(session, config, regId);
+            try
+                result = obj.sendSessionRequest('session.resume', wire, regId);
+                if isfield(result, 'sessionId') && ~strcmp(char(result.sessionId), sessionId)
+                    obj.unrouteSession(session, previous);
+                    session.SessionId = char(result.sessionId);
+                    previous = obj.routeSession(session, config, regId);
+                end
+                obj.configureHostPolicyPreCheck(session, config.HostPolicyPreCheck);
+            catch me
+                obj.unrouteSession(session, previous);
+                if ~isempty(regId) && obj.TokenProviders.isKey(regId)
+                    obj.TokenProviders.remove(regId);
+                end
+                rethrow(me);
             end
+            if ~isempty(config.OnMcpAuthRequest)
+                obj.registerMcpAuthInterest(session);
+            end
+        end
 
-            session = copilot.CopilotSession(obj.RpcClient, sid, config.Tools);
-            obj.attachSession(session, sid, config, regId);
+        function result = listCommands(obj, varargin)
+            %listCommands  List the runtime's built-in slash commands (experimental).
+            %
+            %   catalog = client.listCommands();
+            %   catalog = client.listCommands('IncludeUnavailable', true);
+            %
+            %   Calls the server-scoped commands.list (no session; not the
+            %   session-scoped session.commands.list).  By default commands
+            %   that need session state, authentication, or a synced session
+            %   are omitted; 'IncludeUnavailable' returns the complete catalog
+            %   with its argument grammar.  'ForgeAgentEnabled' evaluates
+            %   availability as if the forge agent were enabled.  Returns a
+            %   struct whose commands field lists SlashCommandInfo entries
+            %   (name, description, kind, allowDuringAgentExecution, and
+            %   optional aliases, input, experimental, ...).
+            p = inputParser;
+            p.addParameter('IncludeUnavailable', []);
+            p.addParameter('ForgeAgentEnabled', []);
+            p.parse(varargin{:});
+            obj.assertRunning();
+            params = struct();
+            if ~isempty(p.Results.IncludeUnavailable)
+                params.includeUnavailable = logical(p.Results.IncludeUnavailable);
+            end
+            if ~isempty(p.Results.ForgeAgentEnabled)
+                params.forgeAgentEnabled = logical(p.Results.ForgeAgentEnabled);
+            end
+            result = obj.RpcClient.request('commands.list', params, 15);
+        end
+
+        function prompt = getContextBoardConsolidationPrompt(obj)
+            %getContextBoardConsolidationPrompt  Context board consolidation prompt (experimental).
+            %
+            %   prompt = client.getContextBoardConsolidationPrompt();
+            %
+            %   Calls contextBoard.getConsolidationPrompt and returns the
+            %   runtime-owned instructions for an agent that consolidates a
+            %   session context board.
+            obj.assertRunning();
+            result = obj.RpcClient.request('contextBoard.getConsolidationPrompt', struct(), 15);
+            prompt = char(fieldOr(result, 'prompt', ''));
+        end
+
+        function count = processEvents(obj, seconds)
+            %processEvents  Dispatch incoming messages for up to SECONDS.
+            %
+            %   client.processEvents(5);
+            %
+            %   Runs session event handlers, custom tools, permission and
+            %   other callbacks.  GNU Octave has no timers, so after send()
+            %   call processEvents (or use sendAndWait) to receive events; in
+            %   MATLAB a timer also delivers them while MATLAB is idle.
+            if nargin < 2
+                seconds = 0;
+            end
+            obj.assertRunning();
+            count = 0;
+            started = tic;
+            while true
+                count = count + obj.RpcClient.pump(max(0, seconds - toc(started)));
+                if toc(started) >= seconds
+                    return;
+                end
+            end
         end
 
         function clearManagedSettingsCache(obj)
@@ -290,12 +387,12 @@ classdef CopilotClient < handle
             %   runtime's configuration directory.  Returns a
             %   copilot.McpSecretsSaveResult: UsedKeychain is true when the OS
             %   keychain stored the credential and false for the file backend.
-            arguments
-                obj
-                secretId (1,:) char
-                value (1,:) char
-                configDir (1,:) char = ''
+            if nargin < 4
+                configDir = '';
             end
+            secretId = char(secretId);
+            value = char(value);
+            configDir = char(configDir);
             obj.assertRunning();
             params = struct('secretId', secretId, 'value', value);
             if ~isempty(configDir)
@@ -311,11 +408,11 @@ classdef CopilotClient < handle
             %   client.mcpSecretsDelete('my-server-token');   % mcp.secrets.delete
             %
             %   Requires Copilot CLI 1.0.116 or newer.
-            arguments
-                obj
-                secretId (1,:) char
-                configDir (1,:) char = ''
+            if nargin < 3
+                configDir = '';
             end
+            secretId = char(secretId);
+            configDir = char(configDir);
             obj.assertRunning();
             params = struct('secretId', secretId);
             if ~isempty(configDir)
@@ -331,11 +428,11 @@ classdef CopilotClient < handle
             %
             %   Deletes every credential indexed for the server.  Requires
             %   Copilot CLI 1.0.116 or newer.
-            arguments
-                obj
-                serverName (1,:) char
-                configDir (1,:) char = ''
+            if nargin < 3
+                configDir = '';
             end
+            serverName = char(serverName);
+            configDir = char(configDir);
             obj.assertRunning();
             params = struct('serverName', serverName);
             if ~isempty(configDir)
@@ -354,11 +451,8 @@ classdef CopilotClient < handle
             %   REQUESTID as a user-scoped approval before the host answers it.
             %   Returns a copilot.PermissionsExtensionApprovalsGrantResult
             %   (Granted, Approval).
-            arguments
-                obj
-                sessionId (1,:) char
-                requestId (1,:) char
-            end
+            sessionId = char(sessionId);
+            requestId = char(requestId);
             obj.assertRunning();
             result = copilot.PermissionsExtensionApprovalsGrantResult.fromStruct( ...
                 obj.RpcClient.request('permissions.extensionApprovals.grant', ...
@@ -376,10 +470,10 @@ classdef CopilotClient < handle
             %   profile to list.  Returns a
             %   copilot.PermissionsExtensionApprovalsListResult whose Approvals
             %   is a cell of copilot.PermissionsExtensionApproval.
-            arguments
-                obj
-                sessionId (1,:) char = ''
+            if nargin < 2
+                sessionId = '';
             end
+            sessionId = char(sessionId);
             obj.assertRunning();
             params = struct();
             if ~isempty(sessionId)
@@ -400,12 +494,12 @@ classdef CopilotClient < handle
             %   SESSIONID selects an attached session's configuration profile.
             %   Returns a copilot.PermissionsExtensionApprovalsRevokeResult
             %   (Revoked).
-            arguments
-                obj
-                extensionName (1,:) char
-                installationKey (1,:) char
-                sessionId (1,:) char = ''
+            if nargin < 4
+                sessionId = '';
             end
+            extensionName = char(extensionName);
+            installationKey = char(installationKey);
+            sessionId = char(sessionId);
             obj.assertRunning();
             params = struct('extensionName', extensionName, ...
                 'installationKey', installationKey);
@@ -420,10 +514,7 @@ classdef CopilotClient < handle
             %getSessionMetadata  Retrieve metadata for a session.
             %
             %   meta = client.getSessionMetadata('abc-123');
-            arguments
-                obj
-                sessionId (1,:) char
-            end
+            sessionId = char(sessionId);
             obj.assertRunning();
             metadata = obj.RpcClient.request('session.getMetadata', ...
                 struct('sessionId', sessionId), 15);
@@ -431,10 +522,7 @@ classdef CopilotClient < handle
 
         function setForegroundSessionId(obj, sessionId)
             %setForegroundSessionId  Mark a session as the foreground session.
-            arguments
-                obj
-                sessionId (1,:) char
-            end
+            sessionId = char(sessionId);
             obj.assertRunning();
             result = obj.RpcClient.request('session.setForeground', ...
                 struct('sessionId', sessionId), 10);
@@ -452,9 +540,8 @@ classdef CopilotClient < handle
             %listSessions  List active sessions, optionally filtered.
             %
             %   list = client.listSessions();
-            arguments
-                obj
-                filter = struct()
+            if nargin < 2
+                filter = struct();
             end
             obj.assertRunning();
             sessions = obj.RpcClient.request('session.list', filter, 15);
@@ -462,10 +549,7 @@ classdef CopilotClient < handle
 
         function deleteSession(obj, sessionId)
             %deleteSession  Permanently delete a session.
-            arguments
-                obj
-                sessionId (1,:) char
-            end
+            sessionId = char(sessionId);
             obj.assertRunning();
             obj.RpcClient.request('session.delete', ...
                 struct('sessionId', sessionId), 15);
@@ -478,10 +562,10 @@ classdef CopilotClient < handle
             %ping  Send a ping and wait for the pong.
             %
             %   resp = client.ping('hello');
-            arguments
-                obj
-                message (1,:) char = 'ping'
+            if nargin < 2
+                message = 'ping';
             end
+            message = char(message);
             obj.assertRunning();
             response = obj.RpcClient.request('ping', ...
                 struct('message', message), 10);
@@ -555,10 +639,9 @@ classdef CopilotClient < handle
                     [rc, out] = system('which copilot 2>/dev/null');
                 end
                 if rc == 0
-                    cliPath = strtrim(out);
-                    % Take first result when multiple are found.
-                    lines = splitlines(cliPath);
-                    cliPath = lines{1};
+                    % Take the first result when several are found.
+                    lines = regexp(strtrim(out), '\r?\n', 'split');
+                    cliPath = strtrim(lines{1});
                 end
             end
             if isempty(cliPath)
@@ -566,6 +649,9 @@ classdef CopilotClient < handle
                     ['Copilot CLI not found. Set Options.CliPath, ', ...
                      'the COPILOT_CLI_PATH environment variable, or ', ...
                      'ensure "copilot" is on the system PATH.']);
+            end
+            if any(cliPath == '/' | cliPath == '\') && exist(cliPath, 'file') == 0
+                error('copilot:cliNotFound', 'Copilot CLI not found at "%s".', cliPath);
             end
         end
 
@@ -590,15 +676,30 @@ classdef CopilotClient < handle
         end
 
         function cleanup(obj)
-            %cleanup  Destroy the process and RPC client.
+            %cleanup  Close the connection and end the CLI process.
             if ~isempty(obj.RpcClient)
-                try obj.RpcClient.stop(); catch, end
+                try
+                    obj.RpcClient.stop();
+                catch
+                end
                 obj.RpcClient = [];
             end
             if ~isempty(obj.Process)
-                try obj.Process.destroyForcibly(); catch, end
+                try
+                    obj.Process.destroyForcibly();
+                catch
+                end
                 obj.Process = [];
             end
+            sessionIds = obj.Sessions.keys();
+            for i = 1:numel(sessionIds)
+                try
+                    session = obj.Sessions(sessionIds{i});
+                    session.disconnect();
+                catch
+                end
+            end
+            obj.Sessions = containers.Map('KeyType', 'char', 'ValueType', 'any');
         end
 
         % -------------------------------------------------------------- %
@@ -613,7 +714,8 @@ classdef CopilotClient < handle
                 params.clientInfo = info;
             end
             try
-                result = obj.RpcClient.request('connect', params, 30);
+                % The first start of a CLI can unpack its runtime first.
+                result = obj.RpcClient.request('connect', params, 60);
             catch me
                 lastError = obj.RpcClient.LastError;
                 isUnknown = isstruct(lastError) && ( ...
@@ -698,8 +800,12 @@ classdef CopilotClient < handle
             if isempty(config.GitHubTokenProvider)
                 return;
             end
-            uuid = java.util.UUID.randomUUID();
-            regId = char(uuid.toString());
+            regId = newUuid();
+            if isempty(regId)
+                % Registration ids only need to be unique within this client.
+                regId = sprintf('token-provider-%d-%d', obj.TokenProviders.Count + 1, ...
+                    round(now * 864e5));
+            end
             obj.TokenProviders(regId) = config.GitHubTokenProvider;
         end
 
@@ -718,25 +824,109 @@ classdef CopilotClient < handle
             end
         end
 
-        function attachSession(obj, session, sessionId, config, regId)
-            %attachSession  Track a session and its callbacks.
+        function previous = routeSession(obj, session, config, regId)
+            %routeSession  Track a session and its callbacks; return the one it replaces.
+            sessionId = session.SessionId;
+            previous = [];
+            if obj.Sessions.isKey(sessionId)
+                previous = struct('Session', obj.Sessions(sessionId), 'Callbacks', []);
+                if obj.SessionCallbacks.isKey(sessionId)
+                    previous.Callbacks = obj.SessionCallbacks(sessionId);
+                end
+            end
             obj.SessionCallbacks(sessionId) = struct( ...
                 'ShellAuthentication', {config.OnShellAuthenticationRequest}, ...
                 'UserInput',           {config.OnUserInputRequest}, ...
                 'StoreMemory',         {config.StoreMemory}, ...
                 'SubagentStart',       {config.OnSubagentStart}, ...
                 'SubagentStop',        {config.OnSubagentStop});
-            session.CloseCallback = @() obj.releaseSession(sessionId, regId);
+            session.CloseCallback = @() obj.releaseSession(session, regId);
             obj.Sessions(sessionId) = session;
         end
 
-        function releaseSession(obj, sessionId, regId)
-            %releaseSession  Drop callback registrations of a detached session.
-            if obj.SessionCallbacks.isKey(sessionId)
-                obj.SessionCallbacks.remove(sessionId);
+        function unrouteSession(obj, session, previous)
+            %unrouteSession  Undo routeSession after a failed create/resume.
+            sessionId = session.SessionId;
+            session.CloseCallback = [];
+            if ~obj.isRouted(session)
+                return;
+            end
+            if isempty(previous)
+                obj.Sessions.remove(sessionId);
+                if obj.SessionCallbacks.isKey(sessionId)
+                    obj.SessionCallbacks.remove(sessionId);
+                end
+            else
+                obj.Sessions(sessionId) = previous.Session;
+                if ~isempty(previous.Callbacks)
+                    obj.SessionCallbacks(sessionId) = previous.Callbacks;
+                end
+            end
+        end
+
+        function releaseSession(obj, session, regId)
+            %releaseSession  Drop the registrations of a detached session.
+            sessionId = session.SessionId;
+            if obj.isRouted(session)
+                obj.Sessions.remove(sessionId);
+                if obj.SessionCallbacks.isKey(sessionId)
+                    obj.SessionCallbacks.remove(sessionId);
+                end
             end
             if ~isempty(regId) && obj.TokenProviders.isKey(regId)
                 obj.TokenProviders.remove(regId);
+            end
+        end
+
+        function tf = isRouted(obj, session)
+            %isRouted  True when SESSION is the object registered under its id.
+            tf = false;
+            if obj.Sessions.isKey(session.SessionId)
+                current = obj.Sessions(session.SessionId);
+                tf = current.isSameAs(session);
+            end
+        end
+
+        function routeNotification(obj, method, params)
+            %routeNotification  Deliver session.event notifications to their session.
+            if ~strcmp(method, 'session.event') || ~isstruct(params)
+                return;
+            end
+            sessionId = fieldOr(params, 'sessionId', '');
+            if ~ischar(sessionId) || isempty(sessionId) || ~obj.Sessions.isKey(sessionId) ...
+                    || ~isfield(params, 'event')
+                return;
+            end
+            session = obj.Sessions(sessionId);
+            session.dispatchEvent(params.event);
+        end
+
+        function configureHostPolicyPreCheck(~, session, option)
+            %configureHostPolicyPreCheck  Enable the pre-check when the runtime supports it.
+            if isempty(option)
+                return;
+            end
+            capabilities = session.getPermissionCapabilities();
+            if ~(isstruct(capabilities) && isfield(capabilities, 'hostPolicyPreCheck') ...
+                    && isequal(capabilities.hostPolicyPreCheck, true))
+                return;
+            end
+            settings = struct('enabled', true, ...
+                'policyRevision', hostPolicyMember(option, 'PolicyRevision', 'policyRevision'));
+            session.configurePermissions(struct('hostPolicyPreCheck', settings));
+        end
+
+        function registerMcpAuthInterest(obj, session)
+            %registerMcpAuthInterest  Ask the runtime for mcp.oauth_required events.
+            %
+            %   Best-effort: runtimes without session.eventLog.registerInterest
+            %   keep their own OAuth flow.
+            try
+                obj.RpcClient.request('session.eventLog.registerInterest', struct( ...
+                    'sessionId', session.SessionId, 'eventType', 'mcp.oauth_required'), 15);
+            catch me
+                warning('copilot:mcpAuthInterest', ...
+                    'MCP OAuth handler not registered with the runtime: %s', me.message);
             end
         end
 
@@ -749,14 +939,31 @@ classdef CopilotClient < handle
             end
         end
 
+        function session = sessionFor(obj, params)
+            session = [];
+            sessionId = fieldOr(params, 'sessionId', '');
+            if ischar(sessionId) && ~isempty(sessionId) && obj.Sessions.isKey(sessionId)
+                session = obj.Sessions(sessionId);
+            end
+        end
+
         % -------------------------------------------------------------- %
         %  Server-to-client requests
         % -------------------------------------------------------------- %
 
         function registerRequestHandlers(obj)
+            % Requests that remain JSON-RPC requests in SDK protocol 4.  Custom
+            % tool calls and permission prompts are not requests: they arrive
+            % as session events (see CopilotSession).
             rpc = obj.RpcClient;
             rpc.onRequest('gitHubToken.getToken', @(p) obj.handleGitHubToken(p));
             rpc.onRequest('userInput.request', @(p) obj.handleUserInput(p));
+            rpc.onRequest('exitPlanMode.request', @(p) obj.handleExitPlanMode(p));
+            rpc.onRequest('hostPolicy.preCheck', @(p) obj.handleHostPolicyPreCheck(p));
+            % Sent only for sessions that ask for them; answered like the Node
+            % SDK without handlers.
+            rpc.onRequest('autoModeSwitch.request', @(p) struct('response', 'no'));
+            rpc.onRequest('systemMessage.transform', @(p) echoSections(p));
             rpc.onRequest('shellAuthentication.request', ...
                 @(p) obj.handleShellAuthentication(p));
             % Prompts are answered synchronously, so nothing is pending.
@@ -808,6 +1015,25 @@ classdef CopilotClient < handle
             else
                 result = reply;
             end
+        end
+
+        function result = handleExitPlanMode(obj, params)
+            %handleExitPlanMode  Answer exitPlanMode.request (approves by default).
+            session = obj.sessionFor(params);
+            if isempty(session)
+                result = struct('approved', true);
+            else
+                result = session.handleExitPlanMode(params);
+            end
+        end
+
+        function result = handleHostPolicyPreCheck(obj, params)
+            %handleHostPolicyPreCheck  Route hostPolicy.preCheck to its session.
+            session = obj.sessionFor(params);
+            if isempty(session) || ~session.hasHostPolicyPreCheck()
+                error('copilot:invalidRequest', 'Host policy pre-check owner is unavailable');
+            end
+            result = session.handleHostPolicyPreCheck(params);
         end
 
         function result = handleShellAuthentication(obj, params)
@@ -937,5 +1163,197 @@ function value = fieldOr(s, name, default)
     value = default;
     if isstruct(s) && isfield(s, name) && ~isempty(s.(name))
         value = s.(name);
+    end
+end
+
+function tf = isOctave()
+    tf = exist('OCTAVE_VERSION', 'builtin') ~= 0;
+end
+
+function result = echoSections(params)
+%echoSections  systemMessage.transform answer that keeps every section.
+    sections = struct();
+    if isstruct(params) && isfield(params, 'sections') && isstruct(params.sections)
+        sections = params.sections;
+    end
+    result = struct('sections', sections);
+end
+
+function id = newUuid()
+%newUuid  A random UUID, or '' when no suitable entropy source exists.
+%
+%   MATLAB seeds rand identically in every session, so only Java's
+%   generator is used there; GNU Octave seeds rand from system entropy.
+    id = '';
+    if usejava('jvm')
+        try
+            uuid = java.util.UUID.randomUUID();
+            id = char(uuid.toString());
+            return;
+        catch
+        end
+    end
+    if isOctave()
+        bytes = randi([0 255], 1, 16);
+        bytes(7) = bitor(bitand(bytes(7), 15), 64);    % version 4
+        bytes(9) = bitor(bitand(bytes(9), 63), 128);   % RFC 4122 variant
+        hex = lower(reshape(dec2hex(bytes, 2)', 1, []));
+        id = [hex(1:8) '-' hex(9:12) '-' hex(13:16) '-' hex(17:20) '-' hex(21:32)];
+    end
+end
+
+function validateHostPolicyPreCheck(option)
+%validateHostPolicyPreCheck  Check SessionConfig 'HostPolicyPreCheck'.
+    if isempty(option)
+        return;
+    end
+    revision = hostPolicyMember(option, 'PolicyRevision', 'policyRevision');
+    handler = hostPolicyMember(option, 'OnRequest', 'onRequest');
+    valid = isnumeric(revision) && isscalar(revision) && isreal(revision) ...
+        && revision >= 0 && revision <= 9007199254740991 && revision == fix(revision) ...
+        && isa(handler, 'function_handle');
+    if ~valid
+        error('copilot:invalidHostPolicyPreCheck', ...
+            ['HostPolicyPreCheck must be struct(''PolicyRevision'', <integer from 0 ' ...
+             'to 2^53-1>, ''OnRequest'', @(request) ...).']);
+    end
+end
+
+function value = hostPolicyMember(option, name, wireName)
+    value = [];
+    if isstruct(option) && isscalar(option)
+        if isfield(option, name)
+            value = option.(name);
+        elseif isfield(option, wireName)
+            value = option.(wireName);
+        end
+    end
+end
+
+function process = spawnJavaProcess(command, args, cwd, env)
+%spawnJavaProcess  Start the CLI with java.lang.ProcessBuilder (MATLAB).
+    commandList = java.util.ArrayList();
+    commandList.add(java.lang.String(command));
+    for i = 1:numel(args)
+        commandList.add(java.lang.String(args{i}));
+    end
+    builder = java.lang.ProcessBuilder(commandList);
+    % Nothing reads the CLI's stderr: discard it so a full pipe never
+    % blocks the CLI.
+    if ispc
+        builder.redirectError(java.io.File('NUL'));
+    else
+        builder.redirectError(java.io.File('/dev/null'));
+    end
+    if ~isempty(cwd)
+        builder.directory(java.io.File(cwd));
+    end
+    % The CLI inherits this process's environment plus Options.Env.
+    if isa(env, 'containers.Map') && env.Count > 0
+        environment = builder.environment();
+        names = env.keys();
+        for i = 1:numel(names)
+            environment.put(java.lang.String(names{i}), java.lang.String(env(names{i})));
+        end
+    end
+    process = builder.start();
+end
+
+function transport = spawnPipeTransport(command, args, cwd, env)
+%spawnPipeTransport  Start the CLI with popen2 (GNU Octave).
+%
+%   The child inherits Octave's environment (plus Options.Env), working
+%   directory (Options.Cwd when set) and stderr.
+    restore = cell(0, 2);
+    if isa(env, 'containers.Map') && env.Count > 0
+        names = env.keys();
+        for i = 1:numel(names)
+            restore(end+1, :) = {names{i}, getenv(names{i})}; %#ok<AGROW>
+            setenv(names{i}, char(env(names{i})));
+        end
+    end
+    previousDir = '';
+    if ~isempty(cwd)
+        previousDir = pwd();
+        cd(cwd);
+    end
+    try
+        [stdin, stdout, pid] = popen2(command, args);
+    catch me
+        restoreSpawnState(previousDir, restore);
+        rethrow(me);
+    end
+    restoreSpawnState(previousDir, restore);
+    if pid < 0
+        error('copilot:spawnFailed', 'Failed to start the Copilot CLI "%s".', command);
+    end
+    transport = struct( ...
+        'write',   @(bytes) pipeWrite(stdin, bytes), ...
+        'read',    @() pipeRead(stdout), ...
+        'isAlive', @() pipeAlive(pid), ...
+        'close',   @() pipeClose(stdin, stdout, pid));
+end
+
+function restoreSpawnState(previousDir, restore)
+    if ~isempty(previousDir)
+        cd(previousDir);
+    end
+    for i = 1:size(restore, 1)
+        setenv(restore{i, 1}, restore{i, 2});
+    end
+end
+
+function pipeWrite(fid, bytes)
+    fwrite(fid, uint8(bytes), 'uint8');
+    fflush(fid);
+end
+
+function bytes = pipeRead(fid)
+%pipeRead  The bytes available now (popen2 pipes do not block).
+    [bytes, count] = fread(fid, 65536, 'uint8=>uint8');
+    if count == 0
+        bytes = uint8([]);
+        fclear(fid);  % clear the EOF/EAGAIN state so later reads see new data
+    else
+        bytes = bytes(:)';
+    end
+end
+
+function tf = pipeAlive(pid)
+%pipeAlive  False once the CLI exited.  Windows builds of Octave cannot
+%   poll a child without waiting, so there the process counts as alive and
+%   requests rely on their timeouts.
+    tf = true;
+    if ~ispc
+        exited = waitpid(pid, WNOHANG());
+        tf = exited == 0;
+    end
+end
+
+function pipeClose(stdin, stdout, pid)
+    try
+        fclose(stdin);  % EOF on stdin ends the CLI
+    catch
+    end
+    if ~ispc
+        started = tic;
+        while toc(started) < 3 && waitpid(pid, WNOHANG()) == 0
+            pause(0.05);
+        end
+        if waitpid(pid, WNOHANG()) == 0
+            try
+                kill(pid, 15);
+            catch
+            end
+        end
+    else
+        try
+            kill(pid, 9);
+        catch
+        end
+    end
+    try
+        fclose(stdout);
+    catch
     end
 end

@@ -112,7 +112,10 @@ defmodule Copilot.SessionParamsTest do
              Types.ToolShellOutput.from_map(%{"toolCallId" => "tc", "text" => "hi", "sequence" => 3})
 
     assert Types.Tool.to_wire(%Types.Tool{name: "t", idempotent: true}) ==
-             %{"name" => "t", "idempotent" => true}
+             %{"name" => "t", "idempotent" => true, "hasHandler" => false}
+
+    assert Types.Tool.to_wire(%Types.Tool{name: "t", handler: fn _args, _inv -> "ok" end}) ==
+             %{"name" => "t", "hasHandler" => true}
 
     assert %Types.PolicyHelperFailure{category: "timeout"} =
              Types.PolicyHelperFailure.from_error(

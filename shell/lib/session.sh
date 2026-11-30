@@ -85,13 +85,23 @@ COPILOT_ON_SHELL_OUTPUT=""
 COPILOT_TOOL_HANDLER_REGISTRY=""
 
 # Register a custom tool: appends its definition to COPILOT_TOOLS (sent on the next
-# create/resume) and its handler to COPILOT_TOOL_HANDLER_REGISTRY.
+# create/resume, with "hasHandler": true) and its handler to COPILOT_TOOL_HANDLER_REGISTRY.
+#
+# Calls arrive as external_tool.requested session events during copilot_session_send_and_wait.
+# Each handler runs as a background job (bash 4.1+), so a slow tool never blocks event
+# reading; the call is answered with session.tools.handlePendingToolCall when it finishes.
+# A handler is called as:
+#   my_tool <arguments_json> <invocation_json>
+# where invocation_json is {"sessionId","toolCallId","toolName","requestId","arguments"}
+# (also available as $COPILOT_TOOL_INVOCATION). It echoes the result text; a non-zero exit
+# reports the call as failed. Inside a handler, copilot_tool_report_progress reports progress.
+# Handlers run in a subshell: they cannot change the caller's variables and must not call
+# other SDK functions (their connection is closed in the job).
 #
 # Arguments:
 #   $1 - Tool name
 #   $2 - Description shown to the model
-#   $3 - Handler function name: my_tool <arguments_json> → echoes the result text
-#        (a non-zero exit reports the call as failed)
+#   $3 - Handler function name (see above)
 #   $4 - Optional JSON Schema for the parameters (JSON object string)
 #   $5 - Optional idempotent flag ("true"/"false")
 #   $6 - Optional skip_permission flag ("true"): run without a permission prompt; otherwise
@@ -116,6 +126,49 @@ copilot_register_tool() {
         '[$tools[] | select(.name != $def.name)] + [$def]') || return 1
     COPILOT_TOOL_HANDLER_REGISTRY+="${name}|${handler}"$'\n'
     return 0
+}
+
+# --- Tool Progress (experimental) ---
+# Running tool calls, one per line: "request_id|fd|pid|session_id|tool_name".
+_COPILOT_TOOL_JOBS=""
+# Inside a tool handler: the job's channel to the SDK, and the call's invocation JSON.
+_COPILOT_TOOL_CHANNEL_FD=""
+COPILOT_TOOL_INVOCATION=""
+
+# Report progress for the running tool call (session.tools.reportProgress). Call it from a
+# tool handler; the runtime emits a tool.execution_progress session event with the call's
+# toolCallId and the message in progressMessage. Best-effort: failures (including runtimes
+# without the method) are ignored and never fail the tool call, and calls outside a handler,
+# after it returned, or after the client stopped do nothing.
+#
+# Arguments:
+#   $1 - Progress message
+#
+# Usage:
+#   build_tool() { copilot_tool_report_progress "Compiling"; make >&2; echo "built"; }
+copilot_tool_report_progress() {
+    local message="${1:-}"
+    if [[ -z "${_COPILOT_TOOL_CHANNEL_FD:-}" ]]; then
+        return 0
+    fi
+    local encoded
+    encoded=$(printf '%s' "$message" | jq -Rs -c . 2>/dev/null) || return 0
+    ( trap '' PIPE; printf 'P %s\n' "$encoded" >&"$_COPILOT_TOOL_CHANNEL_FD" ) 2>/dev/null || true
+    return 0
+}
+
+# The envelope's occurredAt of a session event (ISO 8601), or nothing when absent. On copies
+# of events recorded later, such as a sub-agent's event forwarded to its parent, "timestamp"
+# is when the copy was recorded and "occurredAt" is when the event originally happened.
+#
+# Arguments:
+#   $1 - Session event JSON object
+copilot_event_occurred_at() {
+    local event="${1:-}"
+    if [[ -z "$event" ]]; then
+        return 0
+    fi
+    printf '%s' "$event" | jq -r '.occurredAt // empty' 2>/dev/null || true
 }
 
 # --- Message Source Constants (MessageSource) ---
@@ -161,7 +214,9 @@ COPILOT_ON_SUBAGENT_START=""
 COPILOT_ON_SUBAGENT_STOP=""
 
 # --- Command Handler Support ---
-# Command contexts are passed as JSON strings with these fields:
+# Commands (COPILOT_COMMANDS) run as command.execute session events during send_and_wait and
+# are answered with session.commands.handlePendingCommand. Command contexts are passed as JSON
+# strings with these fields:
 #   sessionId     - Session ID where the command was invoked
 #   command       - Full command text (e.g. "/deploy production")
 #   commandName   - Command name without leading /
@@ -170,12 +225,18 @@ COPILOT_ON_SUBAGENT_STOP=""
 # Command definitions are JSON objects with:
 #   name          - Command name (without leading /)
 #   description   - Human-readable description (optional)
-#   handler       - Name of the shell function to call
+#   handler       - Name of the shell function to call (optional; only name and description
+#                   are sent to the runtime)
 #
 # Command handlers are shell functions that receive a JSON context string:
 #   my_command_handler() { local context="$1"; ... }
+# A command's own handler is used, else COPILOT_COMMAND_HANDLER; without either the runtime is
+# told "Unknown command: <name>". A non-zero exit reports the handler's output (or
+# "Command /<name> failed") as the error.
 
 # --- Elicitation Support ---
+# Set COPILOT_ELICITATION_HANDLER to answer elicitation.requested session events (create and
+# resume then request elicitation); answers are sent with session.ui.handlePendingElicitation.
 # Elicitation contexts are passed as JSON strings with these fields:
 #   sessionId         - Session that triggered the request
 #   message           - Prompt message to show the user
@@ -183,13 +244,14 @@ COPILOT_ON_SUBAGENT_STOP=""
 #   mode              - Elicitation mode (optional)
 #   elicitationSource - Source that initiated the request (optional)
 #   url               - Optional URL for context
-#   requestId         - Pending request ID (optional, when the runtime sends one)
+#   requestId         - Pending request ID
 #   _meta             - Opaque metadata of negotiated extensions (optional)
 #
 # Elicitation results are JSON objects with:
 #   action   - "accept", "decline", or "cancel"
-#   content  - JSON string of form values (optional, for "accept")
+#   content  - JSON object of form values (optional, for "accept")
 #   _meta    - Opaque metadata (optional), sent back to the runtime unchanged
+# A failing handler (or an invalid result) cancels the request.
 #
 # Elicitation handlers are shell functions that receive a JSON context string
 # and echo a JSON result:
@@ -200,8 +262,28 @@ COPILOT_ON_SUBAGENT_STOP=""
 
 # Elicitation handler function name (receives JSON context, echoes JSON result)
 COPILOT_ELICITATION_HANDLER=""
-# Command handler function name (receives JSON context, echoes JSON result)
+# Command handler function name used for commands without their own handler
 COPILOT_COMMAND_HANDLER=""
+# Session event observer function name. During send_and_wait it is called (in the calling
+# shell, so it can update variables) with each session event object:
+#   my_event_handler <event_json>   event: {"id","timestamp","type","data","parentId"?,
+#                                           "ephemeral"?,"agentId"?,"occurredAt"?}
+COPILOT_EVENT_HANDLER=""
+
+# --- Host Policy Pre-check (experimental) ---
+# Set both to declare a non-prompting callback that the runtime calls before the Assisted
+# Permissions judge. After create/resume the SDK enables it only when
+# session.permissions.getCapabilities reports hostPolicyPreCheck true; it is never part of the
+# create/resume payload, so set it again before resuming. The callback receives the request
+# {"sessionId","requestId","permissionRequest","promptRequest","agentMode"?,"policyRevision"}
+# and must decide without prompting or side effects, echoing {"decision":"approve"|"defer",
+# "policyRevision":N} (or just "approve" / "defer" for the declared revision). "approve" settles
+# the request without prompting; "defer" continues through the normal permission flow.
+COPILOT_HOST_POLICY_PRE_CHECK_HANDLER=""
+# Policy revision (integer from 0 through 2^53 - 1)
+COPILOT_HOST_POLICY_PRE_CHECK_REVISION=""
+# Sessions that declared a pre-check, one per line: "session_id|handler|revision".
+_COPILOT_HOST_POLICY_SESSIONS=""
 
 # --- Session State ---
 # The active session ID (set by copilot_client_create_session / resume)
@@ -365,120 +447,183 @@ copilot_session_send_and_wait() {
     # Add message source and structured-output schema if set
     params=$(_copilot_session_add_message_options "$params") || return 1
 
+    # Answer requests that arrived before this call (their stale idle/error events are ignored)
+    _COPILOT_WAIT_DONE=""
+    _COPILOT_WAIT_CONTENT=""
+    _COPILOT_WAIT_ERROR=""
+    _copilot_session_drain_events "$session_id" "requests-only"
+
     if ! copilot_jsonrpc_request "session.send" "$params"; then
         echo "ERROR: Failed to send message" >&2
         return 1
     fi
 
-    # Poll for events until we see session.idle
-    local deadline
-    deadline=$(( $(date +%s) + timeout ))
-    local last_assistant_content=""
-
+    # Dispatch events until session.idle. Custom tool handlers run as background jobs, so
+    # events keep being read while they work; poll_interval bounds each wait for input.
+    local started=$SECONDS
+    local readable=0
+    local wait_seconds
     while true; do
-        local now
-        now=$(date +%s)
-        if [[ $now -ge $deadline ]]; then
+        _copilot_session_drain_events "$session_id" ""
+        if [[ -n "$_COPILOT_WAIT_DONE" ]]; then
+            break
+        fi
+        _copilot_tool_jobs_poll
+
+        if (( SECONDS - started >= timeout )); then
             echo "ERROR: Timeout after ${timeout}s waiting for session.idle" >&2
-            COPILOT_SESSION_LAST_RESPONSE="$last_assistant_content"
+            COPILOT_SESSION_LAST_RESPONSE="$_COPILOT_WAIT_CONTENT"
             return 1
         fi
 
-        # Try to read next message from the stream.
-        # The CLI sends notifications as events occur.
-        if copilot_jsonrpc_read_message; then
-            local msg="$COPILOT_JSONRPC_LAST_RESPONSE"
-
-            # Check if this is a notification
-            local method
-            method=$(echo "$msg" | jq -r '.method // empty' 2>/dev/null)
-
-            if [[ "$method" == "session.event" ]]; then
-                local event_type event_id event_agent_id
-                event_type=$(echo "$msg" | jq -r '.params.event.type // empty' 2>/dev/null)
-                event_id=$(echo "$msg" | jq -r '.params.event.id // empty' 2>/dev/null)
-                event_agent_id=$(echo "$msg" | jq -r '.params.event.agentId // empty' 2>/dev/null)
-
-                case "$event_type" in
-                    "assistant.message")
-                        last_assistant_content=$(echo "$msg" | jq -r '.params.event.data.content // empty' 2>/dev/null)
-                        ;;
-                    "tool.shell_output")
-                        if [[ -n "${COPILOT_ON_SHELL_OUTPUT:-}" ]] && declare -f "$COPILOT_ON_SHELL_OUTPUT" > /dev/null 2>&1; then
-                            local shell_output
-                            shell_output=$(copilot_shell_output_event_data "$(echo "$msg" | jq -c '.params.event' 2>/dev/null)")
-                            if [[ -n "$shell_output" ]]; then
-                                "$COPILOT_ON_SHELL_OUTPUT" "$shell_output" || true
-                            fi
-                        fi
-                        ;;
-                    "external_tool.requested")
-                        _copilot_session_handle_external_tool "$msg" "$session_id" || true
-                        ;;
-                    "permission.requested")
-                        _copilot_session_handle_permission_requested "$msg" "$session_id" || true
-                        ;;
-                    "session.idle")
-                        COPILOT_SESSION_LAST_RESPONSE="$last_assistant_content"
-                        return 0
-                        ;;
-                    "session.error")
-                        local error_msg
-                        error_msg=$(echo "$msg" | jq -r '.params.event.data.message // "Unknown error"' 2>/dev/null)
-                        echo "ERROR: Session error: $error_msg" >&2
-                        COPILOT_SESSION_LAST_RESPONSE="$last_assistant_content"
-                        return 1
-                        ;;
-                esac
-
-            # Handle elicitation requests from the server
-            elif [[ "$method" == "session.elicitationRequest" ]]; then
-                local req_id
-                req_id=$(echo "$msg" | jq -r '.id // empty' 2>/dev/null)
-                local elicit_result='{"action":"cancel"}'
-
-                if [[ -n "$COPILOT_ELICITATION_HANDLER" ]] && declare -f "$COPILOT_ELICITATION_HANDLER" > /dev/null 2>&1; then
-                    local elicit_context
-                    elicit_context=$(echo "$msg" | jq -c '.params // {}' 2>/dev/null)
-                    elicit_result=$("$COPILOT_ELICITATION_HANDLER" "$elicit_context" 2>/dev/null) || elicit_result='{"action":"cancel"}'
-                fi
-
-                if [[ -n "$req_id" ]]; then
-                    local response
-                    response=$(jq -c -n --argjson id "$req_id" --argjson res "$elicit_result" \
-                        '{"jsonrpc":"2.0","id":$id,"result":$res}')
-                    copilot_jsonrpc_send_message "$response"
-                fi
-
-            # Handle command requests from the server
-            elif [[ "$method" == "session.commandRequest" ]]; then
-                local req_id
-                req_id=$(echo "$msg" | jq -r '.id // empty' 2>/dev/null)
-                local cmd_result='{}'
-
-                if [[ -n "$COPILOT_COMMAND_HANDLER" ]] && declare -f "$COPILOT_COMMAND_HANDLER" > /dev/null 2>&1; then
-                    local cmd_context
-                    cmd_context=$(echo "$msg" | jq -c '.params // {}' 2>/dev/null)
-                    cmd_result=$("$COPILOT_COMMAND_HANDLER" "$cmd_context" 2>/dev/null) || cmd_result='{}'
-                fi
-
-                if [[ -n "$req_id" ]]; then
-                    local response
-                    response=$(jq -c -n --argjson id "$req_id" --argjson res "$cmd_result" \
-                        '{"jsonrpc":"2.0","id":$id,"result":$res}')
-                    copilot_jsonrpc_send_message "$response"
-                fi
-
-            # Answer other server -> client requests (gitHubToken.getToken, hooks.invoke,
-            # shellAuthentication.*, memoryStore.store, network.*, userInput.request)
-            elif [[ -n "$method" ]]; then
-                _copilot_handle_server_request "$msg" || true
-            fi
+        wait_seconds="$poll_interval"
+        if [[ -n "$_COPILOT_TOOL_JOBS" ]]; then
+            wait_seconds="0.05"
         fi
-
-        # Brief sleep to avoid busy-waiting
-        sleep "$poll_interval"
+        readable=0
+        _copilot_jsonrpc_wait_readable "$wait_seconds" || readable=$?
+        if (( readable == 0 )); then
+            if ! copilot_jsonrpc_read_message; then
+                echo "ERROR: Lost the connection to the Copilot CLI while waiting for session.idle" >&2
+                COPILOT_SESSION_LAST_RESPONSE="$_COPILOT_WAIT_CONTENT"
+                return 1
+            fi
+            _copilot_session_dispatch "$COPILOT_JSONRPC_LAST_RESPONSE" "$session_id" ""
+            if [[ -n "$_COPILOT_WAIT_DONE" ]]; then
+                break
+            fi
+        elif (( readable == 2 )); then
+            echo "ERROR: The Copilot CLI closed the connection while waiting for session.idle" >&2
+            COPILOT_SESSION_LAST_RESPONSE="$_COPILOT_WAIT_CONTENT"
+            return 1
+        fi
     done
+
+    COPILOT_SESSION_LAST_RESPONSE="$_COPILOT_WAIT_CONTENT"
+    if [[ "$_COPILOT_WAIT_DONE" == "error" ]]; then
+        echo "ERROR: Session error: $_COPILOT_WAIT_ERROR" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Wait state of copilot_session_send_and_wait: "idle" or "error" once done, the last assistant
+# message content, and the session error message.
+_COPILOT_WAIT_DONE=""
+_COPILOT_WAIT_CONTENT=""
+_COPILOT_WAIT_ERROR=""
+
+# Dispatch the session events queued while a request waited for its response (see
+# COPILOT_JSONRPC_PENDING_EVENTS), oldest first, until the wait is done.
+#
+# Arguments:
+#   $1 - Session ID being waited on
+#   $2 - "requests-only" to answer request events without updating the wait state
+_copilot_session_drain_events() {
+    local session_id="$1"
+    local mode="${2:-}"
+    local queued
+    while (( ${#COPILOT_JSONRPC_PENDING_EVENTS[@]} > 0 )); do
+        queued="${COPILOT_JSONRPC_PENDING_EVENTS[0]}"
+        COPILOT_JSONRPC_PENDING_EVENTS=("${COPILOT_JSONRPC_PENDING_EVENTS[@]:1}")
+        _copilot_session_dispatch "$queued" "$session_id" "$mode"
+        if [[ -n "$_COPILOT_WAIT_DONE" ]]; then
+            break
+        fi
+    done
+    return 0
+}
+
+# Dispatch one message read from the CLI while waiting: session events (requests that
+# protocol 4 delivers as events are answered with session RPCs) and server -> client requests.
+#
+# Arguments:
+#   $1 - The raw JSON-RPC message
+#   $2 - Session ID being waited on (its idle, error, and assistant.message events end or
+#        update the wait)
+#   $3 - "requests-only" to answer request events without updating the wait state
+_copilot_session_dispatch() {
+    local msg="$1"
+    local session_id="$2"
+    local mode="${3:-}"
+    local fields method="" event_type="" event_session="" has_id=""
+    fields=$(printf '%s' "$msg" | jq -r '(.method // ""), (.params.event.type // ""),
+        (.params.sessionId // ""), (if has("id") then "1" else "" end)' 2>/dev/null) || return 0
+    { IFS= read -r method; IFS= read -r event_type; IFS= read -r event_session; IFS= read -r has_id; } \
+        <<< "$fields" || true
+
+    if [[ "$method" != "session.event" ]]; then
+        # Server -> client requests (userInput.request, hooks.invoke, hostPolicy.preCheck, ...)
+        if [[ -n "$method" ]] && [[ -n "$has_id" ]]; then
+            _copilot_handle_server_request "$msg" || true
+        fi
+        # Responses to answers sent without waiting ({"success": false} included) are ignored
+        return 0
+    fi
+
+    if [[ -n "${COPILOT_EVENT_HANDLER:-}" ]] && declare -f "$COPILOT_EVENT_HANDLER" > /dev/null 2>&1; then
+        local event
+        event=$(printf '%s' "$msg" | jq -c '.params.event' 2>/dev/null) || event=""
+        if [[ -n "$event" ]]; then
+            "$COPILOT_EVENT_HANDLER" "$event" || true
+        fi
+    fi
+
+    local own_session=""
+    if [[ -z "$event_session" ]] || [[ "$event_session" == "$session_id" ]]; then
+        own_session="true"
+    fi
+
+    case "$event_type" in
+        "assistant.message")
+            if [[ "$mode" != "requests-only" ]] && [[ -n "$own_session" ]]; then
+                _COPILOT_WAIT_CONTENT=$(printf '%s' "$msg" | jq -r '.params.event.data.content // empty' 2>/dev/null) || true
+            fi
+            ;;
+        "tool.shell_output")
+            if [[ -n "${COPILOT_ON_SHELL_OUTPUT:-}" ]] && declare -f "$COPILOT_ON_SHELL_OUTPUT" > /dev/null 2>&1; then
+                local shell_output
+                shell_output=$(copilot_shell_output_event_data "$(printf '%s' "$msg" | jq -c '.params.event' 2>/dev/null)")
+                if [[ -n "$shell_output" ]]; then
+                    "$COPILOT_ON_SHELL_OUTPUT" "$shell_output" || true
+                fi
+            fi
+            ;;
+        "external_tool.requested")
+            _copilot_session_handle_external_tool "$msg" "$session_id" || true
+            ;;
+        "external_tool.completed")
+            local completed_id
+            completed_id=$(printf '%s' "$msg" | jq -r '.params.event.data.requestId // empty' 2>/dev/null) || completed_id=""
+            if [[ -n "$completed_id" ]]; then
+                _copilot_tool_job_cancel "$completed_id"
+            fi
+            ;;
+        "permission.requested")
+            _copilot_session_handle_permission_requested "$msg" "$session_id" || true
+            ;;
+        "elicitation.requested")
+            _copilot_session_handle_elicitation "$msg" "$session_id" || true
+            ;;
+        "command.execute")
+            _copilot_session_handle_command "$msg" "$session_id" || true
+            ;;
+        "mcp.oauth_required")
+            _copilot_session_handle_mcp_oauth "$msg" "$session_id" || true
+            ;;
+        "session.idle")
+            if [[ "$mode" != "requests-only" ]] && [[ -n "$own_session" ]]; then
+                _COPILOT_WAIT_DONE="idle"
+            fi
+            ;;
+        "session.error")
+            if [[ "$mode" != "requests-only" ]] && [[ -n "$own_session" ]]; then
+                _COPILOT_WAIT_ERROR=$(printf '%s' "$msg" | jq -r '.params.event.data.message // "Unknown error"' 2>/dev/null) || _COPILOT_WAIT_ERROR="Unknown error"
+                _COPILOT_WAIT_DONE="error"
+            fi
+            ;;
+    esac
+    return 0
 }
 
 # Get all messages/events from the current session history.
@@ -608,6 +753,9 @@ copilot_session_destroy() {
     if declare -f _copilot_github_token_provider_unregister_session > /dev/null 2>&1; then
         _copilot_github_token_provider_unregister_session "$session_id"
     fi
+    # Running tool calls of the session are no longer answered; drop its host policy pre-check
+    _copilot_tool_jobs_cancel_all "$session_id"
+    _copilot_host_policy_unregister "$session_id"
 
     # Clear session state if this was the active session
     if [[ "$session_id" == "$COPILOT_SESSION_ID" ]]; then
@@ -839,7 +987,8 @@ _copilot_session_add_message_options() {
 # Arguments:
 #   $1 - The raw JSON-RPC message
 #
-# Returns 0 if the request was handled, 1 otherwise.
+# Returns 0 when the request was answered (unknown methods get a -32601 error), 1 when the
+# message is not a request.
 _copilot_handle_server_request() {
     local msg="$1"
     local method req_id
@@ -881,9 +1030,19 @@ _copilot_handle_server_request() {
             _copilot_session_handle_user_input "$msg" "$req_id"
             return 0
             ;;
+        "exitPlanMode.request")
+            _copilot_session_handle_exit_plan_mode "$msg" "$req_id"
+            return 0
+            ;;
+        "hostPolicy.preCheck")
+            _copilot_session_handle_host_policy_pre_check "$msg" "$req_id"
+            return 0
+            ;;
     esac
 
-    return 1
+    # Never leave a request unanswered: the runtime would wait for it forever.
+    _copilot_send_rpc_error "$req_id" -32601 "Method not found: $method"
+    return 0
 }
 
 # Send a JSON-RPC success response.
@@ -1055,9 +1214,60 @@ _copilot_handle_network_request() {
     _copilot_send_rpc_result "$req_id" "$result"
 }
 
-# Answer an external_tool.requested event by running the registered tool handler and sending
-# session.tools.handlePendingToolCall without waiting for its response, so events that arrive
-# meanwhile stay in the send_and_wait loop.
+# --- Custom tool calls (external_tool.requested events) ---
+
+# Registered handler function of a tool (see copilot_register_tool), or failure when the tool
+# is not registered here.
+# Arguments:
+#   $1 - Tool name
+_copilot_tool_handler_for() {
+    local tool_name="$1"
+    local handler="" line
+    while IFS= read -r line; do
+        if [[ -n "$line" ]] && [[ "${line%%|*}" == "$tool_name" ]]; then
+            handler="${line#*|}"
+        fi
+    done <<< "${COPILOT_TOOL_HANDLER_REGISTRY:-}"
+    if [[ -z "$handler" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$handler"
+}
+
+# The _COPILOT_TOOL_JOBS line of a running tool call, or failure when none.
+# Arguments:
+#   $1 - Request ID
+_copilot_tool_job_line() {
+    local request_id="$1"
+    local line
+    while IFS= read -r line; do
+        if [[ -n "$line" ]] && [[ "${line%%|*}" == "$request_id" ]]; then
+            printf '%s\n' "$line"
+            return 0
+        fi
+    done <<< "$_COPILOT_TOOL_JOBS"
+    return 1
+}
+
+# Stop tracking a running tool call.
+# Arguments:
+#   $1 - Request ID
+_copilot_tool_job_remove() {
+    local request_id="$1"
+    local line updated=""
+    while IFS= read -r line; do
+        if [[ -n "$line" ]] && [[ "${line%%|*}" != "$request_id" ]]; then
+            updated+="${line}"$'\n'
+        fi
+    done <<< "$_COPILOT_TOOL_JOBS"
+    _COPILOT_TOOL_JOBS="$updated"
+}
+
+# Answer an external_tool.requested event for a registered tool: the handler runs as a
+# background job whose output is collected by _copilot_tool_jobs_poll, which then answers with
+# session.tools.handlePendingToolCall. Events for tools without a handler here (another
+# connection may own them), with "hasHandler": false, or for a request already running are
+# ignored.
 #
 # Arguments:
 #   $1 - The raw session.event notification
@@ -1065,11 +1275,12 @@ _copilot_handle_network_request() {
 _copilot_session_handle_external_tool() {
     local msg="$1"
     local session_id="$2"
-    local tool_name request_id has_handler event_session_id
-    tool_name=$(echo "$msg" | jq -r '.params.event.data.toolName // empty' 2>/dev/null) || tool_name=""
-    request_id=$(echo "$msg" | jq -r '.params.event.data.requestId // empty' 2>/dev/null) || request_id=""
-    has_handler=$(echo "$msg" | jq -r '.params.event.data.hasHandler' 2>/dev/null) || has_handler=""
-    event_session_id=$(echo "$msg" | jq -r '.params.sessionId // empty' 2>/dev/null) || event_session_id=""
+    local fields tool_name="" request_id="" has_handler="" event_session_id="" tool_call_id=""
+    fields=$(printf '%s' "$msg" | jq -r '.params.event.data as $d | ($d.toolName // ""),
+        ($d.requestId // ""), (if $d.hasHandler == false then "false" else "" end),
+        (.params.sessionId // ""), ($d.toolCallId // "")' 2>/dev/null) || return 0
+    { IFS= read -r tool_name; IFS= read -r request_id; IFS= read -r has_handler
+      IFS= read -r event_session_id; IFS= read -r tool_call_id; } <<< "$fields" || true
     if [[ -n "$event_session_id" ]]; then
         session_id="$event_session_id"
     fi
@@ -1077,65 +1288,212 @@ _copilot_session_handle_external_tool() {
         return 0
     fi
 
-    local handler="" line
-    while IFS= read -r line; do
-        if [[ "${line%%|*}" == "$tool_name" ]]; then
-            handler="${line#*|}"
-        fi
-    done <<< "${COPILOT_TOOL_HANDLER_REGISTRY:-}"
-    if [[ -z "$handler" ]] || ! declare -f "$handler" > /dev/null 2>&1; then
+    local handler
+    handler=$(_copilot_tool_handler_for "$tool_name") || return 0
+    if ! declare -f "$handler" > /dev/null 2>&1; then
+        return 0
+    fi
+    if _copilot_tool_job_line "$request_id" > /dev/null; then
         return 0
     fi
 
-    local arguments output="" params
-    arguments=$(echo "$msg" | jq -c '.params.event.data.arguments // {}' 2>/dev/null) || arguments='{}'
-    if output=$("$handler" "$arguments"); then
-        params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --arg out "$output" \
-            '{"sessionId":$sid,"requestId":$rid,"result":$out}')
-    else
-        params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --arg tool "$tool_name" \
-            '{"sessionId":$sid,"requestId":$rid,"error":("Tool " + $tool + " failed")}')
+    local arguments invocation
+    arguments=$(printf '%s' "$msg" | jq -c '.params.event.data.arguments // {}' 2>/dev/null) || arguments='{}'
+    invocation=$(jq -c -n --arg sid "$session_id" --arg tcid "$tool_call_id" --arg tool "$tool_name" \
+        --arg rid "$request_id" --argjson args "$arguments" \
+        '{"sessionId":$sid,"toolCallId":$tcid,"toolName":$tool,"requestId":$rid,"arguments":$args}') || return 0
+
+    if (( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1 )); then
+        # bash 4.0 has no {fd} redirections: run the handler in the foreground
+        local output="" status=0
+        output=$(COPILOT_TOOL_INVOCATION="$invocation" "$handler" "$arguments" "$invocation") || status=$?
+        _copilot_tool_answer "$session_id" "$request_id" "$tool_name" "$status" \
+            "$(printf '%s' "$output" | jq -Rs -c .)"
+        return 0
     fi
 
-    _copilot_jsonrpc_next_id
-    local request
-    request=$(jq -c -n --arg id "$COPILOT_JSONRPC_REQUEST_ID" --argjson params "$params" \
-        '{"jsonrpc":"2.0","id":($id | tonumber),"method":"session.tools.handlePendingToolCall","params":$params}')
-    copilot_jsonrpc_send_message "$request"
+    local fd pid=""
+    exec {fd}< <(_copilot_tool_job "$handler" "$arguments" "$invocation")
+    IFS= read -r pid <&"$fd" || pid=""
+    _COPILOT_TOOL_JOBS+="${request_id}|${fd}|${pid}|${session_id}|${tool_name}"$'\n'
+    return 0
 }
 
-# Permission decision JSON for a COPILOT_PERMISSION_HANDLER result: "approve" / "allow" /
-# "true" approve once, "approve-for-session" approves for the session, "deny" / "reject" /
-# "false" reject, "user-not-available" (or empty output) reports that no user is available,
-# and a JSON object with "kind" (for example {"kind":"reject","feedback":"..."}) is sent as
-# given. Earlier result kinds ("approved", "denied-*") are mapped. "no-result" outputs nothing
-# (no reply: the request stays pending for another client).
+# Body of a tool call's background job; its stdout is the job's channel to the SDK. The first
+# line is the job's PID, then "P <json string>" for each progress report and finally
+# "R <exit status> <json string of the handler's output>".
+# Arguments:
+#   $1 - Handler function name
+#   $2 - Arguments JSON
+#   $3 - Invocation JSON
+_copilot_tool_job() {
+    local handler="$1"
+    local arguments="$2"
+    local invocation="$3"
+    printf '%s\n' "$BASHPID"
+    # The job never talks to the CLI directly: only this process writes the channel's results.
+    if [[ -n "${COPILOT_JSONRPC_FD_IN:-}" ]]; then
+        eval "exec ${COPILOT_JSONRPC_FD_IN}>&-" 2>/dev/null || true
+    fi
+    if [[ -n "${COPILOT_JSONRPC_FD_OUT:-}" ]]; then
+        eval "exec ${COPILOT_JSONRPC_FD_OUT}<&-" 2>/dev/null || true
+    fi
+    COPILOT_JSONRPC_FD_IN=""
+    COPILOT_JSONRPC_FD_OUT=""
+    exec {_COPILOT_TOOL_CHANNEL_FD}>&1
+    COPILOT_TOOL_INVOCATION="$invocation"
+    local output="" status=0
+    output=$("$handler" "$arguments" "$invocation") || status=$?
+    local encoded
+    encoded=$(printf '%s' "$output" | jq -Rs -c . 2>/dev/null) || encoded='""'
+    printf 'R %d %s\n' "$status" "$encoded" >&"$_COPILOT_TOOL_CHANNEL_FD"
+}
+
+# Collect the output of running tool calls: forward their progress reports and answer the
+# calls whose handler finished.
+_copilot_tool_jobs_poll() {
+    if [[ -z "$_COPILOT_TOOL_JOBS" ]]; then
+        return 0
+    fi
+    local request_id fd pid session_id tool_name line status
+    while IFS='|' read -r request_id fd pid session_id tool_name; do
+        if [[ -z "$request_id" ]]; then
+            continue
+        fi
+        while read -r -t 0 -u "$fd" 2>/dev/null; do
+            line=""
+            if ! IFS= read -r -u "$fd" line; then
+                # The job ended without a result (it was killed or crashed)
+                _copilot_tool_job_finish "$request_id" "$fd" "$session_id" "$tool_name" 1 '""'
+                break
+            fi
+            case "$line" in
+                "P "*)
+                    _copilot_tool_send_progress "$session_id" "$request_id" "${line#P }"
+                    ;;
+                "R "*)
+                    line="${line#R }"
+                    status="${line%% *}"
+                    _copilot_tool_job_finish "$request_id" "$fd" "$session_id" "$tool_name" \
+                        "$status" "${line#* }"
+                    break
+                    ;;
+            esac
+        done
+    done <<< "$_COPILOT_TOOL_JOBS"
+    return 0
+}
+
+# A tool call's handler finished: claim the request (so an external_tool.completed that
+# arrives before the answer's response is ignored), close the job's channel, and answer.
+# Arguments:
+#   $1 - Request ID   $2 - Channel fd   $3 - Session ID   $4 - Tool name
+#   $5 - Handler exit status   $6 - JSON string of the handler's output
+_copilot_tool_job_finish() {
+    local request_id="$1"
+    local fd="$2"
+    _copilot_tool_job_remove "$request_id"
+    exec {fd}<&- 2>/dev/null || true
+    _copilot_tool_answer "$3" "$request_id" "$4" "$5" "$6"
+}
+
+# Send session.tools.handlePendingToolCall without waiting: the handler's output as the result,
+# or an error when it failed. A {"success": false} reply (another connection answered first,
+# or the request is gone) is not an error.
+# Arguments:
+#   $1 - Session ID   $2 - Request ID   $3 - Tool name   $4 - Handler exit status
+#   $5 - JSON string of the handler's output
+_copilot_tool_answer() {
+    local session_id="$1"
+    local request_id="$2"
+    local tool_name="$3"
+    local status="$4"
+    local encoded="${5:-\"\"}"
+    local params
+    if [[ "$status" == "0" ]]; then
+        params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --argjson out "$encoded" \
+            '{"sessionId":$sid,"requestId":$rid,"result":($out | tostring)}') || return 0
+    else
+        params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --arg tool "$tool_name" \
+            '{"sessionId":$sid,"requestId":$rid,"error":("Tool " + $tool + " failed")}') || return 0
+    fi
+    _copilot_jsonrpc_send_request_nowait "session.tools.handlePendingToolCall" "$params" || true
+}
+
+# Forward a progress report of a running tool call (session.tools.reportProgress, without
+# waiting; failures are ignored).
+# Arguments:
+#   $1 - Session ID   $2 - Request ID   $3 - JSON string of the message
+_copilot_tool_send_progress() {
+    local params
+    params=$(jq -c -n --arg sid "$1" --arg rid "$2" --argjson message "$3" \
+        '{"sessionId":$sid,"requestId":$rid,"message":($message | tostring)}' 2>/dev/null) || return 0
+    _copilot_jsonrpc_send_request_nowait "session.tools.reportProgress" "$params" || true
+}
+
+# Stop a running tool call that completed elsewhere (external_tool.completed) or whose session
+# ended: its job is stopped (best-effort) and the call is not answered. Calls already answered
+# are not tracked, so this does nothing for them.
+# Arguments:
+#   $1 - Request ID
+_copilot_tool_job_cancel() {
+    local request_id="$1"
+    local line rid fd pid rest
+    line=$(_copilot_tool_job_line "$request_id") || return 0
+    IFS='|' read -r rid fd pid rest <<< "$line"
+    _copilot_tool_job_remove "$request_id"
+    if [[ -n "$pid" ]]; then
+        if command -v pkill > /dev/null 2>&1; then
+            pkill -P "$pid" 2>/dev/null || true
+        fi
+        kill "$pid" 2>/dev/null || true
+    fi
+    exec {fd}<&- 2>/dev/null || true
+    return 0
+}
+
+# Stop every running tool call (of one session, or all when no session is given).
+# Arguments:
+#   $1 - Optional session ID
+_copilot_tool_jobs_cancel_all() {
+    local session_id="${1:-}"
+    local request_id fd pid job_session rest
+    while IFS='|' read -r request_id fd pid job_session rest; do
+        if [[ -n "$request_id" ]] && { [[ -z "$session_id" ]] || [[ "$job_session" == "$session_id" ]]; }; then
+            _copilot_tool_job_cancel "$request_id"
+        fi
+    done <<< "$_COPILOT_TOOL_JOBS"
+    return 0
+}
+
+# Permission decision JSON for a COPILOT_PERMISSION_HANDLER result, using the protocol 4 kinds
+# approve-once, approve-for-session, approve-for-location, reject, and user-not-available:
+# "approve" / "allow" / "true" (and the legacy "approved") approve once; the other protocol 4
+# kinds are sent as given; "deny" / "reject" / "false" and every legacy denial
+# ("denied-interactively-by-user", "denied-by-rules",
+# "denied-no-approval-rule-and-could-not-request-from-user", ...) reject; "user-not-available"
+# (or empty output) reports that no user is available; and a JSON object with "kind" (for
+# example {"kind":"reject","feedback":"..."}) is sent with its kind mapped the same way.
+# "no-result" outputs nothing (no reply: the request stays pending for another client).
 # Arguments:
 #   $1 - Handler result
 copilot_permission_decision_json() {
     local decision="${1:-}"
-    local kind=""
+    local kind="" object='{}'
     if [[ "$decision" == "{"* ]]; then
-        kind=$(echo "$decision" | jq -r 'if type == "object" then (.kind // "") else "" end' 2>/dev/null) || kind=""
-        case "$kind" in
-            "no-result") return 0 ;;
-            "approve-once"|"approve-for-session"|"approve-permanently"|"reject"|"user-not-available")
-                echo "$decision" | jq -c '.'
-                return 0
-                ;;
-            *) decision="$kind" ;;
-        esac
+        object=$(printf '%s' "$decision" | jq -c 'if type == "object" then . else {} end' 2>/dev/null) || object='{}'
+        decision=$(printf '%s' "$object" | jq -r '.kind // ""' 2>/dev/null) || decision=""
     fi
     case "$decision" in
         "no-result") return 0 ;;
         "approve"|"approved"|"allow"|"approve-once"|"true"|"yes") kind="approve-once" ;;
-        "approve-for-session"|"approve-permanently") kind="$decision" ;;
-        ""|"user-not-available"|"denied-by-rules"|"denied-no-approval-rule-and-could-not-request-from-user"|"denied-by-content-exclusion-policy")
-            kind="user-not-available"
+        "approve-for-session"|"approve-for-location"|"approve-permanently"|"approve-read-only-for-session")
+            kind="$decision"
             ;;
+        ""|"user-not-available") kind="user-not-available" ;;
         *) kind="reject" ;;
     esac
-    jq -c -n --arg k "$kind" '{"kind":$k}'
+    printf '%s' "$object" | jq -c --arg k "$kind" '. + {"kind":$k}'
 }
 
 # Permission handlers for COPILOT_PERMISSION_HANDLER.
@@ -1148,8 +1506,12 @@ copilot_deny_all() {
 }
 
 # Answer a permission.requested event with COPILOT_PERMISSION_HANDLER and send
-# session.permissions.handlePendingPermissionRequest without waiting for its response. A
-# failing handler reports that no user is available.
+# session.permissions.handlePendingPermissionRequest without waiting for its response (a late
+# answer gets {"success": false}, which is not an error). The handler is called as
+#   my_permission_handler <permission_request_json> <invocation_json>
+# where invocation_json is {"sessionId","requestId","promptRequest"?,"agentMode"?,
+# "permissionMode"?}. A failing handler reports that no user is available. Requests already
+# resolved by a permission hook are not answered.
 #
 # Arguments:
 #   $1 - The raw session.event notification
@@ -1161,10 +1523,12 @@ _copilot_session_handle_permission_requested() {
     if [[ -z "$handler" ]] || ! declare -f "$handler" > /dev/null 2>&1; then
         return 0
     fi
-    local request_id resolved_by_hook event_session_id
-    request_id=$(echo "$msg" | jq -r '.params.event.data.requestId // empty' 2>/dev/null) || request_id=""
-    resolved_by_hook=$(echo "$msg" | jq -r '.params.event.data.resolvedByHook // false' 2>/dev/null) || resolved_by_hook="false"
-    event_session_id=$(echo "$msg" | jq -r '.params.sessionId // empty' 2>/dev/null) || event_session_id=""
+    local fields request_id="" resolved_by_hook="" event_session_id=""
+    fields=$(printf '%s' "$msg" | jq -r '(.params.event.data.requestId // ""),
+        (if .params.event.data.resolvedByHook == true then "true" else "" end),
+        (.params.sessionId // "")' 2>/dev/null) || return 0
+    { IFS= read -r request_id; IFS= read -r resolved_by_hook; IFS= read -r event_session_id; } \
+        <<< "$fields" || true
     if [[ -n "$event_session_id" ]]; then
         session_id="$event_session_id"
     fi
@@ -1172,23 +1536,333 @@ _copilot_session_handle_permission_requested() {
         return 0
     fi
 
-    local request decision result
-    request=$(echo "$msg" | jq -c '.params.event.data.permissionRequest // {}' 2>/dev/null) || request='{}'
-    if ! decision=$("$handler" "$request"); then
-        decision="user-not-available"
+    local request invocation decision result
+    request=$(printf '%s' "$msg" | jq -c '.params.event.data.permissionRequest // {}' 2>/dev/null) || request='{}'
+    invocation=$(printf '%s' "$msg" | jq -c --arg sid "$session_id" '.params.event.data as $d
+        | {"sessionId":$sid,"requestId":$d.requestId}
+          + ($d | with_entries(select(.key == "promptRequest" or .key == "agentMode"
+              or .key == "permissionMode") | select(.value != null)))' 2>/dev/null) || invocation='{}'
+    if decision=$("$handler" "$request" "$invocation"); then
+        result=$(copilot_permission_decision_json "$decision") || result='{"kind":"user-not-available"}'
+    else
+        result='{"kind":"user-not-available"}'
     fi
-    result=$(copilot_permission_decision_json "$decision") || result='{"kind":"user-not-available"}'
     if [[ -z "$result" ]]; then
         return 0
     fi
 
-    _copilot_jsonrpc_next_id
-    local params request_msg
+    local params
     params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --argjson res "$result" \
-        '{"sessionId":$sid,"requestId":$rid,"result":$res}')
-    request_msg=$(jq -c -n --arg id "$COPILOT_JSONRPC_REQUEST_ID" --argjson params "$params" \
-        '{"jsonrpc":"2.0","id":($id | tonumber),"method":"session.permissions.handlePendingPermissionRequest","params":$params}')
-    copilot_jsonrpc_send_message "$request_msg"
+        '{"sessionId":$sid,"requestId":$rid,"result":$res}') || return 0
+    _copilot_jsonrpc_send_request_nowait "session.permissions.handlePendingPermissionRequest" "$params" || true
+}
+
+# --- Elicitation, commands, and MCP OAuth (session events) ---
+
+# Answer an elicitation.requested event with COPILOT_ELICITATION_HANDLER via
+# session.ui.handlePendingElicitation (see "Elicitation Support"). No handler: the event is
+# ignored. A failing handler, or a result without a valid action, cancels the request.
+#
+# Arguments:
+#   $1 - The raw session.event notification
+#   $2 - Fallback session ID
+_copilot_session_handle_elicitation() {
+    local msg="$1"
+    local session_id="$2"
+    local handler="${COPILOT_ELICITATION_HANDLER:-}"
+    if [[ -z "$handler" ]] || ! declare -f "$handler" > /dev/null 2>&1; then
+        return 0
+    fi
+    local event_session_id request_id context output="" result=""
+    event_session_id=$(printf '%s' "$msg" | jq -r '.params.sessionId // empty' 2>/dev/null) || event_session_id=""
+    if [[ -n "$event_session_id" ]]; then
+        session_id="$event_session_id"
+    fi
+    request_id=$(printf '%s' "$msg" | jq -r '.params.event.data.requestId // empty' 2>/dev/null) || request_id=""
+    if [[ -z "$request_id" ]]; then
+        return 0
+    fi
+    context=$(printf '%s' "$msg" | jq -c --arg sid "$session_id" '.params.event.data
+        | {"sessionId":$sid} + with_entries(select(.value != null))' 2>/dev/null) || context='{}'
+    if output=$("$handler" "$context" 2>/dev/null); then
+        result=$(printf '%s' "$output" | jq -c 'select(type == "object"
+            and (.action == "accept" or .action == "decline" or .action == "cancel"))
+            | {"action":.action}
+              + (if .content == null then {} else {"content":.content} end)
+              + (if ._meta == null then {} else {"_meta":._meta} end)' 2>/dev/null) || result=""
+    fi
+    if [[ -z "$result" ]]; then
+        result='{"action":"cancel"}'
+    fi
+    local params
+    params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --argjson res "$result" \
+        '{"sessionId":$sid,"requestId":$rid,"result":$res}') || return 0
+    _copilot_jsonrpc_send_request_nowait "session.ui.handlePendingElicitation" "$params" || true
+}
+
+# Answer a command.execute event via session.commands.handlePendingCommand (see "Command
+# Handler Support").
+#
+# Arguments:
+#   $1 - The raw session.event notification
+#   $2 - Fallback session ID
+_copilot_session_handle_command() {
+    local msg="$1"
+    local session_id="$2"
+    local fields request_id="" command_name="" event_session_id=""
+    fields=$(printf '%s' "$msg" | jq -r '(.params.event.data.requestId // ""),
+        (.params.event.data.commandName // ""), (.params.sessionId // "")' 2>/dev/null) || return 0
+    { IFS= read -r request_id; IFS= read -r command_name; IFS= read -r event_session_id; } \
+        <<< "$fields" || true
+    if [[ -n "$event_session_id" ]]; then
+        session_id="$event_session_id"
+    fi
+    if [[ -z "$request_id" ]]; then
+        return 0
+    fi
+
+    local handler=""
+    if [[ -n "${COPILOT_COMMANDS:-}" ]]; then
+        handler=$(printf '%s' "$COPILOT_COMMANDS" | jq -r --arg name "$command_name" \
+            'first(.[]? | select(type == "object" and .name == $name) | .handler // empty)' 2>/dev/null) || handler=""
+    fi
+    if [[ -z "$handler" ]]; then
+        handler="${COPILOT_COMMAND_HANDLER:-}"
+    fi
+
+    local params
+    if [[ -z "$handler" ]] || ! declare -f "$handler" > /dev/null 2>&1; then
+        params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --arg name "$command_name" \
+            '{"sessionId":$sid,"requestId":$rid,"error":("Unknown command: " + $name)}') || return 0
+    else
+        local context output=""
+        context=$(printf '%s' "$msg" | jq -c --arg sid "$session_id" '.params.event.data
+            | {"sessionId":$sid,"command":(.command // ""),"commandName":(.commandName // ""),
+               "args":(.args // "")}' 2>/dev/null) || context='{}'
+        if output=$("$handler" "$context"); then
+            params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" \
+                '{"sessionId":$sid,"requestId":$rid}') || return 0
+        else
+            params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --arg name "$command_name" \
+                --arg out "$output" '{"sessionId":$sid,"requestId":$rid,
+                "error":(if ($out | length) > 0 then $out else ("Command /" + $name + " failed") end)}') || return 0
+        fi
+    fi
+    _copilot_jsonrpc_send_request_nowait "session.commands.handlePendingCommand" "$params" || true
+}
+
+# Answer an mcp.oauth_required event with COPILOT_ON_MCP_AUTH_REQUEST via
+# session.mcp.oauth.handlePendingRequest. The handler gets the event data plus "sessionId" and
+# echoes a token ({"accessToken":"...","tokenType"?,"expiresIn"?} or a bare token string),
+# {"kind":"runtimeRefresh"} (honored only when the request sets runtimeRefreshSupported), or
+# anything else to cancel. A failing handler cancels.
+#
+# Arguments:
+#   $1 - The raw session.event notification
+#   $2 - Fallback session ID
+_copilot_session_handle_mcp_oauth() {
+    local msg="$1"
+    local session_id="$2"
+    local handler="${COPILOT_ON_MCP_AUTH_REQUEST:-}"
+    if [[ -z "$handler" ]] || ! declare -f "$handler" > /dev/null 2>&1; then
+        return 0
+    fi
+    local event_session_id request_id request output="" result=""
+    event_session_id=$(printf '%s' "$msg" | jq -r '.params.sessionId // empty' 2>/dev/null) || event_session_id=""
+    if [[ -n "$event_session_id" ]]; then
+        session_id="$event_session_id"
+    fi
+    request_id=$(printf '%s' "$msg" | jq -r '.params.event.data.requestId // empty' 2>/dev/null) || request_id=""
+    if [[ -z "$request_id" ]]; then
+        return 0
+    fi
+    request=$(printf '%s' "$msg" | jq -c --arg sid "$session_id" '.params.event.data + {"sessionId":$sid}' 2>/dev/null) || request='{}'
+    if output=$("$handler" "$request" 2>/dev/null); then
+        result=$(printf '%s' "$output" | jq -c --argjson request "$request" '
+            if type == "object" then
+                ((.accessToken // .access_token) // "") as $token
+                | if .kind == "cancelled" then {"kind":"cancelled"}
+                  elif ($token | type) == "string" and ($token | length) > 0 then
+                      {"kind":"token","accessToken":$token}
+                      + (if (.tokenType // .token_type) == null then {}
+                         else {"tokenType":(.tokenType // .token_type)} end)
+                      + (if (.expiresIn // .expires_in) == null then {}
+                         else {"expiresIn":(.expiresIn // .expires_in)} end)
+                  elif .kind == "runtimeRefresh" and $request.runtimeRefreshSupported == true then
+                      {"kind":"runtimeRefresh"}
+                  else {"kind":"cancelled"} end
+            else {"kind":"cancelled"} end' 2>/dev/null) || result=""
+        if [[ -z "$result" ]] && [[ -n "$output" ]] && [[ "$output" != *[[:space:]]* ]]; then
+            result=$(jq -c -n --arg token "$output" '{"kind":"token","accessToken":$token}') || result=""
+        fi
+    fi
+    if [[ -z "$result" ]]; then
+        result='{"kind":"cancelled"}'
+    fi
+    local params
+    params=$(jq -c -n --arg sid "$session_id" --arg rid "$request_id" --argjson res "$result" \
+        '{"sessionId":$sid,"requestId":$rid,"result":$res}') || return 0
+    _copilot_jsonrpc_send_request_nowait "session.mcp.oauth.handlePendingRequest" "$params" || true
+}
+
+# --- Exit plan mode and host policy pre-check (server -> client requests) ---
+
+# Answer exitPlanMode.request with COPILOT_EXIT_PLAN_MODE_HANDLER (called with the request
+# params {"sessionId","summary","planContent"?,"actions","recommendedAction","requestId"?} and
+# echoing {"approved":true|false,"selectedAction"?,"feedback"?}). Without a handler the plan is
+# approved; a failing handler fails the request.
+_copilot_session_handle_exit_plan_mode() {
+    local msg="$1"
+    local req_id="$2"
+    local handler="${COPILOT_EXIT_PLAN_MODE_HANDLER:-}"
+    if [[ -z "$handler" ]] || ! declare -f "$handler" > /dev/null 2>&1; then
+        _copilot_send_rpc_result "$req_id" '{"approved":true}'
+        return 0
+    fi
+    local request output="" result=""
+    request=$(printf '%s' "$msg" | jq -c '.params // {}' 2>/dev/null) || request='{}'
+    if ! output=$("$handler" "$request"); then
+        _copilot_send_rpc_error "$req_id" -32603 "Exit plan mode handler failed"
+        return 0
+    fi
+    result=$(printf '%s' "$output" | jq -c 'select(type == "object")
+        | {"approved": (.approved != false)}
+          + (if .selectedAction == null then {} else {"selectedAction":.selectedAction} end)
+          + (if .feedback == null then {} else {"feedback":.feedback} end)' 2>/dev/null) || result=""
+    if [[ -z "$result" ]]; then
+        result='{"approved":true}'
+    fi
+    _copilot_send_rpc_result "$req_id" "$result"
+}
+
+# Register the host policy pre-check of a session (see COPILOT_HOST_POLICY_PRE_CHECK_HANDLER).
+# Arguments:
+#   $1 - Session ID   $2 - Handler function name   $3 - Policy revision
+_copilot_host_policy_register() {
+    _copilot_host_policy_unregister "$1"
+    _COPILOT_HOST_POLICY_SESSIONS+="${1}|${2}|${3}"$'\n'
+}
+
+# Forget the host policy pre-check of a session.
+# Arguments:
+#   $1 - Session ID
+_copilot_host_policy_unregister() {
+    local session_id="$1"
+    local line updated=""
+    while IFS= read -r line; do
+        if [[ -n "$line" ]] && [[ "${line%%|*}" != "$session_id" ]]; then
+            updated+="${line}"$'\n'
+        fi
+    done <<< "$_COPILOT_HOST_POLICY_SESSIONS"
+    _COPILOT_HOST_POLICY_SESSIONS="$updated"
+}
+
+# Answer hostPolicy.preCheck with the requesting session's pre-check callback. Without one the
+# request fails with JSON-RPC error -32600 "Host policy pre-check owner is unavailable".
+_copilot_session_handle_host_policy_pre_check() {
+    local msg="$1"
+    local req_id="$2"
+    local session_id line handler="" revision=""
+    session_id=$(printf '%s' "$msg" | jq -r '.params.sessionId // empty' 2>/dev/null) || session_id=""
+    while IFS= read -r line; do
+        if [[ -n "$line" ]] && [[ -n "$session_id" ]] && [[ "${line%%|*}" == "$session_id" ]]; then
+            line="${line#*|}"
+            handler="${line%%|*}"
+            revision="${line#*|}"
+        fi
+    done <<< "$_COPILOT_HOST_POLICY_SESSIONS"
+    if [[ -z "$handler" ]] || ! declare -f "$handler" > /dev/null 2>&1; then
+        _copilot_send_rpc_error "$req_id" -32600 "Host policy pre-check owner is unavailable"
+        return 0
+    fi
+
+    local request output="" result=""
+    request=$(printf '%s' "$msg" | jq -c '.params // {}' 2>/dev/null) || request='{}'
+    if ! output=$("$handler" "$request"); then
+        _copilot_send_rpc_error "$req_id" -32603 "Host policy pre-check callback failed"
+        return 0
+    fi
+    result=$(printf '%s' "$output" | jq -c --argjson revision "$revision" '
+        if type == "object" then
+            select((.decision == "approve" or .decision == "defer")
+                and (.policyRevision | type) == "number" and .policyRevision == (.policyRevision | floor))
+            | {"decision":.decision,"policyRevision":.policyRevision}
+        elif type == "string" and (. == "approve" or . == "defer") then
+            {"decision":.,"policyRevision":$revision}
+        else empty end' 2>/dev/null) || result=""
+    if [[ -z "$result" ]]; then
+        case "$output" in
+            approve|defer) result=$(jq -c -n --arg d "$output" --argjson revision "$revision" \
+                '{"decision":$d,"policyRevision":$revision}') || result="" ;;
+        esac
+    fi
+    if [[ -z "$result" ]]; then
+        _copilot_send_rpc_error "$req_id" -32603 \
+            "A host policy pre-check must return a decision (approve or defer) and an integer policyRevision"
+        return 0
+    fi
+    _copilot_send_rpc_result "$req_id" "$result"
+}
+
+# Get the permission capabilities of a session (session.permissions.getCapabilities).
+#
+# Arguments:
+#   $1 - Optional session ID (defaults to COPILOT_SESSION_ID)
+#
+# Sets:
+#   COPILOT_PERMISSION_CAPABILITIES - The result JSON ({"assistedApproval","bypassPermissions",
+#                                     "hostPolicyPreCheck"?})
+#
+# Returns 0 on success, 1 on failure.
+copilot_session_get_permission_capabilities() {
+    local session_id="${1:-$COPILOT_SESSION_ID}"
+    COPILOT_PERMISSION_CAPABILITIES=""
+    if [[ -z "$session_id" ]]; then
+        echo "ERROR: No active session. Create or resume a session first." >&2
+        return 1
+    fi
+    local params
+    params=$(jq -c -n --arg sid "$session_id" '{"sessionId":$sid}')
+    if ! copilot_jsonrpc_request "session.permissions.getCapabilities" "$params"; then
+        echo "ERROR: Failed to get permission capabilities" >&2
+        return 1
+    fi
+    COPILOT_PERMISSION_CAPABILITIES=$(copilot_jsonrpc_get_result) || COPILOT_PERMISSION_CAPABILITIES=""
+    return 0
+}
+
+# Configure session permissions (session.permissions.configure, experimental).
+#
+# Arguments:
+#   $1 - PermissionsConfigureParams JSON object (every member optional), for example
+#        '{"hostPolicyPreCheck":{"enabled":true,"policyRevision":3}}',
+#        approveAllToolPermissionRequests, approveAllReadPermissionRequests,
+#        assistedApprovalInstructions, or hostPolicyPermissionHandler
+#   $2 - Optional session ID (defaults to COPILOT_SESSION_ID)
+#
+# Sets:
+#   COPILOT_JSONRPC_LAST_RESPONSE - The response ({"success": true|false} result)
+#
+# Returns 0 on success, 1 on failure.
+copilot_session_configure_permissions() {
+    local configure="${1:-}"
+    local session_id="${2:-$COPILOT_SESSION_ID}"
+    if [[ -z "$session_id" ]]; then
+        echo "ERROR: No active session. Create or resume a session first." >&2
+        return 1
+    fi
+    local params
+    [[ -n "$configure" ]] || configure='{}'
+    params=$(printf '%s' "$configure" | jq -c --arg sid "$session_id" \
+        'if type == "object" then . + {"sessionId":$sid} else error("not an object") end' 2>/dev/null) || {
+        echo "ERROR: The permissions configuration must be a JSON object" >&2
+        return 1
+    }
+    if ! copilot_jsonrpc_request "session.permissions.configure" "$params"; then
+        echo "ERROR: Failed to configure permissions" >&2
+        return 1
+    fi
+    return 0
 }
 
 # Answer gitHubToken.getToken by calling the registered COPILOT_GITHUB_TOKEN_PROVIDER.

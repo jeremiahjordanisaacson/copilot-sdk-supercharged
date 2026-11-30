@@ -41,4 +41,12 @@ package Copilot.Tools is
    --  configuration "tools" field.
    function Tools_To_Json (Defs : Tool_List) return String;
 
+   --  An MCP server object (local/stdio or remote http/sse, as JSON) with
+   --  "deferTools" set to Defer_Tools (Mcp_Defer_Tools_Auto or
+   --  Mcp_Defer_Tools_Never); an existing deferTools member is replaced.
+   --  Returns Server_Json unchanged when Defer_Tools is "".
+   function With_Defer_Tools
+     (Server_Json : String;
+      Defer_Tools : String) return String;
+
 end Copilot.Tools;

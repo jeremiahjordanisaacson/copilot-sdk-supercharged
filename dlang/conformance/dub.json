@@ -1,0 +1,15 @@
+{
+    "name": "copilot-sdk-conformance",
+    "description": "Real-CLI conformance client for the Copilot D SDK",
+    "authors": ["Jeremiah Isaacson"],
+    "license": "MIT",
+    "targetType": "executable",
+    "targetName": "copilot-sdk-conformance",
+    "targetPath": "bin",
+    "sourcePaths": [],
+    "importPaths": [],
+    "sourceFiles": ["client.d"],
+    "dependencies": {
+        "copilot-sdk": { "path": ".." }
+    }
+}

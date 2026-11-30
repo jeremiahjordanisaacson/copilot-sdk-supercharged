@@ -72,8 +72,10 @@ package Copilot.Types is
    type Bearer_Token_Provider_Access is
      access function (Args : Provider_Token_Args) return String;
 
-   --  MCP OAuth host token handler (on_mcp_auth_request); when set, the runtime
-   --  is signalled via the mcpAuthHandler flag on session.create.
+   --  MCP OAuth host token handler (on_mcp_auth_request); when set,
+   --  Create_Session and Resume_Session register interest in
+   --  mcp.oauth_required (session.eventLog.registerInterest) and the
+   --  handler answers those events.
    type Mcp_Auth_Handler_Access is
      access function (Session_Id : String; Server_Url : String) return String;
 
@@ -507,6 +509,262 @@ package Copilot.Types is
    end record;
 
    --  -----------------------------------------------------------------------
+   --  Tool handler
+   --  -----------------------------------------------------------------------
+
+   --  A tool handler receives raw JSON args and returns a JSON result string.
+   type Tool_Handler is access function (Args_Json : String) return String;
+
+   --  -----------------------------------------------------------------------
+   --  Permission handling
+   --  -----------------------------------------------------------------------
+
+   type Permission_Kind is (Read, Write, Execute, Network, Admin);
+
+   type Permission_Result_Kind is
+     (Approved,
+      Denied_By_User,
+      Denied_By_Policy);
+
+   type Permission_Request is record
+      Kind       : Permission_Kind := Read;
+      Resource   : UString := Null_UString;
+      Session_Id : UString := Null_UString;
+   end record;
+
+   type Permission_Result is record
+      Kind : Permission_Result_Kind := Denied_By_User;
+   end record;
+
+   type Permission_Handler is access
+     function (Req : Permission_Request) return Permission_Result;
+
+   --  -----------------------------------------------------------------------
+   --  v3.2.0 feature types (SDK protocol 4 event dispatch and Microsoft
+   --  Copilot SDK 2.0.3-preview.1 to preview.5)
+   --  -----------------------------------------------------------------------
+
+   --  Context of one custom tool call (the external_tool.requested event).
+   --  Pass it to Copilot.Session.Report_Progress to report progress.
+   type Tool_Invocation is record
+      Session_Id        : UString := Null_UString;
+      Tool_Call_Id      : UString := Null_UString;
+      Tool_Name         : UString := Null_UString;
+      --  The call's arguments as JSON text.
+      Arguments_Json    : UString := Null_UString;
+      --  The runtime's pending external tool request id.
+      Request_Id        : UString := Null_UString;
+      Working_Directory : UString := Null_UString;
+      Traceparent       : UString := Null_UString;
+      Tracestate        : UString := Null_UString;
+   end record;
+
+   --  A tool handler that also receives its invocation.  Return the result
+   --  text; raise an exception to fail the call with its message.
+   type Tool_Invocation_Handler is access
+     function (Args_Json : String; Invocation : Tool_Invocation) return String;
+
+   --  A handler bound to a tool name (Session_Config.Tool_Handlers).  Set
+   --  Handler or Invocation_Handler; Invocation_Handler wins when both are
+   --  set.
+   type Tool_Handler_Binding is record
+      Name               : UString := Null_UString;
+      Handler            : Tool_Handler := null;
+      Invocation_Handler : Tool_Invocation_Handler := null;
+   end record;
+
+   package Tool_Handler_Vectors is new Ada.Containers.Vectors
+     (Index_Type   => Positive,
+      Element_Type => Tool_Handler_Binding);
+   subtype Tool_Handler_List is Tool_Handler_Vectors.Vector;
+
+   --  Protocol 4 answers to a permission request (PermissionRequestResult
+   --  kind).  No_Result sends no answer, leaving the request to another
+   --  client.
+   type Permission_Decision_Kind is
+     (Approve_Once,          --  "approve-once"
+      Approve_For_Session,   --  "approve-for-session"
+      Approve_For_Location,  --  "approve-for-location"
+      Reject,                --  "reject"
+      User_Not_Available,    --  "user-not-available"
+      No_Result);
+
+   type Permission_Decision is record
+      Kind     : Permission_Decision_Kind := User_Not_Available;
+      --  Optional explanation sent with Reject ("" = none).
+      Feedback : UString := Null_UString;
+   end record;
+
+   --  A permission.requested event.  Kind is the wire kind ("custom-tool",
+   --  "read", "write", "shell", "url", "mcp", ...); Request_Json holds the
+   --  whole permissionRequest object with its kind-specific fields.
+   type Permission_Request_Details is record
+      Session_Id                        : UString := Null_UString;
+      Request_Id                        : UString := Null_UString;
+      Kind                              : UString := Null_UString;
+      Tool_Call_Id                      : UString := Null_UString;
+      --  custom-tool, mcp and hook requests.
+      Tool_Name                         : UString := Null_UString;
+      Request_Json                      : UString := Null_UString;
+      --  Raw JSON of the optional promptRequest object ("" when absent).
+      Prompt_Request_Json               : UString := Null_UString;
+      Agent_Mode                        : UString := Null_UString;
+      Permission_Mode                   : UString := Null_UString;
+      Owner_Session_Id                  : UString := Null_UString;
+      Assisted_Approval_Assessment_Json : UString := Null_UString;
+      Program_Tool_Call_Id              : UString := Null_UString;
+   end record;
+
+   type Permission_Decision_Handler is access
+     function (Request : Permission_Request_Details) return Permission_Decision;
+
+   --  Elicitation (elicitation.requested).  "accept" is an Ada reserved
+   --  word, hence the prefix.
+   type Elicitation_Action is
+     (Elicitation_Accept, Elicitation_Decline, Elicitation_Cancel);
+
+   type Elicitation_Request is record
+      Session_Id            : UString := Null_UString;
+      Request_Id            : UString := Null_UString;
+      Message               : UString := Null_UString;
+      --  Raw JSON of the requested form schema ("" when absent).
+      Requested_Schema_Json : UString := Null_UString;
+      --  "form" or "url" ("" when the runtime omits it).
+      Mode                  : UString := Null_UString;
+      Elicitation_Source    : UString := Null_UString;
+      Url                   : UString := Null_UString;
+      Meta_Json             : UString := Null_UString;
+   end record;
+
+   type Elicitation_Result is record
+      Action       : Elicitation_Action := Elicitation_Cancel;
+      --  Submitted values as a JSON object (accept only; "" = none).
+      Content_Json : UString := Null_UString;
+      Meta_Json    : UString := Null_UString;
+   end record;
+
+   type Elicitation_Handler is access
+     function (Request : Elicitation_Request) return Elicitation_Result;
+
+   --  Slash commands registered by this client (command.execute).
+   type Command_Context is record
+      Session_Id   : UString := Null_UString;
+      --  The full command text, for example "/deploy staging".
+      Command      : UString := Null_UString;
+      Command_Name : UString := Null_UString;
+      Args         : UString := Null_UString;
+   end record;
+
+   --  Raise an exception to report a failure to the runtime.
+   type Command_Handler is access procedure (Context : Command_Context);
+
+   type Command_Binding is record
+      Name        : UString := Null_UString;
+      Description : UString := Null_UString;
+      Handler     : Command_Handler := null;
+   end record;
+
+   package Command_Binding_Vectors is new Ada.Containers.Vectors
+     (Index_Type   => Positive,
+      Element_Type => Command_Binding);
+   subtype Command_Binding_List is Command_Binding_Vectors.Vector;
+
+   --  Extension discovery sources (extensionSources).  Unset members are
+   --  not sent; the whole object is omitted when every member is Unset.
+   type Extension_Sources_Config is record
+      User    : Tri_Bool := Unset;
+      Project : Tri_Bool := Unset;
+      Plugins : Tri_Bool := Unset;
+   end record;
+
+   --  MCP server tool deferral (deferTools on local/stdio and remote
+   --  http/sse server objects).  "never" keeps the server's tools in the
+   --  model's initial tool list even when tool search is enabled; "auto"
+   --  lets the runtime defer them behind tool search.  See
+   --  Copilot.Tools.With_Defer_Tools.
+   Mcp_Defer_Tools_Auto  : constant String := "auto";
+   Mcp_Defer_Tools_Never : constant String := "never";
+
+   --  Host policy pre-check (hostPolicy.preCheck, experimental).
+   subtype Policy_Revision_Number is Long_Long_Integer range 0 .. 2 ** 53 - 1;
+
+   type Host_Policy_Pre_Check_Request is record
+      Session_Id              : UString := Null_UString;
+      Request_Id              : UString := Null_UString;
+      --  Raw JSON, same shapes as the permission.requested fields.
+      Permission_Request_Json : UString := Null_UString;
+      Prompt_Request_Json     : UString := Null_UString;
+      Agent_Mode              : UString := Null_UString;
+      Policy_Revision         : Long_Long_Integer := 0;
+   end record;
+
+   type Host_Policy_Decision is (Host_Policy_Approve, Host_Policy_Defer);
+
+   type Host_Policy_Pre_Check_Result is record
+      Decision        : Host_Policy_Decision := Host_Policy_Defer;
+      Policy_Revision : Long_Long_Integer := 0;
+   end record;
+
+   --  Decide without prompting and without side effects.
+   type Host_Policy_Pre_Check_Handler is access
+     function (Request : Host_Policy_Pre_Check_Request)
+               return Host_Policy_Pre_Check_Result;
+
+   --  Session_Config.Host_Policy_Pre_Check: supplied when On_Request is set.
+   type Host_Policy_Pre_Check_Options is record
+      Policy_Revision : Policy_Revision_Number := 0;
+      On_Request      : Host_Policy_Pre_Check_Handler := null;
+   end record;
+
+   --  Result of Copilot.Session.Get_Permission_Capabilities
+   --  (session.permissions.getCapabilities).
+   type Permissions_Capabilities is record
+      Assisted_Approval     : Boolean  := False;
+      Bypass_Permissions    : Boolean  := False;
+      --  Unset when the runtime does not report it.
+      Host_Policy_Pre_Check : Tri_Bool := Unset;
+   end record;
+
+   --  Options of Copilot.Client.List_Commands (commands.list).
+   type Command_Catalog_Options is record
+      Include_Unavailable : Tri_Bool := Unset;
+      Forge_Agent_Enabled : Tri_Bool := Unset;
+   end record;
+
+   --  One runtime command (SlashCommandInfo).  Raw_Json holds the whole
+   --  object, including stopsQueueProcessing, availableAtSessionStart,
+   --  cliArgsJson, skillName and pluginName.
+   type Slash_Command_Info is record
+      Name                         : UString := Null_UString;
+      Description                  : UString := Null_UString;
+      --  "runtime" (built-in), skill-backed or client-owned command.
+      Kind                         : UString := Null_UString;
+      Allow_During_Agent_Execution : Boolean := False;
+      Display_Name                 : UString := Null_UString;
+      Source                       : UString := Null_UString;
+      --  JSON array of aliases ("" when absent).
+      Aliases_Json                 : UString := Null_UString;
+      --  Raw JSON of the input hint object ("" when absent).
+      Input_Json                   : UString := Null_UString;
+      Experimental                 : Boolean := False;
+      Schedulable                  : Boolean := False;
+      Raw_Json                     : UString := Null_UString;
+   end record;
+
+   package Slash_Command_Vectors is new Ada.Containers.Vectors
+     (Index_Type   => Positive,
+      Element_Type => Slash_Command_Info);
+   subtype Slash_Command_List is Slash_Command_Vectors.Vector;
+
+   --  Data of a tool.execution_progress event.
+   Event_Tool_Execution_Progress : constant String := "tool.execution_progress";
+
+   type Tool_Progress_Event_Data is record
+      Tool_Call_Id     : UString := Null_UString;
+      Progress_Message : UString := Null_UString;
+   end record;
+
+   --  -----------------------------------------------------------------------
    --  Client options
    --  -----------------------------------------------------------------------
 
@@ -674,6 +932,34 @@ package Copilot.Types is
       --  Answers ask_user requests and can attach images.  Takes precedence
       --  over On_User_Input_Request when both are set.
       On_User_Input_Image_Request   : User_Input_Image_Handler := null;
+      --  --- v3.2.0 session options ---
+      --  Custom tool handlers, answered from external_tool.requested events.
+      --  Tools listed here are declared with hasHandler in Tools_Json.
+      Tool_Handlers                 : Tool_Handler_List :=
+        Tool_Handler_Vectors.Empty_Vector;
+      --  Permission handler (legacy result kinds: Approved is sent as
+      --  "approve-once", Denied_By_User and Denied_By_Policy as "reject").
+      --  Setting it or On_Permission_Decision sends permissions.request.
+      On_Permission_Request         : Permission_Handler := null;
+      --  Permission handler with every protocol 4 result kind.  Takes
+      --  precedence over On_Permission_Request when both are set.
+      On_Permission_Decision        : Permission_Decision_Handler := null;
+      --  Answers elicitation.requested events (sends requestElicitation).
+      On_Elicitation_Request        : Elicitation_Handler := null;
+      --  Slash command handlers (command.execute).  Declared as
+      --  interaction.commands when Commands_Json is empty.
+      Command_Handlers              : Command_Binding_List :=
+        Command_Binding_Vectors.Empty_Vector;
+      --  Answers exitPlanMode.request (sends requestExitPlanMode).
+      On_Exit_Plan_Mode_Request     : Exit_Plan_Mode_Handler := null;
+      --  Extension discovery sources (root key extensionSources).
+      Extension_Sources             : Extension_Sources_Config;
+      --  Host-trusted standalone extension modules as a JSON array of paths
+      --  (root key extensionPaths).  "" omits it; "[]" is sent, which on
+      --  resume removes previously supplied entries.
+      Extension_Paths_Json          : UString := Null_UString;
+      --  Host policy pre-check (experimental); never sent in the payload.
+      Host_Policy_Pre_Check         : Host_Policy_Pre_Check_Options;
    end record;
 
    Default_Session_Config : constant Session_Config :=
@@ -750,7 +1036,16 @@ package Copilot.Types is
        On_Shell_Authentication       => null,
        On_Store_Memory               => null,
        On_User_Input_Request         => null,
-       On_User_Input_Image_Request   => null);
+       On_User_Input_Image_Request   => null,
+       Tool_Handlers                 => Tool_Handler_Vectors.Empty_Vector,
+       On_Permission_Request         => null,
+       On_Permission_Decision        => null,
+       On_Elicitation_Request        => null,
+       Command_Handlers              => Command_Binding_Vectors.Empty_Vector,
+       On_Exit_Plan_Mode_Request     => null,
+       Extension_Sources             => <>,
+       Extension_Paths_Json          => Null_UString,
+       Host_Policy_Pre_Check         => <>);
 
    --  -----------------------------------------------------------------------
    --  Resume session configuration
@@ -850,12 +1145,19 @@ package Copilot.Types is
       Session_Id    : UString := Null_UString;
       Content       : UString := Null_UString;
       Raw_Json      : UString := Null_UString;
+      --  When the event originally happened (ISO 8601, "" when absent).  For
+      --  copies recorded later, such as a sub-agent event forwarded to its
+      --  parent, Timestamp is when the copy was recorded.
+      Occurred_At   : UString := Null_UString;
    end record;
 
    package Event_Vectors is new Ada.Containers.Indefinite_Vectors
      (Index_Type   => Positive,
       Element_Type => Session_Event);
    subtype Event_List is Event_Vectors.Vector;
+
+   --  Observer of a session's events (Copilot.Session.Register_Event_Handler).
+   type Session_Event_Handler is access procedure (Event : Session_Event);
 
    --  -----------------------------------------------------------------------
    --  Session lifecycle events
@@ -904,33 +1206,6 @@ package Copilot.Types is
      (Index_Type   => Positive,
       Element_Type => Tool_Definition);
    subtype Tool_List is Tool_Vectors.Vector;
-
-   --  A tool handler receives raw JSON args and returns a JSON result string.
-   type Tool_Handler is access function (Args_Json : String) return String;
-
-   --  -----------------------------------------------------------------------
-   --  Permission handling
-   --  -----------------------------------------------------------------------
-
-   type Permission_Kind is (Read, Write, Execute, Network, Admin);
-
-   type Permission_Result_Kind is
-     (Approved,
-      Denied_By_User,
-      Denied_By_Policy);
-
-   type Permission_Request is record
-      Kind       : Permission_Kind := Read;
-      Resource   : UString := Null_UString;
-      Session_Id : UString := Null_UString;
-   end record;
-
-   type Permission_Result is record
-      Kind : Permission_Result_Kind := Denied_By_User;
-   end record;
-
-   type Permission_Handler is access
-     function (Req : Permission_Request) return Permission_Result;
 
    --  -----------------------------------------------------------------------
    --  Exceptions

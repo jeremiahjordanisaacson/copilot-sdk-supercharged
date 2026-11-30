@@ -146,58 +146,59 @@ client:stop()
 ## Commands and UI Elicitation
 
 **Scenario:** Register commands and handle UI elicitation requests from the model.
+The runtime sends `command.execute` and `elicitation.requested` session events;
+the SDK runs your handlers and answers them.
 
 ```lua
-local copilot = require("copilot")
-local json = require("cjson")
+local CopilotClient = require("copilot.client")
+local types = require("copilot.types")
 
-local client = copilot.CopilotClient:new({})
+local client = CopilotClient.new()
 client:start()
 
--- Define available commands
+-- Commands are declared to the runtime; the handler runs when one is invoked
 local commands = {
-  {
+  types.CommandDefinition({
     name = "deploy",
     description = "Deploy the application to a target environment",
-    parameters = {
-      { name = "environment", type = "string", required = true },
-      { name = "version", type = "string", required = false },
-    },
-  },
-  {
+    handler = function(ctx)   -- sessionId, command, commandName, args
+      print("Deploying to " .. (ctx.args ~= "" and ctx.args or "staging"))
+    end,
+  }),
+  types.CommandDefinition({
     name = "rollback",
     description = "Roll back the most recent deployment",
-    parameters = {
-      { name = "environment", type = "string", required = true },
-    },
-  },
+    handler = function(ctx)
+      print("Rolling back " .. ctx.args)
+    end,
+  }),
 }
 
--- Handle elicitation: the model asks the user for input
-local function elicitation_handler(request)
-  print("Model asks: " .. request.message)
-  for i, option in ipairs(request.options or {}) do
-    print(string.format("  %d) %s", i, option))
-  end
-  io.write("Your choice: ")
+-- Handle elicitation: the model asks the user for structured input
+local function elicitation_handler(ctx)   -- message, requestedSchema, mode, requestId
+  print("Model asks: " .. ctx.message)
+  io.write("Environment: ")
   local answer = io.read("*l")
-  return { response = answer }
+  return types.ElicitationResult({ action = "accept", content = { environment = answer } })
 end
 
 local session = client:create_session({
-  system_prompt = "You are a deployment assistant.",
+  systemMessage = "You are a deployment assistant.",
   commands = commands,
-  elicitation_handler = elicitation_handler,
+  onElicitationRequest = elicitation_handler,
 })
 
 local response = session:send_and_wait({
-  message = "/deploy",
+  prompt = "Prepare a deployment plan for staging.",
 })
 
-print("Response: " .. response.message)
+print("Response: " .. response.data.content)
 
 client:stop()
 ```
+
+A command handler that raises an error reports it to the runtime; an elicitation
+handler that fails answers `cancel`.
 
 ## System Prompt Customization
 

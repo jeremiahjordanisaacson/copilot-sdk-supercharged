@@ -19,16 +19,40 @@ val start : t -> unit Lwt.t
 (** [start t] spawns the CLI subprocess (or connects to an existing server
     if [cli_url] was provided) and performs the initial handshake. *)
 
+val start_on_channels : t -> Lwt_io.input_channel -> Lwt_io.output_channel -> unit Lwt.t
+(** [start_on_channels t ic oc] connects over an already open transport
+    instead of spawning the CLI: [ic] reads the server's output and [oc]
+    writes its input (for example a CLI server started separately, or an
+    in-process test double). It performs the same handshake as {!start}. *)
+
 val stop : t -> unit Lwt.t
 (** [stop t] terminates the connection and kills the subprocess if one
     was spawned. *)
+
+val cli_command : Types.client_options -> string * string array
+(** [cli_command options] is the program and argument vector {!start} uses
+    to spawn the CLI: [--headless --no-auto-update], [--log-level] when
+    [log_level] is set, [--stdio], [--auth-token-env COPILOT_SDK_AUTH_TOKEN]
+    when [github_token] is set, [--no-auto-login] when [use_logged_in_user]
+    is false (the default when a token is set), [--session-idle-timeout]
+    when [session_idle_timeout_seconds] is positive and [--remote] when
+    [remote] is true. The CLI comes from [cli_path], then [COPILOT_CLI_PATH];
+    a [.js] path runs with [node]. *)
+
+val cli_environment : Types.client_options -> string array option
+(** [cli_environment options] is the environment {!start} gives the CLI:
+    [None] (inherit this process's environment) unless [github_token] or
+    [copilot_home] is set, in which case it is this process's environment
+    with [COPILOT_SDK_AUTH_TOKEN] and [COPILOT_HOME] set. *)
 
 (** {1 Sessions} *)
 
 val create_session :
   ?config:Types.session_config -> t -> Session.t Lwt.t
 (** [create_session ?config t] creates a new conversation session on the
-    connected CLI server. *)
+    connected CLI server. Session events are routed to the session by id.
+    With [config.host_policy_pre_check] set, the pre-check is enabled after
+    creation when the runtime reports the capability. *)
 
 (** {1 Server queries} *)
 
@@ -142,3 +166,20 @@ val extension_approvals_revoke :
 (** [extension_approvals_revoke ?session_id t ~extension_name ~installation_key]
     revokes one approval ([permissions.extensionApprovals.revoke]). Pass the
     approval's [pea_extension_name] and [pea_installation_key] unchanged. *)
+
+(** {1 v3.2.0: runtime command catalog and context board (experimental)} *)
+
+val list_runtime_commands :
+  ?include_unavailable:bool -> ?forge_agent_enabled:bool -> t -> Yojson.Safe.t Lwt.t
+(** [list_runtime_commands ?include_unavailable ?forge_agent_enabled t] lists
+    the runtime's slash command catalog ([commands.list]); each parameter is
+    sent only when given, so [{}] by default. Returns the raw [CommandList]:
+    [commands] is a list of [SlashCommandInfo] objects ([name],
+    [description], [kind], [allowDuringAgentExecution] and optional members
+    such as [aliases] and [input]). This is the server-scoped catalog, not a
+    session's commands. *)
+
+val get_context_board_consolidation_prompt : t -> string Lwt.t
+(** [get_context_board_consolidation_prompt t] returns the runtime-owned
+    instructions for an agent that consolidates a session context board
+    ([contextBoard.getConsolidationPrompt]). *)

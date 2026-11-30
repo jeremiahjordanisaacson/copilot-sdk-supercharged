@@ -18,6 +18,37 @@ local types               = require("copilot.types")
 local sdk_protocol_version = require("copilot.sdk_protocol_version")
 local session_params      = require("copilot.session_params")
 
+--- Random RFC 4122 version 4 UUID for client-chosen session ids. Reads
+-- /dev/urandom when available; otherwise mixes the clock, a fresh table's address
+-- and math.random, so ids differ between processes even when math.random is not seeded.
+local function generate_session_id()
+    local bytes = {}
+    local f = io.open("/dev/urandom", "rb")
+    if f then
+        local data = f:read(16)
+        f:close()
+        if type(data) == "string" then
+            for i = 1, #data do bytes[i] = data:byte(i) end
+        end
+    end
+    if #bytes < 16 then
+        local seed = tostring(os.time()) .. tostring(os.clock()) .. tostring({}) .. tostring(math.random())
+        local hash = 5381
+        for i = 1, #seed do
+            hash = (hash * 33 + seed:byte(i)) % 4294967296
+        end
+        for i = #bytes + 1, 16 do
+            hash = (hash * 1103515245 + 12345) % 4294967296
+            bytes[i] = (math.floor(hash / 65536) + math.random(0, 255)) % 256
+        end
+    end
+    bytes[7] = bytes[7] % 16 + 64
+    bytes[9] = bytes[9] % 64 + 128
+    return string.format("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16])
+end
+
 -- ---------------------------------------------------------------------------
 -- CopilotClient class
 -- ---------------------------------------------------------------------------
@@ -163,6 +194,15 @@ function CopilotClient:start()
             -- On Windows, use set command
             cmd = string.format("set COPILOT_SDK_AUTH_TOKEN=%s && %s",
                 self._github_token, cmd)
+        end
+    end
+
+    -- Start the CLI in the requested working directory (the cwd option).
+    if type(self._cwd) == "string" and self._cwd ~= "" then
+        if package.config:sub(1, 1) == "/" then
+            cmd = "cd '" .. self._cwd:gsub("'", "'\\''") .. "' && " .. cmd
+        else
+            cmd = 'cd /d "' .. self._cwd .. '" && ' .. cmd
         end
     end
 
@@ -404,10 +444,15 @@ function CopilotClient:create_session(config)
     local valid, valid_err = self:_validate_session_config(config)
     if not valid then return nil, valid_err end
 
-    local registration_id, reg_err = self:_register_github_token_provider(config, config.sessionId)
+    -- Choose the session id up front (like the reference SDKs) so the session can
+    -- answer callbacks and events the runtime sends while session.create runs.
+    local session_id = config.sessionId or generate_session_id()
+
+    local registration_id, reg_err = self:_register_github_token_provider(config, session_id)
     if reg_err then return nil, reg_err end
 
     local req = self:_build_create_session_request(config)
+    req.sessionId = session_id
     if registration_id then
         req.gitHubTokenProviderRegistrationId = registration_id
     end
@@ -417,28 +462,7 @@ function CopilotClient:create_session(config)
         session_params.apply_empty_mode_defaults(req)
     end
 
-    local result, req_err, rpc_err = self._rpc_client:request("session.create", req)
-    if req_err then
-        self:_unregister_github_token_provider(registration_id)
-        return nil, "failed to create session: " .. tostring(req_err), self:_session_open_error(rpc_err)
-    end
-
-    if not result or not result.sessionId then
-        self:_unregister_github_token_provider(registration_id)
-        return nil, "invalid create session response"
-    end
-
-    local session = CopilotSession.new(
-        result.sessionId,
-        self._rpc_client,
-        result.workspacePath
-    )
-
-    -- Register tools, permission handler, user input handler, hooks
-    self:_register_session_handlers(session, config, registration_id)
-
-    self._sessions[result.sessionId] = session
-    return session, nil
+    return self:_open_session("session.create", session_id, req, config, registration_id)
 end
 
 --- Resume an existing session.
@@ -469,26 +493,83 @@ function CopilotClient:resume_session(session_id, config)
         session_params.apply_empty_mode_defaults(req)
     end
 
-    local result, req_err, rpc_err = self._rpc_client:request("session.resume", req)
-    if req_err then
-        self:_unregister_github_token_provider(registration_id)
-        return nil, "failed to resume session: " .. tostring(req_err), self:_session_open_error(rpc_err)
-    end
+    return self:_open_session("session.resume", session_id, req, config, registration_id)
+end
 
-    if not result or not result.sessionId then
-        self:_unregister_github_token_provider(registration_id)
-        return nil, "invalid resume session response"
-    end
-
-    local session = CopilotSession.new(
-        result.sessionId,
-        self._rpc_client,
-        result.workspacePath
-    )
-
+--- Send session.create / session.resume for a session that is registered (with
+-- all of its handlers) before the request is sent, then finish the setup. On
+-- failure the session is unregistered, restoring a session it replaced.
+-- @return CopilotSession|nil
+-- @return string|nil error
+-- @return table|nil structured JSON-RPC error
+function CopilotClient:_open_session(method, session_id, req, config, registration_id)
+    local verb = method == "session.create" and "create" or "resume"
+    local session = CopilotSession.new(session_id, self._rpc_client, nil)
     self:_register_session_handlers(session, config, registration_id)
 
-    self._sessions[result.sessionId] = session
+    local previous = self._sessions[session_id]
+    self._sessions[session_id] = session
+
+    local function fail(message, rpc_err)
+        self:_unregister_github_token_provider(registration_id)
+        if self._sessions[session_id] == session then
+            self._sessions[session_id] = previous
+        end
+        session:_mark_disconnected()
+        return nil, message, rpc_err
+    end
+
+    local result, req_err, rpc_err = self._rpc_client:request(method, req)
+    if req_err then
+        return fail("failed to " .. verb .. " session: " .. tostring(req_err), self:_session_open_error(rpc_err))
+    end
+    if type(result) ~= "table" or type(result.sessionId) ~= "string" then
+        return fail("invalid " .. verb .. " session response")
+    end
+    if result.sessionId ~= session_id then
+        -- The runtime chose another id: route the session under that id.
+        if self._sessions[session_id] == session then
+            self._sessions[session_id] = previous
+        end
+        session_id = result.sessionId
+        previous = self._sessions[session_id]
+        session.session_id = session_id
+        self._sessions[session_id] = session
+        local entry = registration_id and self._github_token_providers[registration_id]
+        if entry then
+            entry.sessionId = session_id
+        end
+    end
+    if type(result.workspacePath) == "string" then
+        session.workspace_path = result.workspacePath
+    end
+
+    local host_policy = session._host_policy_pre_check
+    if host_policy then
+        local capabilities, cap_err, cap_rpc_err = session:get_permission_capabilities()
+        if cap_err then
+            return fail("failed to read permission capabilities: " .. tostring(cap_err), cap_rpc_err)
+        end
+        if type(capabilities) == "table" and capabilities.hostPolicyPreCheck == true then
+            local _, cfg_err, cfg_rpc_err = session:configure_permissions({
+                hostPolicyPreCheck = { enabled = true, policyRevision = host_policy.policyRevision },
+            })
+            if cfg_err then
+                return fail("failed to enable the host policy pre-check: " .. tostring(cfg_err), cfg_rpc_err)
+            end
+        end
+    end
+    if config.onMcpAuthRequest then
+        -- MCP OAuth requests reach clients that registered interest in them.
+        local _, int_err, int_rpc_err = self._rpc_client:request("session.eventLog.registerInterest", {
+            sessionId = session_id,
+            eventType = "mcp.oauth_required",
+        })
+        if int_err then
+            return fail("failed to register MCP OAuth interest: " .. tostring(int_err), int_rpc_err)
+        end
+    end
+
     return session, nil
 end
 
@@ -501,6 +582,38 @@ function CopilotClient:clear_managed_settings_cache()
     if not ok then return nil, err end
 
     return self._rpc_client:request("managedSettings.clearCache", {})
+end
+
+--- List the runtime's built-in slash commands without a session (commands.list,
+-- experimental).
+-- @param opts table|nil { includeUnavailable = boolean (also list commands that need
+--   session state, authentication or a synced session, with their argument grammar),
+--   forgeAgentEnabled = boolean }; each key is sent only when set
+-- @return table|nil CommandList { commands = { { name, description, kind,
+--   allowDuringAgentExecution, aliases?, input?, ... } } }
+-- @return string|nil error
+-- @return table|nil structured JSON-RPC error { code, message, data }
+function CopilotClient:list_commands(opts)
+    local ok, err = self:_ensure_connected()
+    if not ok then return nil, err end
+
+    opts = opts or {}
+    local params = {}
+    if opts.includeUnavailable ~= nil then params.includeUnavailable = opts.includeUnavailable and true or false end
+    if opts.forgeAgentEnabled ~= nil then params.forgeAgentEnabled = opts.forgeAgentEnabled and true or false end
+    return self._rpc_client:request("commands.list", params)
+end
+
+--- Return the runtime-owned instructions for an agent that consolidates a session
+-- context board (contextBoard.getConsolidationPrompt, experimental).
+-- @return table|nil { prompt = string }
+-- @return string|nil error
+-- @return table|nil structured JSON-RPC error { code, message, data }
+function CopilotClient:get_context_board_consolidation_prompt()
+    local ok, err = self:_ensure_connected()
+    if not ok then return nil, err end
+
+    return self._rpc_client:request("contextBoard.getConsolidationPrompt", {})
 end
 
 --- Save a legacy MCP configuration credential in the runtime-owned secret store
@@ -856,15 +969,8 @@ function CopilotClient:_setup_handlers()
         return nil, nil
     end)
 
-    -- tool.call request
-    self._rpc_client:set_request_handler("tool.call", function(params)
-        return self:_handle_tool_call(params)
-    end)
-
-    -- permission.request
-    self._rpc_client:set_request_handler("permission.request", function(params)
-        return self:_handle_permission_request(params)
-    end)
+    -- Protocol 4 delivers custom tool calls, permission prompts, elicitations and
+    -- commands as session events (see CopilotSession), not as requests.
 
     -- userInput.request
     self._rpc_client:set_request_handler("userInput.request", function(params)
@@ -904,6 +1010,16 @@ function CopilotClient:_setup_handlers()
     -- memoryStore.store (sessions with storeMemory); answers JSON null
     self._rpc_client:set_request_handler("memoryStore.store", function(params)
         return self:_handle_memory_store_request(params)
+    end)
+
+    -- hostPolicy.preCheck (sessions with hostPolicyPreCheck, experimental)
+    self._rpc_client:set_request_handler("hostPolicy.preCheck", function(params)
+        local session = type(params) == "table" and type(params.sessionId) == "string"
+            and self._sessions[params.sessionId] or nil
+        if not session then
+            return nil, { code = -32600, message = "Host policy pre-check owner is unavailable" }
+        end
+        return session:_handle_host_policy_pre_check(params)
     end)
 
     -- network.* callbacks (client network option)
@@ -951,110 +1067,6 @@ function CopilotClient:_handle_session_event(params)
     if session then
         session:_dispatch_event(params.event)
     end
-end
-
---- Handle a tool call request from the server.
-function CopilotClient:_handle_tool_call(params)
-    if not params or not params.sessionId or not params.toolCallId or not params.toolName then
-        return nil, { code = -32602, message = "invalid tool call payload" }
-    end
-
-    local session = self._sessions[params.sessionId]
-    if not session then
-        return nil, { code = -32602, message = "unknown session " .. tostring(params.sessionId) }
-    end
-
-    local handler = session:_get_tool_handler(params.toolName)
-    if not handler then
-        return {
-            result = {
-                textResultForLlm = string.format(
-                    "Tool '%s' is not supported by this client instance.", params.toolName
-                ),
-                resultType    = "failure",
-                error         = string.format("tool '%s' not supported", params.toolName),
-                toolTelemetry = {},
-            },
-        }, nil
-    end
-
-    -- Execute the tool handler
-    local invocation = {
-        sessionId  = params.sessionId,
-        toolCallId = params.toolCallId,
-        toolName   = params.toolName,
-        arguments  = params.arguments,
-    }
-
-    local ok, result = pcall(handler, invocation)
-    if not ok then
-        return {
-            result = {
-                textResultForLlm = "Invoking this tool produced an error. Detailed information is not available.",
-                resultType    = "failure",
-                error         = tostring(result),
-                toolTelemetry = {},
-            },
-        }, nil
-    end
-
-    -- Normalize result
-    if type(result) == "string" then
-        result = {
-            textResultForLlm = result,
-            resultType       = "success",
-        }
-    elseif type(result) ~= "table" then
-        result = {
-            textResultForLlm = tostring(result or ""),
-            resultType       = "success",
-        }
-    end
-
-    -- Ensure required fields
-    if not result.resultType then
-        result.resultType = "success"
-    end
-    if not result.textResultForLlm then
-        result.textResultForLlm = ""
-    end
-
-    return { result = result }, nil
-end
-
---- Handle a permission request from the server.
-function CopilotClient:_handle_permission_request(params)
-    if not params or not params.sessionId then
-        return nil, { code = -32602, message = "invalid permission request payload" }
-    end
-
-    local session = self._sessions[params.sessionId]
-    if not session then
-        return nil, { code = -32602, message = "unknown session " .. tostring(params.sessionId) }
-    end
-
-    local handler = session:_get_permission_handler()
-    if not handler then
-        return {
-            result = {
-                kind = "denied-no-approval-rule-and-could-not-request-from-user",
-            },
-        }, nil
-    end
-
-    local permission_request = params.permissionRequest or {}
-    local invocation = { sessionId = params.sessionId }
-
-    local ok, result = pcall(handler, permission_request, invocation)
-    if not ok then
-        return {
-            result = {
-                kind = "denied-no-approval-rule-and-could-not-request-from-user",
-            },
-        }, nil
-    end
-
-    return { result = result }, nil
 end
 
 --- Handle a user input request from the server.
@@ -1166,6 +1178,17 @@ function CopilotClient:_validate_session_config(config)
     if config.storeMemory ~= nil and type(config.storeMemory) ~= "function" then
         return false, "storeMemory must be a function"
     end
+    local host_policy = config.hostPolicyPreCheck
+    if host_policy ~= nil then
+        if type(host_policy) ~= "table" or type(host_policy.onRequest) ~= "function" then
+            return false, "hostPolicyPreCheck.onRequest must be a function"
+        end
+        local revision = host_policy.policyRevision
+        if type(revision) ~= "number" or revision < 0 or revision > 9007199254740991
+            or revision ~= math.floor(revision) then
+            return false, "hostPolicyPreCheck.policyRevision must be an integer from 0 through 2^53 - 1"
+        end
+    end
     if self._mode == types.ClientMode.EMPTY and config.availableTools == nil then
         return false, 'CopilotClient is in mode "empty" but the session config did not specify '
             .. "availableTools. Empty mode requires every session to explicitly opt into the "
@@ -1188,6 +1211,21 @@ function CopilotClient:_register_session_handlers(session, config, registration_
     end
     if config.onExitPlanMode then
         session:_register_exit_plan_mode_handler(config.onExitPlanMode)
+    end
+    if config.onElicitationRequest then
+        session:_register_elicitation_handler(config.onElicitationRequest)
+    end
+    if config.commands then
+        session:_register_commands(config.commands)
+    end
+    if type(config.onMcpAuthRequest) == "function" then
+        session:_register_mcp_auth_handler(config.onMcpAuthRequest)
+    end
+    if config.hostPolicyPreCheck then
+        session:_register_host_policy_pre_check({
+            onRequest      = config.hostPolicyPreCheck.onRequest,
+            policyRevision = config.hostPolicyPreCheck.policyRevision,
+        })
     end
     if config.onShellAuthenticationRequest then
         session:_register_shell_authentication_handler(config.onShellAuthenticationRequest)
@@ -1734,7 +1772,8 @@ function CopilotClient:_build_session_request(config, resume)
     if config.instructions then req.instructions = config.instructions end
     if config.agent then req.agent = config.agent end
 
-    -- Tools: serialize without the handler function
+    -- Tools: serialize without the handler function. hasHandler routes calls of
+    -- handled tools to this client (external_tool.requested events).
     if config.tools and #config.tools > 0 then
         local tool_defs = {}
         for _, tool in ipairs(config.tools) do
@@ -1743,9 +1782,44 @@ function CopilotClient:_build_session_request(config, resume)
                 description = tool.description,
                 parameters  = tool.parameters,
                 idempotent  = tool.idempotent,
+                hasHandler  = tool.handler ~= nil,
             })
         end
         req.tools = tool_defs
+    end
+
+    -- Slash commands the session answers through command.execute events.
+    if type(config.commands) == "table" then
+        local commands = {}
+        for _, command in ipairs(config.commands) do
+            if type(command) == "table" then
+                table.insert(commands, { name = command.name, description = command.description or "" })
+            end
+        end
+        req.commands = as_array(commands)
+    end
+    if config.onElicitationRequest then req.requestElicitation = true end
+
+    -- Extension discovery sources and host extension paths (root-level keys).
+    if type(config.extensionSources) == "table" then
+        local sources = {}
+        for _, key in ipairs({ "user", "project", "plugins" }) do
+            local value = config.extensionSources[key]
+            if value ~= nil and value ~= cjson.null then
+                sources[key] = value and true or false
+            end
+        end
+        req.extensionSources = sources
+    end
+    if config.extensionPaths ~= nil then
+        local paths = {}
+        if type(config.extensionPaths) == "table" then
+            for i, path in ipairs(config.extensionPaths) do paths[i] = path end
+        else
+            paths[1] = config.extensionPaths
+        end
+        -- Sent even when empty: on resume an empty list removes earlier paths.
+        req.extensionPaths = as_array(paths)
     end
 
     if config.availableTools then req.availableTools = as_array(config.availableTools) end

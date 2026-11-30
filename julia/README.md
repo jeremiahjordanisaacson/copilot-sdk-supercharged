@@ -61,6 +61,67 @@ disconnect(session)
 stop!(client)
 ```
 
+## Protocol 4 Requests: Tools, Permissions, Elicitation, and Commands
+
+The Copilot CLI (SDK protocol 4) never sends `tool.call` or `permission.request` requests. Custom
+tool calls, permission prompts, elicitation (UI form) requests, slash-command executions, and MCP
+OAuth requests arrive as broadcast session events, and the session answers each one with a
+session RPC. Every handler runs in its own task, so a slow handler never blocks event reading.
+
+| Session event | Answered with | Set up by |
+| --- | --- | --- |
+| `external_tool.requested` | `session.tools.handlePendingToolCall` | `tools` (`define_tool`; definitions are sent with `hasHandler: true`) |
+| `permission.requested` | `session.permissions.handlePendingPermissionRequest` | `on_permission_request` (sends `permissions.request: true`) |
+| `elicitation.requested` | `session.ui.handlePendingElicitation` | `on_elicitation_request` (sends `requestElicitation: true`) |
+| `command.execute` | `session.commands.handlePendingCommand` | `commands` (`CommandDefinition` with a `handler`) |
+| `mcp.oauth_required` | `session.mcp.oauth.handlePendingRequest` | `on_mcp_auth_request` (the SDK also calls `session.eventLog.registerInterest` after create/resume) |
+
+- A tool call is answered only when the session has a handler for the tool: calls for other tools are left for the connection that owns them. A call completed elsewhere (`external_tool.completed`) while its handler runs is not answered, and a `{"success": false}` reply (another client answered first) is not an error. A throwing tool handler answers with an `error`.
+- Permission handlers return a protocol 4 decision: `"approve-once"`, `"approve-for-session"`, `"approve-for-location"`, `"reject"`, `"user-not-available"`, or a NamedTuple/Dict with `kind` (plus an optional `feedback` for a rejection). Legacy values stay accepted as aliases: `true`, `"allow"`, `"approve"`, and `"approved"` approve once; `false`, `"deny"`, and every legacy denial (`"denied-interactively-by-user"`, `"denied-by-rules"`, ...) reject; `nothing` reports `user-not-available`; `"no-result"` sends no answer. A throwing handler answers `user-not-available`, and requests already resolved by a permission hook are not answered.
+- `on_elicitation_request` gets an `ElicitationContext` (`session_id`, `request_id`, `message`, `requested_schema`, `mode`, `elicitation_source`, `url`, `meta`) and returns an `ElicitationResult` (`action` is `"accept"`, `"decline"`, or `"cancel"`, with the form values in `content`), a NamedTuple/Dict with `action`, or an action string. A throwing handler cancels the request.
+- A `CommandDefinition(name="deploy", description="Deploy the app", handler=ctx -> ...)` handler gets a `CommandContext` (`session_id`, `command`, `command_name`, `args`); throwing reports the error to the runtime. Commands without a handler are answered with `Unknown command: <name>`.
+- `on_mcp_auth_request` gets the event data Dict (`requestId`, `serverName`, `serverUrl`, ...) plus `sessionId` and returns a token string, a value with `access_token` (and optional `token_type`, `expires_in`), `(kind="runtimeRefresh",)` when the request allows it, or anything else to cancel.
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+- **Tool progress (experimental)**: call `report_progress(invocation, message)` from a tool handler. The SDK sends `session.tools.reportProgress` (`sessionId`, `requestId`, `message`; `invocation.request_id` is the `external_tool.requested` request ID), and the runtime emits a `tool.execution_progress` event with the call's `toolCallId` and the message in `progressMessage`. Reporting is best-effort: failures, including runtimes without the method (CLI 1.0.113 answers `-32601`), are ignored and never fail the tool call, and calls after the handler returned do nothing.
+- **MCP tool deferral**: `McpServerConfig(...; defer_tools=MCP_DEFER_TOOLS_NEVER)` keeps a server's tools in the model's initial tool list even when tool search is enabled, and `MCP_DEFER_TOOLS_AUTO` lets the runtime defer them (wire: `deferTools`). `nothing` (the default) keeps the runtime default.
+- **Extension sources and paths**: `extension_sources=ExtensionSources(plugins=false)` selects extension discovery sources (`user`, `project`, `plugins`; only the set ones are sent as `extensionSources`). Selecting sources does not enable extensions or grant trust. `extension_paths` (a `Vector{String}` of `extension.mjs`, `extension.cjs`, or `extension.js` paths; relative paths resolve against the session working directory) is sent as `extensionPaths` whenever it is set, including an empty vector.
+- **Host policy pre-check (experimental)**: `host_policy_pre_check=HostPolicyPreCheckOptions(policy_revision=3, on_request=f)` declares a non-prompting callback that the runtime calls (`hostPolicy.preCheck`) before the Assisted Permissions judge. After create/resume the SDK calls `session.permissions.getCapabilities` and enables the pre-check with `session.permissions.configure` only when `hostPolicyPreCheck` is true; it is never part of the create/resume payload. `f` gets a `HostPolicyPreCheckRequest` (`session_id`, `request_id`, `permission_request`, `prompt_request`, `agent_mode`, `policy_revision`) and returns a `HostPolicyPreCheckResult` whose `decision` is `HOST_POLICY_PRE_CHECK_APPROVE` (settle without prompting) or `HOST_POLICY_PRE_CHECK_DEFER` (continue through the normal flow). Requests without an owning handler fail with `-32600` (`Host policy pre-check owner is unavailable`). `get_permission_capabilities(session)` and `configure_permissions(session, params)` are also available directly.
+- **Runtime command catalog (experimental)**: `list_commands(client; include_unavailable=true)` calls `commands.list` and returns a Dict whose `commands` lists the runtime's slash commands; `include_unavailable=true` adds commands that need session state, authentication, or a synced session.
+- **Context board consolidation prompt (experimental)**: `get_context_board_consolidation_prompt(client)` returns the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+- **Event `occurredAt`**: `SessionEvent.occurred_at` is the envelope's `occurredAt` (or `nothing`). On copies of events recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy was recorded and `occurred_at` is when the event originally happened.
+
+```julia
+build = define_tool("build", "Builds the project") do inv
+    report_progress(inv, "Compiling")
+    # ... long-running work ...
+    ToolResult(text_result_for_llm="Build succeeded")
+end
+
+session = create_session(client;
+    tools = [build],
+    on_permission_request = approve_all,
+    mcp_servers = Dict("docs" => McpServerConfig(type=CopilotSDK.MCP_HTTP,
+        url="https://example.com/mcp", defer_tools=MCP_DEFER_TOOLS_NEVER)),
+    extension_sources = ExtensionSources(plugins=false),
+    extension_paths = ["./extensions/audit/extension.mjs"],
+    host_policy_pre_check = HostPolicyPreCheckOptions(policy_revision=3, on_request=req ->
+        HostPolicyPreCheckResult(policy_revision=3,
+            decision=get(req.permission_request, "kind", "") == "read" ?
+                HOST_POLICY_PRE_CHECK_APPROVE : HOST_POLICY_PRE_CHECK_DEFER)),
+)
+
+on(session) do event
+    if event.type == "tool.execution_progress"
+        println(event.data["progressMessage"], " at ", something(event.occurred_at, event.timestamp))
+    end
+end
+
+catalog = list_commands(client; include_unavailable=true)
+prompt = get_context_board_consolidation_prompt(client)
+```
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The MCP secret store and plugin
@@ -71,7 +132,7 @@ error.
 - **MCP secret store**: `mcp_secrets_save(client, secret_id, value; config_dir=nothing)` returns an `McpSecretsSaveResult` whose `used_keychain` is `true` when the OS keychain stored the credential (`false` for the file backend). `mcp_secrets_delete(client, secret_id; config_dir=nothing)` and `mcp_secrets_delete_server(client, server_name; config_dir=nothing)` remove credentials. The value is a credential: the SDK never logs it.
 - **Plugin extension approvals**: `extension_approvals_grant(client, session_id, request_id)` persists a pending extension permission request before you answer it and returns a `PermissionsExtensionApprovalsGrantResult` (`granted`, `approval`). `extension_approvals_list(client; session_id=nothing)` returns a `PermissionsExtensionApprovalsListResult` whose `approvals` are `PermissionsExtensionApproval` values (`extension_name`, `plugin_name`, `capabilities`, `granted_at`, `installation_key`, `installation_label`). `extension_approvals_revoke(client, extension_name, installation_key; session_id=nothing)` returns a `PermissionsExtensionApprovalsRevokeResult` (`revoked`).
 - **Ask-user image attachments**: the new `on_user_input_request` session option answers `userInput.request` (the `ask_user` tool). The handler gets a `UserInputRequest` (`session_id`, `question`, `choices`, `allow_freeform`, `request_id`, `image_attachment_constraints`, and `meta`, the request's opaque `_meta`). `image_attachment_constraints` is a `UserInputImageAttachmentConstraints` (`allowed_mime_types`, `max_bytes_per_image`, `max_count`), or `nothing` when the runtime does not accept images. Return a `UserInputResponse` (`answer`, `was_freeform`, `attachments`) whose images are `UserInputImageAttachment` values (base64 `data`, `mime_type`, optional `description` and `display_name`; the wire `type` is always `"image"`). `attachments` is sent only when set and non-empty, and the runtime enforces the limits.
-- The existing `on_elicitation_request` option is not dispatched by this SDK, so the elicitation `requestId` / `_meta` passthrough does not apply here.
+- Elicitation `requestId` / `_meta` passthrough: since v3.2.0 the `on_elicitation_request` option answers `elicitation.requested` events (see [Protocol 4 Requests](#protocol-4-requests-tools-permissions-elicitation-and-commands)). The handler's `ElicitationContext` has `request_id` and `meta` (the request's opaque `_meta`), and the `meta` of an `ElicitationResult` is sent back as `_meta`.
 
 ```julia
 using Base64
@@ -114,8 +175,10 @@ translates them into the grouped protocol 4 payload (`group_session_params`), fo
 
 Permission handlers now answer protocol 4 `permission.requested` events: the request has a
 `kind` (such as `"write"`, `"shell"`, or `"mcp"`), a `tool_call_id`, and the full request in
-`details`. Return `true`/`"allow"` (approve once), `false`/`"deny"` (reject), or a decision
-such as `(kind="reject", feedback="Not now")`. Without `on_permission_request` the runtime
+`details`. Return a protocol 4 decision (`"approve-once"`, `"approve-for-session"`,
+`"approve-for-location"`, `"reject"`, or `"user-not-available"`) or a decision such as
+`(kind="reject", feedback="Not now")`; `true`/`"allow"` (approve once) and `false`/`"deny"`
+(reject) stay accepted as aliases. Without `on_permission_request` the runtime
 denies operations that need approval, including custom tools, unless a tool is defined with
 `skip_permission=true`.
 
@@ -380,13 +443,15 @@ session = create_session(client; on_permission_request=approve_all)
 # Deny everything
 session = create_session(client; on_permission_request=deny_all)
 
-# Custom logic
+# Custom logic: return a protocol 4 decision ("approve-once", "approve-for-session",
+# "approve-for-location", "reject", "user-not-available") or (kind="reject", feedback="...").
+# "allow"/true and "deny"/false stay accepted as aliases of "approve-once" and "reject".
 session = create_session(client;
     on_permission_request=req -> begin
         if req.kind == "read" || req.tool_name in ("read_file", "search")
-            return "allow"
+            return "approve-once"
         end
-        return "deny"
+        return (kind="reject", feedback="Only reads are allowed")
     end,
 )
 ```
@@ -403,9 +468,15 @@ Events are dispatched to handlers registered with `on()`:
 | `assistant.reasoning` | Final reasoning text |
 | `session.idle` | Session finished processing |
 | `session.error` | An error occurred |
-| `permission.requested` | Permission prompt (handled via callback) |
+| `permission.requested` | Permission prompt (answered with `on_permission_request`) |
 | `tool.shell_output` | Shell command output chunk (`shell_output_event_data`) |
 | `external_tool.requested` | Tool call for a registered tool (answered automatically) |
+| `tool.execution_progress` | Tool progress (`progressMessage`, see `report_progress`) |
+| `elicitation.requested` | UI form request (answered with `on_elicitation_request`) |
+| `command.execute` | Slash command run (answered with the `CommandDefinition` handler) |
+| `mcp.oauth_required` | MCP server needs OAuth (answered with `on_mcp_auth_request`) |
+
+`event.occurred_at` is the envelope's `occurredAt` (or `nothing`).
 
 ### Types
 
@@ -428,6 +499,10 @@ Events are dispatched to handlers registered with `on()`:
 | `ShellAuthenticationRequest`, `StoredMemory`, `GitHubTokenProviderArgs` | Callback arguments |
 | `ShellOutputEventData` | Data of a `tool.shell_output` event |
 | `PermissionModeSetResult`, `PolicyHelperFailure` | Permission mode result and Policy Helper failure |
+| `CommandDefinition`, `CommandContext` | Session commands and the context passed to their handlers |
+| `ElicitationContext`, `ElicitationResult` | Elicitation request and its answer |
+| `ExtensionSources` | Extension discovery sources (`extension_sources`) |
+| `HostPolicyPreCheckOptions`, `HostPolicyPreCheckRequest`, `HostPolicyPreCheckResult` | Host policy pre-check option, request, and decision |
 
 ## Recent Features (v2.4–v2.5)
 
@@ -542,9 +617,11 @@ See [`cookbook/`](./cookbook/) for complete recipes:
 
 ```bash
 cd julia
-julia --project=. -e 'using Pkg; Pkg.instantiate()'
-julia --project=. test/runtests.jl
+julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
 ```
+
+The conformance client in [conformance/](conformance/README.md) runs the shared protocol
+conformance scenarios against the real Copilot CLI.
 
 ## Architecture
 

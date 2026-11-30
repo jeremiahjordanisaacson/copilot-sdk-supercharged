@@ -70,7 +70,11 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
   private val gitHubTokenProviders = new ConcurrentHashMap[String, GitHubTokenRegistration]()
 
   private val isExternalServer: Boolean = options.cliUrl.isDefined
-  private val resolvedCliPath: String = options.cliPath.getOrElse("copilot")
+  /** How long `start()` waits for the CLI's first answer; a fresh CLI first unpacks its runtime. */
+  private val StartupTimeout = scala.concurrent.duration.Duration(60, "s")
+  /** The CLI to spawn: `cliPath`, else the `COPILOT_CLI_PATH` environment variable, else `copilot` on the PATH. */
+  private val resolvedCliPath: String =
+    options.cliPath.orElse(sys.env.get("COPILOT_CLI_PATH").filter(_.nonEmpty)).getOrElse("copilot")
   private val resolvedUseLoggedInUser: Boolean =
     options.useLoggedInUser.getOrElse(!options.githubToken.isDefined)
 
@@ -130,10 +134,11 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
 
       // Verify protocol version compatibility. Call rpcClient directly rather than the public
       // ping(), which routes through ensureConnected() and would re-enter start() (state is still
-      // Connecting here, not Connected), deadlocking until the Await times out.
+      // Connecting here, not Connected), deadlocking until the Await times out. The first answer
+      // can take tens of seconds while a fresh CLI unpacks its runtime.
       val pingRaw = concurrent.Await.result(
         rpcClient.get.sendRequest("ping", Json.obj("message" -> Option.empty[String].asJson).dropNullValues),
-        scala.concurrent.duration.Duration(10, "s")
+        StartupTimeout
       )
       val pingResult = pingRaw.as[PingResponse] match
         case Right(r) => r
@@ -189,6 +194,7 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
             s"Failed to destroy session ${session.sessionId}: ${ex.getMessage}", ex
           )
     }
+    sessions.values().asScala.foreach(_.markDisconnected())
     sessions.clear()
     gitHubTokenProviders.clear()
 
@@ -225,6 +231,7 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
    * Forcefully stops the client without graceful session cleanup.
    */
   def forceStop(): Unit =
+    sessions.values().asScala.foreach(_.markDisconnected())
     sessions.clear()
     gitHubTokenProviders.clear()
     rpcClient.foreach(c => Try(c.stop()))
@@ -240,6 +247,9 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
   /**
    * Creates a new conversation session.
    *
+   * When `sessionId` is not set the SDK generates it, so the session can be routed before
+   * `session.create` returns.
+   *
    * @param config Session configuration
    * @return A Future that resolves with the created session
    */
@@ -247,14 +257,9 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
     checkGitHubTokenOptions(config.gitHubToken, config.gitHubTokenProvider)
       .flatMap(_ => checkSessionOptions(config.availableTools, config.memory))
       .flatMap(_ => ensureConnected()).flatMap { client =>
-      val registrationId = registerGitHubTokenProvider(config.gitHubTokenProvider, config.sessionId)
-      val toolDefs = config.tools.map(t => Json.obj(
-        "name" -> t.name.asJson,
-        "description" -> t.description.asJson,
-        "parameters" -> t.parameters.map(Json.fromJsonObject).asJson,
-        "defer" -> t.defer.asJson,
-        "idempotent" -> t.idempotent.asJson
-      ).dropNullValues)
+      val sessionId = config.sessionId.getOrElse(java.util.UUID.randomUUID().toString)
+      val registrationId = registerGitHubTokenProvider(config.gitHubTokenProvider, Some(sessionId))
+      val toolDefs = config.tools.map(toolDefinition)
 
       val hookTypes: Option[List[String]] = config.hooks.map { h =>
         List(
@@ -273,7 +278,7 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
 
       val params = Json.obj(
         "model" -> config.model.asJson,
-        "sessionId" -> config.sessionId.asJson,
+        "sessionId" -> sessionId.asJson,
         "reasoningEffort" -> config.reasoningEffort.asJson,
         "tools" -> (if toolDefs.nonEmpty then toolDefs.asJson else Json.Null),
         "systemMessage" -> config.systemMessage.asJson,
@@ -320,7 +325,8 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
         "enableExperimentalMode" -> config.experimentalMode.asJson,
         "contentExclusion" -> config.contentExclusion.asJson,
         "instructionDirectories" -> config.instructionDirectories.asJson,
-        "mcpAuthHandler" -> config.onMcpAuthRequest.isDefined.asJson,
+        "commands" -> config.commands.map(commandDeclarations).asJson,
+        "requestElicitation" -> Option.when(config.onElicitationRequest.isDefined)(true).asJson,
         // v2.6.0 upstream-sync session options. CAPI options go to github.capi;
         // explicit CapiConfig members win over the flat fields.
         "capi" -> capiOptions(config.autoTier, config.enableWebSocketResponses, config.capi).asJson,
@@ -347,30 +353,110 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
         "hasMemoryStore" -> Option.when(config.memory.exists(_.storeMemory.isDefined))(true).asJson,
         "requestShellAuthentication" -> Option.when(config.onShellAuthenticationRequest.isDefined)(true).asJson,
         "permissionMode" -> config.permissionMode.asJson,
-      ).dropNullValues
+      ).dropNullValues.deepMerge(extensionOptions(config.extensionSources, config.extensionPaths))
 
       val payload = applyModeDefaults(groupSessionParams(injectTraceContext(params), resume = false))
-      client.sendRequest("session.create", payload).map { result =>
-        val sessionId = result.hcursor.get[String]("sessionId").getOrElse(
-          throw new RuntimeException("session.create response missing sessionId")
-        )
-        val workspacePath = result.hcursor.get[String]("workspacePath").toOption
-        val session = new CopilotSession(sessionId, client, workspacePath)
-        session.registerTools(config.tools)
-        config.onPermissionRequest.foreach(session.registerPermissionHandler)
-        config.onUserInputRequest.foreach(session.registerUserInputHandler)
-        config.hooks.foreach(session.registerHooks)
-        config.onExitPlanMode.foreach(session.registerExitPlanModeHandler)
-        config.onShellAuthenticationRequest.foreach(session.registerShellAuthenticationHandler)
-        config.memory.flatMap(_.storeMemory).foreach(session.registerMemoryStore)
-        commitGitHubTokenProvider(session, registrationId)
-        sessions.put(sessionId, session)
-        session
-      }.recoverWith { case ex =>
-        registrationId.foreach(id => gitHubTokenProviders.remove(id))
-        Future.failed(ex)
-      }
+      val session = new CopilotSession(sessionId, client)
+      session.registerTools(config.tools)
+      session.registerCommands(config.commands)
+      config.onPermissionRequest.foreach(session.registerPermissionHandler)
+      config.onUserInputRequest.foreach(session.registerUserInputHandler)
+      config.onElicitationRequest.foreach(session.registerElicitationHandler)
+      config.hooks.foreach(session.registerHooks)
+      config.onExitPlanMode.foreach(session.registerExitPlanModeHandler)
+      config.onShellAuthenticationRequest.foreach(session.registerShellAuthenticationHandler)
+      config.memory.flatMap(_.storeMemory).foreach(session.registerMemoryStore)
+      config.onMcpAuthRequest.foreach(session.registerMcpAuthHandler)
+      config.hostPolicyPreCheck.foreach(options => session.registerHostPolicyPreCheck(options.onRequest))
+      openSession(
+        client, session, "session.create", payload, registrationId,
+        config.hostPolicyPreCheck, mcpAuth = config.onMcpAuthRequest.isDefined
+      )
     }
+
+  /**
+   * Routes `session` before sending `method` (so requests and events that arrive while the runtime
+   * opens the session reach its handlers), then declares the host policy pre-check and MCP OAuth
+   * interest. On failure the session is unrouted and the Future fails with the error.
+   */
+  private def openSession(
+    client: JsonRpcClient,
+    session: CopilotSession,
+    method: String,
+    payload: Json,
+    registrationId: Option[String],
+    hostPolicyPreCheck: Option[HostPolicyPreCheckOptions],
+    mcpAuth: Boolean
+  ): Future[CopilotSession] =
+    val sessionId = session.sessionId
+    val replaced = Option(sessions.put(sessionId, session))
+    val opened = client.sendRequest(method, payload).flatMap { result =>
+      result.hcursor.get[String]("sessionId").toOption.filter(_ != sessionId) match
+        case Some(returned) =>
+          Future.failed(new IllegalStateException(s"$method returned sessionId $returned but the caller requested $sessionId"))
+        case None =>
+          session.workspacePath = result.hcursor.get[String]("workspacePath").toOption
+          hostPolicyPreCheck.fold(Future.unit)(options => configureHostPolicyPreCheck(session, options)).flatMap { _ =>
+            if mcpAuth then
+              client.sendRequest("session.eventLog.registerInterest", Json.obj(
+                "sessionId" -> sessionId.asJson,
+                "eventType" -> "mcp.oauth_required".asJson
+              )).map(_ => ())
+            else Future.unit
+          }
+    }
+    opened.transform {
+      case Success(_) =>
+        commitGitHubTokenProvider(session, registrationId)
+        Success(session)
+      case Failure(ex) =>
+        session.markDisconnected()
+        replaced match
+          case Some(previous) => sessions.replace(sessionId, session, previous)
+          case None => sessions.remove(sessionId, session)
+        registrationId.foreach(id => gitHubTokenProviders.remove(id))
+        Failure(ex)
+    }
+
+  /**
+   * Declares the host policy pre-check: reads `session.permissions.getCapabilities` and, only when
+   * the runtime reports `hostPolicyPreCheck: true`, sends `session.permissions.configure`.
+   */
+  private def configureHostPolicyPreCheck(session: CopilotSession, options: HostPolicyPreCheckOptions): Future[Unit] =
+    session.getPermissionCapabilities().flatMap { capabilities =>
+      if !capabilities.hostPolicyPreCheck.contains(true) then Future.unit
+      else
+        session.configurePermissions(PermissionsConfigureParams(
+          hostPolicyPreCheck = Some(PermissionsConfigureHostPolicyPreCheck(enabled = true, policyRevision = options.policyRevision))
+        )).map(_ => ())
+    }
+
+  /** Encodes a tool declaration (`tools.definitions`); every SDK tool has a handler. */
+  private def toolDefinition(tool: Tool): Json = Json.obj(
+    "name" -> tool.name.asJson,
+    "description" -> tool.description.asJson,
+    "parameters" -> tool.parameters.map(Json.fromJsonObject).asJson,
+    "hasHandler" -> true.asJson,
+    "defer" -> tool.defer.asJson,
+    "idempotent" -> tool.idempotent.asJson
+  ).dropNullValues
+
+  /** Encodes slash-command declarations (`interaction.commands`); handlers stay in the client. */
+  private def commandDeclarations(commands: List[CommandDefinition]): List[Json] =
+    commands.map(command => Json.obj(
+      "name" -> command.name.asJson,
+      "description" -> command.description.getOrElse("").asJson
+    ))
+
+  /**
+   * The root-level `extensionSources` (only its set members) and `extensionPaths` (whenever
+   * supplied, including an empty list) options.
+   */
+  private def extensionOptions(sources: Option[ExtensionSources], paths: Option[List[String]]): Json =
+    Json.obj(
+      "extensionSources" -> sources.map(_.toJson).asJson,
+      "extensionPaths" -> paths.asJson
+    ).dropNullValues
 
   /**
    * Resumes an existing session by ID.
@@ -384,13 +470,7 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
       .flatMap(_ => checkSessionOptions(config.availableTools, config.memory))
       .flatMap(_ => ensureConnected()).flatMap { client =>
       val registrationId = registerGitHubTokenProvider(config.gitHubTokenProvider, Some(sessionId))
-      val toolDefs = config.tools.map(t => Json.obj(
-        "name" -> t.name.asJson,
-        "description" -> t.description.asJson,
-        "parameters" -> t.parameters.map(Json.fromJsonObject).asJson,
-        "defer" -> t.defer.asJson,
-        "idempotent" -> t.idempotent.asJson
-      ).dropNullValues)
+      val toolDefs = config.tools.map(toolDefinition)
 
       val params = Json.obj(
         "sessionId" -> sessionId.asJson,
@@ -418,6 +498,8 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
         "gitHubToken" -> config.gitHubToken.asJson,
         "disableResume" -> config.disableResume.asJson,
         "instructionDirectories" -> config.instructionDirectories.asJson,
+        "commands" -> config.commands.map(commandDeclarations).asJson,
+        "requestElicitation" -> Option.when(config.onElicitationRequest.isDefined)(true).asJson,
         // v2.6.0 upstream-sync session options.
         "capi" -> capiOptions(config.autoTier, config.enableWebSocketResponses, config.capi).asJson,
         "askUserVariant" -> config.askUserVariant.asJson,
@@ -446,7 +528,7 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
         "hasMemoryStore" -> Option.when(config.memory.exists(_.storeMemory.isDefined))(true).asJson,
         "requestShellAuthentication" -> Option.when(config.onShellAuthenticationRequest.isDefined)(true).asJson,
         "permissionMode" -> config.permissionMode.asJson,
-      ).dropNullValues
+      ).dropNullValues.deepMerge(extensionOptions(config.extensionSources, config.extensionPaths))
       // An explicit null clears the default provider; dropNullValues above would otherwise remove it.
       val flat =
         if config.clearDefaultProvider && config.defaultProvider.isEmpty then
@@ -454,24 +536,22 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
         else params
 
       val payload = applyModeDefaults(groupSessionParams(injectTraceContext(flat), resume = true))
-      client.sendRequest("session.resume", payload).map { result =>
-        val resumedId = result.hcursor.get[String]("sessionId").getOrElse(sessionId)
-        val workspacePath = result.hcursor.get[String]("workspacePath").toOption
-        val session = new CopilotSession(resumedId, client, workspacePath)
-        session.registerTools(config.tools)
-        config.onPermissionRequest.foreach(session.registerPermissionHandler)
-        config.onUserInputRequest.foreach(session.registerUserInputHandler)
-        config.hooks.foreach(session.registerHooks)
-        config.onExitPlanMode.foreach(session.registerExitPlanModeHandler)
-        config.onShellAuthenticationRequest.foreach(session.registerShellAuthenticationHandler)
-        config.memory.flatMap(_.storeMemory).foreach(session.registerMemoryStore)
-        commitGitHubTokenProvider(session, registrationId)
-        sessions.put(resumedId, session)
-        session
-      }.recoverWith { case ex =>
-        registrationId.foreach(id => gitHubTokenProviders.remove(id))
-        Future.failed(ex)
-      }
+      val session = new CopilotSession(sessionId, client)
+      session.registerTools(config.tools)
+      session.registerCommands(config.commands)
+      config.onPermissionRequest.foreach(session.registerPermissionHandler)
+      config.onUserInputRequest.foreach(session.registerUserInputHandler)
+      config.onElicitationRequest.foreach(session.registerElicitationHandler)
+      config.hooks.foreach(session.registerHooks)
+      config.onExitPlanMode.foreach(session.registerExitPlanModeHandler)
+      config.onShellAuthenticationRequest.foreach(session.registerShellAuthenticationHandler)
+      config.memory.flatMap(_.storeMemory).foreach(session.registerMemoryStore)
+      config.onMcpAuthRequest.foreach(session.registerMcpAuthHandler)
+      config.hostPolicyPreCheck.foreach(options => session.registerHostPolicyPreCheck(options.onRequest))
+      openSession(
+        client, session, "session.resume", payload, registrationId,
+        config.hostPolicyPreCheck, mcpAuth = config.onMcpAuthRequest.isDefined
+      )
     }
 
   /**
@@ -549,7 +629,7 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
       client.sendRequest("session.delete", Json.obj("sessionId" -> sessionId.asJson)).flatMap { result =>
         val success = result.hcursor.get[Boolean]("success").getOrElse(false)
         if success then
-          sessions.remove(sessionId)
+          Option(sessions.remove(sessionId)).foreach(_.markDisconnected())
           Future.successful(())
         else
           val error = result.hcursor.get[String]("error").getOrElse("Unknown error")
@@ -594,6 +674,38 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
   def clearManagedSettingsCache(): Future[Unit] =
     ensureConnected().flatMap { client =>
       client.sendRequest("managedSettings.clearCache", Json.obj()).map(_ => ())
+    }
+
+  /**
+   * Lists the runtime command catalog (`commands.list`, experimental): built-in, skill-backed and
+   * client-owned slash commands, without a session. Unrelated to a session's own command list.
+   *
+   * @param includeUnavailable Include commands unavailable before session creation (runtime default false)
+   * @param forgeAgentEnabled  Show Forge chronicle choices; affects metadata only
+   */
+  def listRuntimeCommands(
+    includeUnavailable: Option[Boolean] = None,
+    forgeAgentEnabled: Option[Boolean] = None
+  ): Future[List[SlashCommandInfo]] =
+    ensureConnected().flatMap { client =>
+      client.sendRequest("commands.list", Json.obj(
+        "includeUnavailable" -> includeUnavailable.asJson,
+        "forgeAgentEnabled" -> forgeAgentEnabled.asJson
+      ).dropNullValues).flatMap { result =>
+        result.hcursor.getOrElse[List[SlashCommandInfo]]("commands")(Nil) match
+          case Right(commands) => Future.successful(commands)
+          case Left(err) => Future.failed(new RuntimeException(s"Failed to decode commands: $err"))
+      }
+    }
+
+  /**
+   * Returns the runtime-owned instructions for an agent that consolidates a session context board
+   * (`contextBoard.getConsolidationPrompt`, experimental).
+   */
+  def getContextBoardConsolidationPrompt(): Future[String] =
+    ensureConnected().flatMap { client =>
+      client.sendRequest("contextBoard.getConsolidationPrompt", Json.obj())
+        .map(_.hcursor.get[String]("prompt").getOrElse(""))
     }
 
   /**
@@ -765,6 +877,10 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
     }
     if !resolvedUseLoggedInUser then
       args += "--no-auto-login"
+    options.sessionIdleTimeoutSeconds.filter(_ > 0).foreach { seconds =>
+      args += "--session-idle-timeout"
+      args += seconds.toString
+    }
 
     // A .js entry point (for example the CLI's npm-loader.js) runs with node; other paths run directly.
     val command = if resolvedCliPath.endsWith(".js") then Seq("node", resolvedCliPath) else Seq(resolvedCliPath)
@@ -873,17 +989,17 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
     // session.lifecycle notification
     client.onNotification("session.lifecycle", handleSessionLifecycle)
 
-    // tool.call request (server asks client to execute a tool)
-    client.onRequest("tool.call", handleToolCall)
-
-    // permission.request (server asks client for permission)
-    client.onRequest("permission.request", handlePermissionRequest)
+    // Custom tools, permission prompts, elicitation, slash commands, and MCP OAuth arrive as
+    // session events and are answered with session RPCs (see CopilotSession).
 
     // userInput.request (server asks client for user input)
     client.onRequest("userInput.request", handleUserInputRequest)
 
     // hooks.invoke (server asks client to run a hook)
     client.onRequest("hooks.invoke", handleHooksInvoke)
+
+    // hostPolicy.preCheck (server asks a session's host policy callback, experimental)
+    client.onRequest("hostPolicy.preCheck", handleHostPolicyPreCheck)
 
     // exitPlanMode.request (server asks client to approve exiting plan mode)
     client.onRequest("exitPlanMode.request", handleExitPlanModeRequest)
@@ -937,68 +1053,11 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
       }
     }
 
-  private def handleToolCall(params: Json): Future[Json] =
-    val cursor = params.hcursor
-    val sessionId = cursor.get[String]("sessionId").getOrElse(
-      throw new RuntimeException("Invalid tool call: missing sessionId")
-    )
-    val toolCallId = cursor.get[String]("toolCallId").getOrElse(
-      throw new RuntimeException("Invalid tool call: missing toolCallId")
-    )
-    val toolName = cursor.get[String]("toolName").getOrElse(
-      throw new RuntimeException("Invalid tool call: missing toolName")
-    )
-    val arguments = cursor.get[Json]("arguments").getOrElse(Json.obj())
-
-    val session = Option(sessions.get(sessionId)).getOrElse(
-      throw new RuntimeException(s"Unknown session $sessionId")
-    )
-
-    val handler = session.getToolHandler(toolName)
-    handler match
-      case None =>
-        val errorResult = ToolResultObject(
-          textResultForLlm = s"Tool '$toolName' is not supported by this client instance.",
-          resultType = ToolResultType.Failure,
-          error = Some(s"tool '$toolName' not supported"),
-          toolTelemetry = Some(Map.empty)
-        )
-        Future.successful(Json.obj("result" -> errorResult.asJson))
-
-      case Some(h) =>
-        val invocation = ToolInvocation(sessionId, toolCallId, toolName, arguments)
-        h(arguments, invocation)
-          .map { result =>
-            Json.obj("result" -> result.asJson)
-          }
-          .recover { case ex: Exception =>
-            val errorResult = ToolResultObject(
-              textResultForLlm = "Invoking this tool produced an error. Detailed information is not available.",
-              resultType = ToolResultType.Failure,
-              error = Some(ex.getMessage),
-              toolTelemetry = Some(Map.empty)
-            )
-            Json.obj("result" -> errorResult.asJson)
-          }
-
-  private def handlePermissionRequest(params: Json): Future[Json] =
-    val cursor = params.hcursor
-    val sessionId = cursor.get[String]("sessionId").getOrElse(
-      throw new RuntimeException("Invalid permission request: missing sessionId")
-    )
-    val requestJson = cursor.get[Json]("permissionRequest").getOrElse(Json.obj())
-
-    val session = Option(sessions.get(sessionId)).getOrElse(
-      throw new RuntimeException(s"Session not found: $sessionId")
-    )
-
-    session.handlePermissionRequest(requestJson).map { result =>
-      Json.obj("result" -> result.asJson)
-    }.recover { case _ =>
-      Json.obj("result" -> Json.obj(
-        "kind" -> "denied-no-approval-rule-and-could-not-request-from-user".asJson
-      ))
-    }
+  /** Answers `hostPolicy.preCheck` with the owning session's callback (-32600 when there is none). */
+  private def handleHostPolicyPreCheck(params: Json): Future[Json] =
+    params.hcursor.get[String]("sessionId").toOption.flatMap(id => Option(sessions.get(id))) match
+      case Some(session) => session.handleHostPolicyPreCheck(params)
+      case None => Future.failed(hostPolicyPreCheckUnavailable())
 
   private def handleUserInputRequest(params: Json): Future[Json] =
     val cursor = params.hcursor
@@ -1034,7 +1093,8 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
     )
 
     session.handleHooksInvoke(hookType, input).map { output =>
-      Json.obj("output" -> output.getOrElse(Json.Null))
+      // Like the Node client, omit `output` (and its unset fields) when the hook returns nothing.
+      Json.obj("output" -> output.map(_.dropNullValues).getOrElse(Json.Null)).dropNullValues
     }
 
   private def handleExitPlanModeRequest(params: Json): Future[Json] =
@@ -1142,7 +1202,7 @@ class CopilotClient(options: CopilotClientOptions = CopilotClientOptions())(usin
       try
         concurrent.Await.result(
           client.sendRequest("connect", Json.obj("clientInfo" -> wire)),
-          scala.concurrent.duration.Duration(10, "s")
+          StartupTimeout
         )
       catch
         case ex: JsonRpcException if isMethodNotFound(ex, "connect") => () // older CLI
