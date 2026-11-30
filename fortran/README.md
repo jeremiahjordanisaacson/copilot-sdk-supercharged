@@ -4,10 +4,13 @@ Fortran SDK for the GitHub Copilot CLI. Communicates with the Copilot CLI server
 
 ## Requirements
 
-- Fortran 2008 compatible compiler (GFortran 8+, Intel Fortran 2019+, NAG 7+)
+- Fortran 2008 compatible compiler (GFortran 8+, Intel Fortran 2019+, NAG 7+) and a C compiler
+  (gcc, clang, or MSVC) for `src/copilot_spawn.c`, which spawns the CLI with pipes; fpm and CMake
+  compile it automatically
 - CMake 3.16+ or [Fortran Package Manager (fpm)](https://fpm.fortran-lang.org/)
 - [json-fortran](https://github.com/jacobwilliams/json-fortran) (fetched automatically by fpm)
-- [GitHub Copilot CLI](https://github.com/github/copilot) installed and available on PATH (or specify path via `cli_path`)
+- [GitHub Copilot CLI](https://github.com/github/copilot) 1.0.113 or newer, available on PATH (or
+  set `cli_path` or the `COPILOT_CLI_PATH` environment variable)
 
 ## Installation
 
@@ -75,6 +78,179 @@ program hello_copilot
   call copilot_stop(client)
 end program
 ```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.5 on SDK protocol 4. This release also makes
+the SDK talk to a real Copilot CLI: `client%start()` spawns the CLI with stdin and stdout pipes
+(`options%cli_path`, else `COPILOT_CLI_PATH`, else `copilot` on PATH, in `options%cwd`, inheriting
+the program's environment), and every request waits for the response with its own id.
+
+### Tools, permissions, elicitation, and commands arrive as session events
+
+The protocol 4 CLI never sends `tool.call` or `permission.request` requests. Custom tool calls,
+permission prompts, elicitation, and slash commands arrive as broadcast session events, which the
+session answers with session RPCs while `send_and_wait` (or another call) waits for messages:
+
+| Session event | Handler | Answer |
+|---|---|---|
+| `external_tool.requested` | the tool's callback in `config%tools` | `session.tools.handlePendingToolCall` |
+| `permission.requested` | `config%on_permission_request` | `session.permissions.handlePendingPermissionRequest` |
+| `elicitation.requested` | `config%on_elicitation_request` | `session.ui.handlePendingElicitation` |
+| `command.execute` | `config%commands(i)%handler` | `session.commands.handlePendingCommand` |
+| `mcp.oauth_required` | `config%on_mcp_auth_request` | `session.mcp.oauth.handlePendingRequest` |
+
+Tool definitions are sent with `hasHandler: true`. A request for a tool this session does not
+own, with `hasHandler: false`, or already running is ignored (another connection may own it).
+A `{"success": false}` answer result (another client answered first) is not an error. Register a
+permission handler for custom tools: it sends `permissions.request: true`, and without it the
+runtime denies custom tools.
+
+```fortran
+function decide(request) result(answer)
+  type(permission_request), intent(in) :: request
+  type(permission_result) :: answer
+  if (request%kind == 'custom-tool' .or. request%kind == 'read') then
+    answer%kind = PERMISSION_KIND_APPROVE_ONCE
+  else
+    answer%kind = PERMISSION_KIND_REJECT
+    answer%feedback = 'Only reads are allowed'
+  end if
+end function decide
+
+config%on_permission_request => decide
+```
+
+`permission_request` carries `kind`, `request_id`, `tool_call_id`, `tool_name`, `request_json`
+(the whole `permissionRequest` object) and the optional event fields. Decisions are the protocol 4
+kinds `PERMISSION_KIND_APPROVE_ONCE`, `PERMISSION_KIND_APPROVE_FOR_SESSION`,
+`PERMISSION_KIND_APPROVE_FOR_LOCATION`, `PERMISSION_KIND_REJECT` (optional `feedback`),
+`PERMISSION_KIND_USER_NOT_AVAILABLE`, and `PERMISSION_KIND_NO_RESULT` (leave it unanswered).
+`result_json` sends a complete result object, for example an approve-for-location with its
+`approval` and `locationKey`. The legacy `granted` flag still works as an alias: `.true.` is sent
+as `approve-once`, `.false.` as `reject` (with `reason` as the feedback); legacy kind strings such
+as `approved` and `denied-interactively-by-user` are mapped the same way, and an unknown kind is
+sent as `user-not-available`.
+
+Elicitation handlers answer with `ELICITATION_ACTION_ACCEPT` (and `content_json`),
+`ELICITATION_ACTION_DECLINE` or `ELICITATION_ACTION_CANCEL`; setting one sends
+`interaction.requestElicitation`. Commands with a handler are declared as `interaction.commands`
+and receive a `command_context` (`command`, `command_name`, `args`); return a `command_result`
+with `error` set to fail the command. An unknown command is answered `Unknown command: <name>`.
+
+### Tool progress (experimental)
+
+A tool callback can report progress through its invocation. The runtime emits a
+`tool.execution_progress` session event (`EVENT_TOOL_EXECUTION_PROGRESS`) with the call's
+`toolCallId` and the message in `data.progressMessage`:
+
+```fortran
+function encrypt(args, invocation) result(res)
+  character(len=*), intent(in) :: args
+  type(tool_invocation), intent(in) :: invocation
+  type(tool_result) :: res
+  call invocation%report_progress('encrypting')      ! session.tools.reportProgress
+  res = tool_success('HELLO')
+end function encrypt
+```
+
+`report_progress` is best-effort: failures (including Copilot CLI 1.0.113, which lacks
+`session.tools.reportProgress`) are ignored and never fail the tool call, and calls after the
+callback returned, or after the client disconnected, do nothing. The invocation also carries
+`tool_call_id`, `tool_name`, `request_id`, `session_id`, and `arguments_json`.
+
+### MCP tool deferral
+
+`mcp_server_config%defer_tools` sets an MCP server's `deferTools`: `TOOL_DEFER_NEVER` keeps the
+server's tools in the model's initial tool list even when tool search is enabled, `TOOL_DEFER_AUTO`
+lets the runtime defer them behind tool search, and leaving it unallocated uses the runtime
+default. `mcp_servers_json` builds `config%mcp_servers_json` from local and remote servers:
+
+```fortran
+type(mcp_server_config) :: servers(2)
+servers(1)%name = 'files'
+servers(1)%command = 'mcp-files'
+servers(1)%args = [character(len=8) :: '--stdio']
+servers(1)%defer_tools = TOOL_DEFER_NEVER
+servers(2)%name = 'issues'
+servers(2)%server_type = 'http'
+servers(2)%url = 'https://mcp.example.com'
+servers(2)%defer_tools = TOOL_DEFER_AUTO
+config%mcp_servers_json = mcp_servers_json(servers)
+```
+
+### Extension discovery sources and host extension paths
+
+```fortran
+allocate(config%extension_sources)
+config%extension_sources%plugins = .false.          ! exclude plugin extension processes
+config%extension_paths = [character(len=24) :: 'extensions/extension.mjs']
+```
+
+`extension_sources` (root key `extensionSources`) selects extension discovery sources (`user`,
+`project`, `plugins`; only the members you set are sent). `extension_paths` (root key
+`extensionPaths`) supplies standalone `extension.mjs`, `extension.cjs` or `extension.js` modules
+trusted by the host; it is sent whenever allocated, so an allocated empty list
+(`[character(len=1) :: ]`) on resume removes previously supplied entries. Neither enables
+extensions nor grants trust, relative paths resolve against the session working directory
+(`config%working_directory`), warm resumes cannot change source overrides, and both need a
+runtime that supports them.
+
+### Host policy pre-check (experimental)
+
+```fortran
+function pre_check(request) result(answer)
+  type(host_policy_pre_check_request), intent(in) :: request
+  type(host_policy_pre_check_result) :: answer
+  answer%decision = HOST_POLICY_DECISION_DEFER
+  if (index(request%permission_request_json, '"kind":"read"') > 0) answer%decision = HOST_POLICY_DECISION_APPROVE
+end function pre_check
+
+allocate(config%host_policy_pre_check)
+config%host_policy_pre_check%policy_revision = 3
+config%host_policy_pre_check%on_request => pre_check
+```
+
+The option is never sent in the create or resume payload. After `session.create` or
+`session.resume` the SDK calls `session.permissions.getCapabilities` and, only when the runtime
+reports `hostPolicyPreCheck: true`, `session.permissions.configure` with
+`{"hostPolicyPreCheck":{"enabled":true,"policyRevision":3}}`. The runtime then sends
+`hostPolicy.preCheck` requests, answered with `{decision, policyRevision}` (a negative
+`policy_revision` in the answer uses the request's). The callback must decide without prompting
+or side effects: `approve` lets the request proceed, `defer` hands it to the normal Assisted
+Permissions flow. Re-supply the option on resume; unsupported and remote runtimes ignore it. A
+request for a session without a pre-check gets JSON-RPC error -32600
+`Host policy pre-check owner is unavailable`. The two session RPCs are also available directly:
+`session%get_permission_capabilities(capabilities, iostat)` (`session.permissions.getCapabilities`)
+and `session%configure_permissions(params_json, iostat[, success])` (`session.permissions.configure`).
+
+### Runtime command catalog (experimental)
+
+```fortran
+call client%list_commands(commands_json, ios, include_unavailable=.true.)   ! commands.list
+```
+
+`commands_json` is `{"commands":[...]}` with each command's `name`, `description`, `kind`,
+`allowDuringAgentExecution` and optional `displayName`, `source`, `aliases`, `input`,
+`experimental` and `schedulable`. `include_unavailable` also lists commands that are not
+available before a session exists; `forge_agent_enabled` is optional too. Each parameter is
+sent only when present. This is the server-scoped catalog, not a session's commands.
+
+### Context board consolidation prompt (experimental)
+
+```fortran
+call client%get_context_board_consolidation_prompt(prompt, ios)   ! contextBoard.getConsolidationPrompt
+```
+
+Returns the runtime-owned instructions for an agent that consolidates a session context board.
+
+### Event `occurredAt`
+
+`session_event%occurred_at` is the event's `occurredAt` (ISO 8601) when the runtime sends it. For
+a copy recorded later, such as a sub-agent event forwarded to its parent, `timestamp` is when the
+copy was recorded and `occurred_at` when the event originally happened. Events passed to `on()`
+handlers now also carry `id`, `timestamp`, `parent_id`, `agent_id`, and `ephemeral`;
+`parse_session_event` parses a notification yourself.
 
 ## What's New in v3.1.0
 
@@ -355,9 +531,13 @@ handler_id = session%on(EVENT_TOOL_SHELL_OUTPUT, on_event)
 
 While `send_and_wait` waits, the session answers `gitHubToken.getToken`, `hooks.invoke`
 (`subagentStart`, `subagentStop`), `shellAuthentication.request`, `shellAuthentication.cancel`,
-`memoryStore.store`, and `network.resolveProxy` / `network.authenticateNegotiate` /
-`network.authenticateBasic` with the callbacks above. Hosts that read messages themselves pass
-each request to the client, which routes it to the owning session:
+`memoryStore.store`, `userInput.request`, `exitPlanMode.request`, `hostPolicy.preCheck`, and
+`network.resolveProxy` / `network.authenticateNegotiate` / `network.authenticateBasic` with the
+callbacks above, and handles the protocol 4 session events (see "Tool Progress, MCP Tool Deferral,
+and Extension Sources"). Requests that arrive while the client waits for another response (for
+example during `session.create`) are routed to the owning session, and session events are queued
+for its next `send_and_wait`. Hosts that read messages themselves pass each request to the client,
+which routes it to the owning session, and each session event to `session%process_event_message`:
 
 ```fortran
 call copilot_handle_server_request(client, message, handled, ios)
@@ -368,16 +548,17 @@ call copilot_handle_server_request(client, message, handled, ios)
 - The runtime-supervised AHP host (`startAhpHost`, the `ahp.*` / `host.*` RPC families) is not
   implemented: it is an experimental upstream surface that depends on the runtime's in-process
   hosting library.
-- In-process native runtime hosting is not the default connection: the SDK keeps using the
-  Copilot CLI (`cli_path`, or an external server through `cli_url`).
-- Fortran transport: the client does not spawn the CLI process yet (it uses stdin/stdout units 5
-  and 6 as placeholders) and reads each response as the next message, without request id
-  correlation. Server-to-client requests are answered inside `send_and_wait`, or when the host
-  passes them to `copilot_handle_server_request`.
-- Callbacks run synchronously, so `shellAuthentication.cancel` can only decline a request that has
-  not been read yet.
+- In-process native runtime hosting is not the default connection: the SDK spawns the Copilot CLI
+  over stdio (`cli_path` or `COPILOT_CLI_PATH`). Connecting to an external server (`cli_url`) is not
+  supported; `client%start()` reports it in `client%last_error`.
+- Callbacks run synchronously in the calling program while the SDK waits for messages, so
+  `shellAuthentication.cancel` can only decline a request that has not been read yet, and events
+  of a session are handled while that session (or the client) is waiting. While one session
+  waits, server requests for another session are answered with a method-not-found error.
 - Callbacks returning `character(len=:), allocatable` text (network callbacks) must always
-  assign a value; return `''` for "no answer".
+  assign a value; return `''` for "no answer". New handler interfaces return derived types
+  instead: with gfortran 13, an associated procedure pointer whose interface returns an
+  allocatable string can corrupt the heap when the object holding it is deallocated or copied.
 
 ## Architecture
 
@@ -385,12 +566,13 @@ The SDK mirrors the architecture of all other SDKs in this repository:
 
 ```
 copilot_client_module
-  |-- Spawns CLI process (copilot --headless --no-auto-update --stdio)
-  |-- copilot_jsonrpc (Content-Length framed JSON-RPC 2.0 over pipes)
+  |-- Spawns the CLI process (copilot --headless --no-auto-update --stdio) through
+  |   copilot_process (src/copilot_spawn.c: fork/exec or CreateProcessW with pipes)
+  |-- copilot_jsonrpc (Content-Length framed JSON-RPC 2.0 over the CLI's pipes)
   |     |-- read_message / send_request / send_notification
-  |     |-- Message builders and parsers
+  |     |-- Message builders and parsers, session event queue
   |-- copilot_session_module
-  |     |-- Event handlers (wildcard and typed)
+  |     |-- Event handlers (wildcard and typed), protocol 4 event dispatch
   |     |-- send / send_and_wait / abort / destroy
   |-- copilot_types (derived types for all data structures)
   |-- copilot_tools (tool definition helpers)
@@ -439,25 +621,36 @@ Content-Length: <byte-count>\r\n
 | `permissions.extensionApprovals.grant` | Persist a pending plugin extension approval (`extension_approvals_grant`, CLI 1.0.116+) |
 | `permissions.extensionApprovals.list` | List plugin extension approvals (`extension_approvals_list`, CLI 1.0.116+) |
 | `permissions.extensionApprovals.revoke` | Revoke a plugin extension approval (`extension_approvals_revoke`, CLI 1.0.116+) |
+| `commands.list` | Runtime slash-command catalog (`list_commands`, experimental) |
+| `contextBoard.getConsolidationPrompt` | Context board consolidation prompt (experimental) |
+| `session.permissions.getCapabilities` | Permission capabilities (`get_permission_capabilities`) |
+| `session.permissions.configure` | Patch the permission policy (`configure_permissions`) |
+| `session.tools.handlePendingToolCall` | Answer an `external_tool.requested` event |
+| `session.tools.reportProgress` | Tool progress (`invocation%report_progress`, experimental) |
+| `session.permissions.handlePendingPermissionRequest` | Answer a `permission.requested` event |
+| `session.ui.handlePendingElicitation` | Answer an `elicitation.requested` event |
+| `session.commands.handlePendingCommand` | Answer a `command.execute` event |
+| `session.mcp.oauth.handlePendingRequest` | Answer an `mcp.oauth_required` event |
+| `session.eventLog.registerInterest` | Receive `mcp.oauth_required` (sent when an MCP auth handler is set) |
 
 **Server to Client (notifications):**
 
 | Method | Description |
 |---|---|
-| `session.event` | Session events (assistant.message, session.idle, tool.shell_output) |
+| `session.event` | Session events (assistant.message, session.idle, tool.shell_output, and the protocol 4 request events `external_tool.requested`, `permission.requested`, `elicitation.requested`, `command.execute`, `mcp.oauth_required`) |
 | `session.lifecycle` | Session lifecycle events |
 
 **Server to Client (requests):**
 
 | Method | Description |
 |---|---|
-| `tool.call` | Execute a registered tool |
-| `permission.request` | Request permission for an operation |
 | `gitHubToken.getToken` | Ask the session's GitHub token provider for a token |
 | `hooks.invoke` | Run a hook handler (`subagentStart`, `subagentStop`) |
 | `shellAuthentication.request` / `.cancel` | Answer or cancel a shell authentication prompt |
 | `memoryStore.store` | Store a fact with the memory store callback |
 | `userInput.request` | Answer an ask_user question with `on_user_input_request` (optional image attachments) |
+| `exitPlanMode.request` | Answer with the handler from `register_exit_plan_mode` (approves without one) |
+| `hostPolicy.preCheck` | Host policy pre-check (`config%host_policy_pre_check`, experimental) |
 | `network.resolveProxy` / `.authenticateNegotiate` / `.authenticateBasic` | Network callbacks |
 
 ## API Reference
@@ -466,10 +659,9 @@ Content-Length: <byte-count>\r\n
 
 ```fortran
 type(copilot_client_options) :: opts
-opts%cli_path   = '/usr/local/bin/copilot'  ! Override CLI binary path
-opts%cli_url    = 'http://localhost:3000'    ! Connect to external server
+opts%cli_path   = '/usr/local/bin/copilot'  ! Override CLI binary path (default: COPILOT_CLI_PATH, then copilot)
 opts%log_level  = 'debug'                   ! Logging verbosity
-opts%cwd        = '/my/project'             ! Working directory
+opts%cwd        = '/my/project'             ! Working directory of the CLI process
 opts%auto_start = .true.                    ! Auto-start CLI on create
 ```
 
@@ -512,6 +704,8 @@ call copilot_stop(client)
 | `extension_approvals_grant(session_id, request_id, outcome, iostat)` | Persist a pending extension approval |
 | `extension_approvals_list(outcome, iostat[, session_id])` | List plugin extension approvals |
 | `extension_approvals_revoke(name, key, outcome, iostat[, session_id])` | Revoke a plugin extension approval |
+| `list_commands(commands_json, iostat[, include_unavailable, forge_agent_enabled])` | Runtime command catalog (`commands.list`, experimental) |
+| `get_context_board_consolidation_prompt(prompt, iostat)` | Context board consolidation prompt (experimental) |
 | `handle_server_request(message, handled, iostat)` | Answer a server-to-client request |
 
 ### copilot_session_type
@@ -547,14 +741,17 @@ call session%destroy(ios)
 | Procedure | Description |
 |---|---|
 | `send(opts, iostat)` | Send a message (fire-and-forget) |
-| `send_and_wait(opts, result, timeout_ms)` | Send and block until idle |
+| `send_and_wait(opts, result, timeout_ms)` | Send and block until idle (timeout_ms is wall clock; none waits until idle) |
 | `abort(iostat)` | Abort current processing |
 | `disconnect(iostat)` | Disconnect (detach) the session |
 | `detach(iostat)` | Detach the session (`session.detach`) |
 | `destroy(iostat)` | Destroy the session on the server |
 | `switch_auto_tier(tier, iostat)` | Request an Auto routing tier |
 | `set_permission_mode(mode, outcome, iostat)` | Set the permission mode |
+| `get_permission_capabilities(capabilities, iostat)` | Permission capabilities (`session.permissions.getCapabilities`) |
+| `configure_permissions(params_json, iostat[, success])` | Patch the permission policy (`session.permissions.configure`) |
 | `recheck_policy_helper(snapshot_json, iostat[, failure, has_failure])` | Re-run the Policy Helper |
+| `process_event_message(message, event)` | Handle one `session.event` notification (dispatch and handlers) |
 | `on(event_type, callback)` | Subscribe to events (returns ID) |
 | `off(handler_id)` | Unsubscribe from events |
 
@@ -586,34 +783,49 @@ function get_temp_callback(args, invocation) result(res)
   type(tool_invocation), intent(in) :: invocation
   type(tool_result) :: res
 
-  ! Parse args, look up temperature...
+  ! Parse args (the JSON arguments), look up temperature...
+  call invocation%report_progress('looking up the temperature')   ! optional, best-effort
   res = tool_success('22.5')
 end function
 ```
+
+The runtime calls the tool through an `external_tool.requested` session event; the SDK runs the
+callback and answers with `session.tools.handlePendingToolCall` (`result` for `tool_success`,
+`error` for `tool_failure`). Register a permission handler too (`config%on_permission_request`):
+the runtime asks for permission before it runs a custom tool.
 
 Helper functions:
 
 | Function | Description |
 |---|---|
 | `tool_success(content)` | Create a successful tool result |
-| `tool_failure(error_text)` | Create a failed tool result |
+| `tool_failure(error_text)` | Create a failed tool result (answered as an error) |
 
 ### Permissions
 
-Handle permission requests from the assistant:
+Handle permission requests from the assistant (`permission.requested` session events):
 
 ```fortran
-type(permission_request) :: req
-type(permission_result)  :: pres
+function my_permission_handler(req) result(pres)
+  type(permission_request), intent(in) :: req
+  type(permission_result) :: pres
 
-! In your permission handler callback:
-if (req%kind == 'read') then
-  pres%granted = .true.
-else
-  pres%granted = .false.
-  pres%reason  = 'Write operations are not allowed'
-end if
+  if (req%kind == 'read' .or. req%kind == 'custom-tool') then
+    pres%kind = PERMISSION_KIND_APPROVE_ONCE
+  else
+    pres%kind = PERMISSION_KIND_REJECT
+    pres%feedback = 'Write operations are not allowed'
+  end if
+end function
+
+config%on_permission_request => my_permission_handler
 ```
+
+Decision kinds: `PERMISSION_KIND_APPROVE_ONCE`, `PERMISSION_KIND_APPROVE_FOR_SESSION`,
+`PERMISSION_KIND_APPROVE_FOR_LOCATION`, `PERMISSION_KIND_REJECT`,
+`PERMISSION_KIND_USER_NOT_AVAILABLE`, and `PERMISSION_KIND_NO_RESULT` (do not answer). The legacy
+fields stay supported as aliases: `pres%granted = .true.` is sent as `approve-once` and
+`pres%granted = .false.` as `reject` with `pres%reason` as its feedback.
 
 ### Session Filesystem (SessionFs)
 
@@ -648,6 +860,11 @@ The SDK emits standard session events:
 | `session.error` | An error occurred |
 | `session.compaction_start` | Context compaction started |
 | `session.compaction_complete` | Context compaction finished |
+| `tool.execution_progress` | Tool progress (`EVENT_TOOL_EXECUTION_PROGRESS`; data `toolCallId`, `progressMessage`) |
+
+Each `session_event` carries `event_type`, `id`, `timestamp`, `occurred_at` (when the runtime sends
+`occurredAt`), `parent_id`, `agent_id`, `ephemeral`, `session_id`, and `data_json` (the whole
+notification).
 
 ## Recent Features (v2.4–v2.5)
 
@@ -719,7 +936,8 @@ call client%create_session(config, session, ios)
 | Module | File | Purpose |
 |---|---|---|
 | `copilot_client_module` | `src/copilot_client.f90` | Main client, process management |
-| `copilot_jsonrpc` | `src/copilot_jsonrpc.f90` | JSON-RPC 2.0 transport |
+| `copilot_process` | `src/copilot_process.f90`, `src/copilot_spawn.c` | CLI process with stdin/stdout pipes |
+| `copilot_jsonrpc` | `src/copilot_jsonrpc.f90` | JSON-RPC 2.0 transport (process, units, or in-memory for tests) |
 | `copilot_session_module` | `src/copilot_session.f90` | Session management |
 | `copilot_session_wire` | `src/copilot_session_wire.f90` | Flat to grouped v4 session payload translation |
 | `copilot_json` | `src/copilot_json.f90` | JSON escaping and object member helpers |

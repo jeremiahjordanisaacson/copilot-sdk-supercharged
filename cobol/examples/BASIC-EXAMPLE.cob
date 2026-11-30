@@ -1,8 +1,10 @@
       *================================================================*
       * BASIC-EXAMPLE.cob                                              *
       * Demonstrates basic usage of the Copilot SDK for COBOL.         *
-      * Creates a client, opens a session, sends a message, and        *
-      * prints the response.                                           *
+      * Creates a client, opens a session, sends messages, and        *
+      * prints the responses. Build it with the SDK:                   *
+      *   cobc -x -I src -o basic-example examples/BASIC-EXAMPLE.cob   *
+      *        src/COPILOT-CLIENT.cob src/copilot_pipe.c               *
       *================================================================*
        IDENTIFICATION DIVISION.
        PROGRAM-ID. BASIC-EXAMPLE.
@@ -17,6 +19,8 @@
 
        COPY "COPILOT-TYPES.cpy".
        COPY "COPILOT-VERSION.cpy".
+      *    Session engine (options, state and work fields)
+       COPY "COPILOT-SESSION-WS.cpy".
 
        01  WS-USER-INPUT            PIC X(256)  VALUE SPACES.
        01  WS-CONTINUE              PIC 9       VALUE 1.
@@ -33,7 +37,7 @@
 
            IF WS-RETURN-CODE NOT = 0
                DISPLAY "ERROR: Failed to initialize client"
-               DISPLAY "       " WS-LAST-ERROR
+               DISPLAY "       " FUNCTION TRIM(WS-LAST-ERROR)
                STOP RUN
            END-IF
 
@@ -41,7 +45,7 @@
 
            IF WS-RETURN-CODE NOT = 0
                DISPLAY "ERROR: Failed to create session"
-               DISPLAY "       " WS-LAST-ERROR
+               DISPLAY "       " FUNCTION TRIM(WS-LAST-ERROR)
                PERFORM SHUTDOWN-CLIENT
                STOP RUN
            END-IF
@@ -59,7 +63,8 @@
            .
 
       *----------------------------------------------------------------*
-      * INITIALIZE-COPILOT: Set up the client with default options.    *
+      * INITIALIZE-COPILOT: Start the CLI (COPILOT_CLI_PATH or         *
+      * "copilot" on the PATH) and run the protocol 4 handshake.       *
       *----------------------------------------------------------------*
        INITIALIZE-COPILOT.
            MOVE SPACES TO WS-CLI-PATH
@@ -68,6 +73,8 @@
 
            CALL "COPILOT-CLIENT-INIT"
                USING WS-CLIENT-OPTIONS WS-RETURN-CODE
+      *    The client state carries the error text (WS-LAST-ERROR).
+           CALL "COPILOT-CLIENT-STATUS" USING WS-CLIENT-STATE
            .
 
       *----------------------------------------------------------------*
@@ -80,8 +87,7 @@
                TO WS-SESS-SYS-PROMPT
            MOVE 0 TO WS-SESS-STREAMING
 
-           CALL "COPILOT-SESSION" USING WS-SESSION-CONFIG
-               WS-SESSION-STATE WS-RETURN-CODE
+           PERFORM CREATE-SESSION THRU CREATE-SESSION-EXIT
            .
 
       *----------------------------------------------------------------*
@@ -90,9 +96,10 @@
        CONVERSATION-LOOP.
            DISPLAY " "
            DISPLAY "You> " WITH NO ADVANCING
-           ACCEPT WS-USER-INPUT FROM STANDARD-INPUT
+           MOVE SPACES TO WS-USER-INPUT
+           ACCEPT WS-USER-INPUT
 
-           IF WS-USER-INPUT = "quit" OR "exit" OR "q"
+           IF WS-USER-INPUT = "quit" OR "exit" OR "q" OR SPACES
                SET USER-QUIT TO TRUE
                EXIT PARAGRAPH
            END-IF
@@ -101,10 +108,10 @@
            MOVE FUNCTION LENGTH(
                FUNCTION TRIM(WS-USER-INPUT TRAILING))
                TO WS-SEND-MSG-LEN
-           MOVE 30000 TO WS-SEND-TIMEOUT-MS
+      *    Wait at most two minutes for the turn to end (session.idle)
+           MOVE 120000 TO WS-SEND-TIMEOUT-MS
 
-           CALL "COPILOT-SESSION" USING WS-SEND-OPTIONS
-               WS-SEND-RESULT WS-RETURN-CODE
+           PERFORM SEND-MESSAGE THRU SEND-MESSAGE-EXIT
 
            EVALUATE TRUE
                WHEN RESULT-HAS-ERROR
@@ -120,11 +127,10 @@
            .
 
       *----------------------------------------------------------------*
-      * CLEANUP: Destroy session and stop the client.                  *
+      * CLEANUP: Detach from the session and stop the client.          *
       *----------------------------------------------------------------*
        CLEANUP.
-           CALL "COPILOT-SESSION" USING WS-SESSION-STATE
-               WS-RETURN-CODE
+           PERFORM DESTROY-SESSION THRU DESTROY-SESSION-EXIT
            PERFORM SHUTDOWN-CLIENT
            .
 
@@ -134,3 +140,9 @@
        SHUTDOWN-CLIENT.
            CALL "COPILOT-CLIENT-STOP" USING WS-RETURN-CODE
            .
+
+      *----------------------------------------------------------------*
+      * The session engine paragraphs (CREATE-SESSION, SEND-MESSAGE,  *
+      * DESTROY-SESSION, ...).                                         *
+      *----------------------------------------------------------------*
+       COPY "COPILOT-SESSION-PROC.cpy".

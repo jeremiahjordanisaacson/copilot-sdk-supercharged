@@ -205,6 +205,62 @@
                88 RESUME-TRANSCRIPT-RECOVERY    VALUE 1.
 
       *----------------------------------------------------------------*
+      * v3.2.0 session options. Programs are CALLed dynamically when   *
+      * the matching session event or request arrives (records in     *
+      * COPILOT-TYPES.cpy). Tri-state flags hold "Y", "N" or SPACE     *
+      * (not sent).                                                    *
+      *----------------------------------------------------------------*
+       01  WS-V32-SESSION-OPTIONS.
+      *    Permission handler (permission.requested events,
+      *    WS-PERMISSION-REQUEST / WS-PERMISSION-RESULT); naming it
+      *    sends permissions.request. Without it the runtime denies
+      *    custom tools without asking.
+           05 WS-PERMISSION-PGM      PIC X(30)  VALUE SPACES.
+      *    Elicitation handler (elicitation.requested events,
+      *    WS-ELICITATION-REQUEST / WS-ELICITATION-RESULT); sends
+      *    interaction.requestElicitation
+           05 WS-ELICITATION-PGM     PIC X(30)  VALUE SPACES.
+      *    Handler of the slash command in WS-COMMAND-DEF
+      *    (command.execute events, WS-COMMAND-CONTEXT /
+      *    WS-COMMAND-RESULT); sends interaction.commands
+           05 WS-COMMAND-PGM         PIC X(30)  VALUE SPACES.
+      *    Session event observer, CALLed with WS-SESSION-EVENT for
+      *    every event of this session (before the SDK handles it)
+           05 WS-EVENT-PGM           PIC X(30)  VALUE SPACES.
+      *    Extension discovery sources (extensionSources): user,
+      *    project and plugins. For example EXT-SOURCE-PLUGINS-OFF
+      *    excludes plugin extension processes. Neither this nor
+      *    WS-EXTENSION-PATHS enables extensions or grants trust.
+           05 WS-EXT-SOURCE-USER     PIC X      VALUE SPACE.
+               88 EXT-SOURCE-USER-ON            VALUE "Y".
+               88 EXT-SOURCE-USER-OFF           VALUE "N".
+           05 WS-EXT-SOURCE-PROJECT  PIC X      VALUE SPACE.
+               88 EXT-SOURCE-PROJECT-ON         VALUE "Y".
+               88 EXT-SOURCE-PROJECT-OFF        VALUE "N".
+           05 WS-EXT-SOURCE-PLUGINS  PIC X      VALUE SPACE.
+               88 EXT-SOURCE-PLUGINS-ON         VALUE "Y".
+               88 EXT-SOURCE-PLUGINS-OFF        VALUE "N".
+      *    Host extension paths (extensionPaths): JSON array of
+      *    standalone extension.mjs / .cjs / .js modules trusted by
+      *    the host; relative paths resolve against the session
+      *    working directory. '[]' is sent too (on resume it removes
+      *    earlier entries); SPACES sends nothing.
+           05 WS-EXTENSION-PATHS     PIC X(2048) VALUE SPACES.
+      *    Host policy pre-check (experimental): the program answering
+      *    hostPolicy.preCheck (WS-HOST-POLICY-REQUEST /
+      *    WS-HOST-POLICY-RESULT) and the policy revision it enforces
+      *    (0 to 9007199254740991). Never sent in the create or resume
+      *    payload: after the session starts the SDK enables it with
+      *    session.permissions.configure when
+      *    session.permissions.getCapabilities reports support.
+      *    Supply it again on resume.
+           05 WS-HOST-POLICY-PGM     PIC X(30)  VALUE SPACES.
+           05 WS-HOST-POLICY-REVISION PIC 9(16) VALUE 0.
+      *    Tools hidden from the session (tools.excludedTools), JSON
+      *    array of tool names; complements WS-AVAILABLE-TOOLS
+           05 WS-EXCLUDED-TOOLS      PIC X(1024) VALUE SPACES.
+
+      *----------------------------------------------------------------*
       * Work fields for BUILD-SESSION-PARAMS (COPILOT-PARAMS.cpy)      *
       *----------------------------------------------------------------*
        01  WS-PB-WORK.
@@ -235,3 +291,6 @@
            05 WS-PB-HEX-IDX          PIC 9(2)   VALUE 0.
            05 WS-PB-HEX-DIGITS       PIC X(16)
                VALUE "0123456789abcdef".
+      *    Numbers up to 16 digits (policyRevision)
+           05 WS-PB-NUM16            PIC 9(16)  VALUE 0.
+           05 WS-PB-NUM16-ED         PIC Z(15)9.

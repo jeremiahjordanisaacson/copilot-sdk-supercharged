@@ -9,9 +9,9 @@
       * BUILD-SESSION-PARAMS writes them straight into the protocol 4  *
       * grouped JSON for session.create and session.resume:            *
       *  - root keys (sessionId, model, clientName, workingDirectory,  *
-      *    enableConfigDiscovery and the resume-only                   *
-      *    suppressResumeEvent, continuePendingWork and                *
-      *    allowTranscriptRecovery) stay at the top level;             *
+      *    enableConfigDiscovery, extensionSources, extensionPaths and *
+      *    the resume-only suppressResumeEvent, continuePendingWork    *
+      *    and allowTranscriptRecovery) stay at the top level;         *
       *  - every other known option becomes a member of its group      *
       *    (inference, tools, permissions, interaction, events,        *
       *    agents, mcp, github, filesystem, execution, instructions,   *
@@ -144,6 +144,30 @@
            IF CONFIG-DISCOVERY-ON OR CONFIG-DISC-ON
                MOVE "enableConfigDiscovery" TO WS-PB-KEY
                PERFORM PB-ROOT-TRUE
+           END-IF
+      *    Extension discovery sources (only the sources that are set)
+      *    and host extension paths (sent when supplied, also '[]').
+           IF WS-EXT-SOURCE-USER NOT = SPACE
+              OR WS-EXT-SOURCE-PROJECT NOT = SPACE
+              OR WS-EXT-SOURCE-PLUGINS NOT = SPACE
+               MOVE "extensionSources" TO WS-PB-KEY
+               PERFORM PB-ROOT-KEY
+               PERFORM PB-OBJ-OPEN
+               MOVE "user" TO WS-PB-KEY
+               MOVE WS-EXT-SOURCE-USER TO WS-PB-FLAG
+               PERFORM PB-OBJ-FLAG
+               MOVE "project" TO WS-PB-KEY
+               MOVE WS-EXT-SOURCE-PROJECT TO WS-PB-FLAG
+               PERFORM PB-OBJ-FLAG
+               MOVE "plugins" TO WS-PB-KEY
+               MOVE WS-EXT-SOURCE-PLUGINS TO WS-PB-FLAG
+               PERFORM PB-OBJ-FLAG
+               PERFORM PB-OBJ-CLOSE
+           END-IF
+           IF WS-EXTENSION-PATHS NOT = SPACES
+               MOVE "extensionPaths" TO WS-PB-KEY
+               MOVE WS-EXTENSION-PATHS TO WS-PB-TEXT
+               PERFORM PB-ROOT-RAW
            END-IF
            IF PB-FOR-RESUME
                IF RESUME-EVENT-SUPPRESSED
@@ -304,6 +328,11 @@
                MOVE "idempotent" TO WS-PB-KEY
                MOVE WS-TOOL-IDEMPOTENT TO WS-PB-FLAG
                PERFORM PB-OBJ-FLAG
+      *        The runtime asks this connection to run the tool
+      *        (external_tool.requested) only when hasHandler is true.
+               MOVE "hasHandler" TO WS-PB-KEY
+               PERFORM PB-OBJ-KEY
+               PERFORM PB-PUT-TRUE
                PERFORM PB-OBJ-CLOSE
                MOVE "]" TO WS-PB-CHAR
                PERFORM PB-PUT-CHAR
@@ -311,6 +340,11 @@
            IF WS-AVAILABLE-TOOLS NOT = SPACES
                MOVE "availableTools" TO WS-PB-KEY
                MOVE WS-AVAILABLE-TOOLS TO WS-PB-TEXT
+               PERFORM PB-MEMBER-RAW
+           END-IF
+           IF WS-EXCLUDED-TOOLS NOT = SPACES
+               MOVE "excludedTools" TO WS-PB-KEY
+               MOVE WS-EXCLUDED-TOOLS TO WS-PB-TEXT
                PERFORM PB-MEMBER-RAW
            END-IF
            IF WS-TOOL-SEARCH NOT = SPACES
@@ -340,6 +374,12 @@
 
        PB-GROUP-PERMISSIONS.
            MOVE "permissions" TO WS-PB-GROUP
+      *    permission.requested events reach this connection only with
+      *    request true; without it custom tools are denied silently.
+           IF WS-PERMISSION-PGM NOT = SPACES
+               MOVE "request" TO WS-PB-KEY
+               PERFORM PB-MEMBER-TRUE
+           END-IF
            IF WS-SANDBOX-ENABLED NOT = SPACE
               OR WS-SANDBOX-ALLOW-BYPASS NOT = SPACE
                MOVE "sandbox" TO WS-PB-KEY
@@ -370,6 +410,30 @@
            IF WS-USER-INPUT-PGM NOT = SPACES
                MOVE "requestUserInput" TO WS-PB-KEY
                PERFORM PB-MEMBER-TRUE
+           END-IF
+           IF WS-ELICITATION-PGM NOT = SPACES
+               MOVE "requestElicitation" TO WS-PB-KEY
+               PERFORM PB-MEMBER-TRUE
+           END-IF
+      *    The slash command in WS-COMMAND-DEF, sent once its handler
+      *    program is named (command.execute events)
+           IF WS-CMD-NAME NOT = SPACES
+              AND WS-COMMAND-PGM NOT = SPACES
+               MOVE "commands" TO WS-PB-KEY
+               PERFORM PB-MEMBER-KEY
+               MOVE "[" TO WS-PB-CHAR
+               PERFORM PB-PUT-CHAR
+               PERFORM PB-OBJ-OPEN
+               MOVE "name" TO WS-PB-KEY
+               MOVE WS-CMD-NAME TO WS-PB-TEXT
+               PERFORM PB-OBJ-STRING
+               MOVE "description" TO WS-PB-KEY
+               PERFORM PB-OBJ-KEY
+               MOVE WS-CMD-DESCRIPTION TO WS-PB-TEXT
+               PERFORM PB-PUT-STRING
+               PERFORM PB-OBJ-CLOSE
+               MOVE "]" TO WS-PB-CHAR
+               PERFORM PB-PUT-CHAR
            END-IF
            PERFORM PB-END-GROUP
            .
@@ -421,6 +485,41 @@
            IF CLIENT-MODE-EMPTY
                MOVE "oauthTokenStorage" TO WS-PB-KEY
                MOVE "in-memory" TO WS-PB-TEXT
+               PERFORM PB-MEMBER-STRING
+           END-IF
+      *    The MCP server in WS-MCP-SERVER-CONFIG (mcp.servers, keyed
+      *    by name), with deferTools only when set
+           IF WS-MCP-SERVER-NAME NOT = SPACES
+               MOVE "servers" TO WS-PB-KEY
+               PERFORM PB-MEMBER-KEY
+               PERFORM PB-OBJ-OPEN
+               MOVE WS-MCP-SERVER-NAME TO WS-PB-TEXT
+               PERFORM PB-PUT-STRING
+               MOVE ":" TO WS-PB-CHAR
+               PERFORM PB-PUT-CHAR
+               PERFORM PB-OBJ-OPEN
+               MOVE "type" TO WS-PB-KEY
+               MOVE WS-MCP-SERVER-TYPE TO WS-PB-TEXT
+               PERFORM PB-OBJ-STRING
+               MOVE "command" TO WS-PB-KEY
+               MOVE WS-MCP-SERVER-CMD TO WS-PB-TEXT
+               PERFORM PB-OBJ-STRING
+               IF WS-MCP-SERVER-ARGS NOT = SPACES
+                   MOVE "args" TO WS-PB-KEY
+                   PERFORM PB-OBJ-KEY
+                   MOVE WS-MCP-SERVER-ARGS TO WS-PB-TEXT
+                   PERFORM PB-PUT-RAW
+               END-IF
+               MOVE "url" TO WS-PB-KEY
+               MOVE WS-MCP-SERVER-URL TO WS-PB-TEXT
+               PERFORM PB-OBJ-STRING
+               MOVE "deferTools" TO WS-PB-KEY
+               MOVE WS-MCP-DEFER-TOOLS TO WS-PB-TEXT
+               PERFORM PB-OBJ-STRING
+               PERFORM PB-OBJ-CLOSE
+               PERFORM PB-OBJ-CLOSE
+               MOVE "envValueMode" TO WS-PB-KEY
+               MOVE "direct" TO WS-PB-TEXT
                PERFORM PB-MEMBER-STRING
            END-IF
            PERFORM PB-END-GROUP
@@ -920,6 +1019,15 @@
        PB-PUT-NUMBER.
            MOVE WS-PB-NUM TO WS-PB-NUM-ED
            STRING FUNCTION TRIM(WS-PB-NUM-ED)
+               DELIMITED SIZE INTO WS-PARAMS-BUFFER
+               WITH POINTER WS-PARAMS-PTR
+           END-STRING
+           .
+
+      *    Number from WS-PB-NUM16 (up to 16 digits, 0 is written).
+       PB-PUT-NUMBER16.
+           MOVE WS-PB-NUM16 TO WS-PB-NUM16-ED
+           STRING FUNCTION TRIM(WS-PB-NUM16-ED)
                DELIMITED SIZE INTO WS-PARAMS-BUFFER
                WITH POINTER WS-PARAMS-PTR
            END-STRING

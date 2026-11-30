@@ -27,6 +27,7 @@ Your batch job runs nightly. You want to continue a previous conversation withou
        WORKING-STORAGE SECTION.
        COPY "COPILOT-TYPES.cpy".
        COPY "COPILOT-VERSION.cpy".
+       COPY "COPILOT-SESSION-WS.cpy".
        01  WS-FS                    PIC XX VALUE "00".
        01  WS-SAVED-SESSION-ID      PIC X(64) VALUE SPACES.
 
@@ -41,20 +42,18 @@ Your batch job runs nightly. You want to continue a previous conversation withou
                DISPLAY "Resuming session: "
                    FUNCTION TRIM(WS-SAVED-SESSION-ID)
                MOVE WS-SAVED-SESSION-ID TO WS-SESSION-ID
-               MOVE 1 TO WS-SESSION-ACTIVE
+               PERFORM RESUME-SESSION THRU RESUME-SESSION-EXIT
            ELSE
                DISPLAY "Creating new session..."
                MOVE "batch-agent" TO WS-SESS-AGENT-NAME
                MOVE "1.0.0" TO WS-SESS-AGENT-VER
-               CALL "COPILOT-SESSION" USING WS-SESSION-CONFIG
-                   WS-SESSION-STATE WS-RETURN-CODE
+               PERFORM CREATE-SESSION THRU CREATE-SESSION-EXIT
                PERFORM SAVE-SESSION-ID
            END-IF
 
       *    Use the session
            MOVE "Continue our analysis" TO WS-SEND-MESSAGE
-           CALL "COPILOT-SESSION" USING WS-SEND-OPTIONS
-               WS-SEND-RESULT WS-RETURN-CODE
+           PERFORM SEND-MESSAGE THRU SEND-MESSAGE-EXIT
            DISPLAY "Response: "
                FUNCTION TRIM(WS-RESULT-MESSAGE)
 
@@ -81,6 +80,9 @@ Your batch job runs nightly. You want to continue a previous conversation withou
                CLOSE SESSION-FILE
            END-IF
            .
+
+      *    The session engine paragraphs
+       COPY "COPILOT-SESSION-PROC.cpy".
 ```
 
 ## Using VSAM for Enterprise Persistence

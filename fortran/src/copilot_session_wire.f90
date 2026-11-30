@@ -28,7 +28,7 @@ module copilot_session_wire
     'sessionId', 'model', 'name', 'clientName', 'workingDirectory', 'configDirectory', &
     'enableConfigDiscovery', 'systemMessage', 'diagnostics', 'lifecycleDiagnostics', 'cloud', &
     'traceparent', 'tracestate', 'suppressResumeEvent', 'continuePendingWork', &
-    'allowTranscriptRecovery', 'requestedEnvironmentVariables']
+    'allowTranscriptRecovery', 'requestedEnvironmentVariables', 'extensionSources', 'extensionPaths']
 
   !> Flat wire key = v4 group.member. Group members are exactly the targets listed here.
   character(len=MAPPING_LEN), parameter :: MAPPINGS(*) = [character(len=MAPPING_LEN) :: &
