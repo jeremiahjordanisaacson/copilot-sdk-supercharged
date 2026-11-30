@@ -44,6 +44,7 @@ Namespace GitHub.Copilot.SDK
         Private ReadOnly _options As CopilotClientOptions
         Private ReadOnly _mode As String
         Private _process As Process
+        Private _tcpClient As System.Net.Sockets.TcpClient
         Private _rpcClient As JsonRpcClient
         Private _negotiatedProtocolVersion As Integer? = Nothing
         Private _started As Boolean = False
@@ -54,7 +55,9 @@ Namespace GitHub.Copilot.SDK
         ''' </summary>
         Public ReadOnly Property IsConnected As Boolean
             Get
-                Return _started AndAlso _process IsNot Nothing AndAlso Not _process.HasExited
+                If Not _started Then Return False
+                If _process IsNot Nothing Then Return Not _process.HasExited
+                Return _tcpClient IsNot Nothing AndAlso _tcpClient.Connected
             End Get
         End Property
 
@@ -113,51 +116,58 @@ Namespace GitHub.Copilot.SDK
             If _started Then Return
 
             If Not String.IsNullOrEmpty(_options.CliUrl) Then
-                Throw New NotSupportedException(
-                    "Connecting to an external CLI server via CliUrl is not yet supported in the VB SDK. " &
-                    "Use stdio mode (default) instead.")
+                ' Connect to an already-running CLI server over TCP ("host:port", "http://host:port" or "port").
+                Dim endpoint = ParseCliUrl(_options.CliUrl)
+                _tcpClient = New System.Net.Sockets.TcpClient()
+                Await _tcpClient.ConnectAsync(endpoint.Item1, endpoint.Item2)
+                Dim stream = _tcpClient.GetStream()
+                _rpcClient = New JsonRpcClient(stream, stream)
+            Else
+                Dim cliPath = ResolveCliPath()
+                Dim args = BuildCliArgs()
+
+                Dim psi As New ProcessStartInfo With {
+                    .FileName = cliPath,
+                    .Arguments = args,
+                    .UseShellExecute = False,
+                    .RedirectStandardInput = True,
+                    .RedirectStandardOutput = True,
+                    .RedirectStandardError = True,
+                    .CreateNoWindow = True,
+                    .StandardOutputEncoding = Encoding.UTF8,
+                    .StandardErrorEncoding = Encoding.UTF8
+                }
+
+                If Not String.IsNullOrEmpty(_options.Cwd) Then
+                    psi.WorkingDirectory = _options.Cwd
+                End If
+
+                ' Apply environment variables
+                If _options.Environment IsNot Nothing Then
+                    For Each kvp In _options.Environment
+                        psi.EnvironmentVariables(kvp.Key) = kvp.Value
+                    Next
+                End If
+
+                If Not String.IsNullOrEmpty(_options.GitHubToken) Then
+                    psi.EnvironmentVariables("GITHUB_TOKEN") = _options.GitHubToken
+                End If
+
+                If _options.Telemetry IsNot Nothing Then
+                    ApplyTelemetryEnv(psi, _options.Telemetry)
+                End If
+
+                _process = Process.Start(psi)
+                If _process Is Nothing Then
+                    Throw New InvalidOperationException("Failed to start the Copilot CLI process")
+                End If
+                ' Drain stderr: a full pipe would block the CLI.
+                AddHandler _process.ErrorDataReceived, Sub(sender, e)
+                                                       End Sub
+                _process.BeginErrorReadLine()
+
+                _rpcClient = New JsonRpcClient(_process.StandardOutput.BaseStream, _process.StandardInput.BaseStream)
             End If
-
-            Dim cliPath = ResolveCliPath()
-            Dim args = BuildCliArgs()
-
-            Dim psi As New ProcessStartInfo With {
-                .FileName = cliPath,
-                .Arguments = args,
-                .UseShellExecute = False,
-                .RedirectStandardInput = True,
-                .RedirectStandardOutput = True,
-                .RedirectStandardError = True,
-                .CreateNoWindow = True,
-                .StandardOutputEncoding = Encoding.UTF8,
-                .StandardErrorEncoding = Encoding.UTF8
-            }
-
-            If Not String.IsNullOrEmpty(_options.Cwd) Then
-                psi.WorkingDirectory = _options.Cwd
-            End If
-
-            ' Apply environment variables
-            If _options.Environment IsNot Nothing Then
-                For Each kvp In _options.Environment
-                    psi.EnvironmentVariables(kvp.Key) = kvp.Value
-                Next
-            End If
-
-            If Not String.IsNullOrEmpty(_options.GitHubToken) Then
-                psi.EnvironmentVariables("GITHUB_TOKEN") = _options.GitHubToken
-            End If
-
-            If _options.Telemetry IsNot Nothing Then
-                ApplyTelemetryEnv(psi, _options.Telemetry)
-            End If
-
-            _process = Process.Start(psi)
-            If _process Is Nothing Then
-                Throw New InvalidOperationException("Failed to start the Copilot CLI process")
-            End If
-
-            _rpcClient = New JsonRpcClient(_process.StandardOutput.BaseStream, _process.StandardInput.BaseStream)
             RegisterServerHandlers()
             _rpcClient.StartListening()
 
@@ -211,6 +221,15 @@ Namespace GitHub.Copilot.SDK
                 _rpcClient = Nothing
             End If
 
+            If _tcpClient IsNot Nothing Then
+                Try
+                    _tcpClient.Dispose()
+                Catch ex As Exception
+                    errors.Add(ex)
+                End Try
+                _tcpClient = Nothing
+            End If
+
             ' Kill CLI process
             If _process IsNot Nothing Then
                 Try
@@ -257,46 +276,36 @@ Namespace GitHub.Copilot.SDK
 
             Dim registrationId = RegisterGitHubTokenProvider(cfg.GitHubTokenProvider, Nothing)
             Dim request = BuildSessionCreateRequest(cfg, registrationId)
+            ' The session id is chosen here so the session can be routed before session.create is
+            ' answered: the runtime may send session-scoped requests while it processes the call.
+            Dim localSessionId = Guid.NewGuid().ToString()
+            request("sessionId") = localSessionId
             Dim wireRequest = FinalizeSessionParams(request, isResume:=False)
 
-            Dim response As SessionCreateResponse
-            Try
-                response = Await _rpcClient.InvokeAsync(Of SessionCreateResponse)("session.create", wireRequest, cancellationToken)
-            Catch
-                RemoveGitHubTokenProvider(registrationId)
-                Throw
-            End Try
-
-            Dim session As New CopilotSession(response.SessionId, _rpcClient, response.WorkspacePath)
-            If response.Capabilities IsNot Nothing Then
-                session.Capabilities = response.Capabilities
-            End If
-
-            ' Wire up permission handler
-            If cfg.OnPermissionRequest IsNot Nothing Then
-                session.SetPermissionHandler(cfg.OnPermissionRequest)
-            End If
-
-            ' Wire up exit plan mode handler
-            If cfg.OnExitPlanMode IsNot Nothing Then
-                session.RegisterExitPlanModeHandler(cfg.OnExitPlanMode)
-            End If
-
-            ' Wire up trace context provider
-            If _options.OnGetTraceContext IsNot Nothing Then
-                session.SetTraceContextProvider(_options.OnGetTraceContext)
-            End If
-
-            ' Register tools
-            If cfg.Tools IsNot Nothing Then
-                For Each tool In cfg.Tools
-                    session.RegisterTool(tool)
-                Next
-            End If
-
+            Dim session As New CopilotSession(localSessionId, _rpcClient)
+            ConfigureSession(session, cfg.OnPermissionRequest, cfg.OnExitPlanMode, cfg.Tools,
+                             cfg.OnElicitation, cfg.Commands, cfg.OnMcpAuthRequest, cfg.HostPolicyPreCheck)
             TrackSession(session, registrationId, cfg.OnSubagentStart, cfg.OnSubagentStop,
                          cfg.OnShellAuthenticationRequest, cfg.OnStoreMemory,
                          ResolveUserInputHandler(cfg.OnUserInputRequest, cfg.OnUserInput))
+
+            Try
+                Dim response = Await _rpcClient.InvokeAsync(Of SessionCreateResponse)("session.create", wireRequest, cancellationToken)
+                ApplySessionResponse(session, response, "session.create")
+                Await ConfigureHostPolicyPreCheckAsync(session, cfg.HostPolicyPreCheck, cancellationToken)
+                If cfg.OnMcpAuthRequest IsNot Nothing Then
+                    ' The runtime asks the host for MCP OAuth tokens (mcp.oauth_required) only when a
+                    ' client registered interest in that event.
+                    Await _rpcClient.InvokeAsync(Of JsonElement)(
+                        "session.eventLog.registerInterest",
+                        New Dictionary(Of String, Object) From {{"sessionId", localSessionId}, {"eventType", "mcp.oauth_required"}},
+                        cancellationToken)
+                End If
+            Catch
+                UntrackSession(session, Nothing)
+                RemoveGitHubTokenProvider(registrationId)
+                Throw
+            End Try
             Return session
         End Function
 
@@ -360,40 +369,107 @@ Namespace GitHub.Copilot.SDK
                 request("inference") = New Dictionary(Of String, Object) From {{"defaultProvider", Nothing}}
             End If
 
+            AddEventDispatchOptions(
+                request, cfg.OnPermissionRequest IsNot Nothing, cfg.OnElicitation IsNot Nothing,
+                cfg.Commands, cfg.ExtensionSources, cfg.ExtensionPaths)
+
             Dim wireRequest = FinalizeSessionParams(request, isResume:=True)
 
-            Dim response As SessionCreateResponse
-            Try
-                response = Await _rpcClient.InvokeAsync(Of SessionCreateResponse)("session.resume", wireRequest, cancellationToken)
-            Catch
-                RemoveGitHubTokenProvider(registrationId)
-                Throw
-            End Try
-
-            Dim session As New CopilotSession(response.SessionId, _rpcClient, response.WorkspacePath)
-            If response.Capabilities IsNot Nothing Then
-                session.Capabilities = response.Capabilities
-            End If
-
-            If cfg.OnPermissionRequest IsNot Nothing Then
-                session.SetPermissionHandler(cfg.OnPermissionRequest)
-            End If
-
-            ' Wire up trace context provider
-            If _options.OnGetTraceContext IsNot Nothing Then
-                session.SetTraceContextProvider(_options.OnGetTraceContext)
-            End If
-
-            If cfg.Tools IsNot Nothing Then
-                For Each tool In cfg.Tools
-                    session.RegisterTool(tool)
-                Next
-            End If
-
+            ' Route the session before session.resume is sent (see CreateSessionAsync).
+            Dim replaced As CopilotSession = Nothing
+            _sessions.TryGetValue(sessionId, replaced)
+            Dim session As New CopilotSession(sessionId, _rpcClient)
+            ConfigureSession(session, cfg.OnPermissionRequest, Nothing, cfg.Tools,
+                             cfg.OnElicitation, cfg.Commands, Nothing, cfg.HostPolicyPreCheck)
             TrackSession(session, registrationId, cfg.OnSubagentStart, cfg.OnSubagentStop,
                          cfg.OnShellAuthenticationRequest, cfg.OnStoreMemory,
                          ResolveUserInputHandler(cfg.OnUserInputRequest, cfg.OnUserInput))
+
+            Try
+                Dim response = Await _rpcClient.InvokeAsync(Of SessionCreateResponse)("session.resume", wireRequest, cancellationToken)
+                ApplySessionResponse(session, response, "session.resume")
+                Await ConfigureHostPolicyPreCheckAsync(session, cfg.HostPolicyPreCheck, cancellationToken)
+            Catch
+                UntrackSession(session, replaced)
+                RemoveGitHubTokenProvider(registrationId)
+                Throw
+            End Try
+            ' The new session object now answers this session's requests.
+            If replaced IsNot Nothing AndAlso replaced IsNot session Then replaced.MarkDisconnected()
             Return session
+        End Function
+
+        ''' <summary>
+        ''' Wires the per-session handlers. Called before <c>session.create</c> / <c>session.resume</c>
+        ''' is sent, so requests that arrive while it is processed reach the session.
+        ''' </summary>
+        Private Sub ConfigureSession(
+            session As CopilotSession,
+            onPermissionRequest As PermissionHandler,
+            onExitPlanMode As ExitPlanModeHandler,
+            tools As List(Of DefineTool),
+            onElicitation As Func(Of ElicitationRequest, Task(Of ElicitationResponse)),
+            commands As List(Of CommandDefinition),
+            onMcpAuthRequest As Func(Of McpAuthRequest, Task(Of String)),
+            hostPolicyPreCheck As HostPolicyPreCheckOptions)
+
+            If onPermissionRequest IsNot Nothing Then session.SetPermissionHandler(onPermissionRequest)
+            If onExitPlanMode IsNot Nothing Then session.RegisterExitPlanModeHandler(onExitPlanMode)
+            If _options.OnGetTraceContext IsNot Nothing Then session.SetTraceContextProvider(_options.OnGetTraceContext)
+            If tools IsNot Nothing Then
+                For Each tool In tools
+                    session.RegisterTool(tool)
+                Next
+            End If
+            session.SetElicitationHandler(onElicitation)
+            session.SetCommands(commands)
+            session.SetMcpAuthHandler(onMcpAuthRequest)
+            session.SetHostPolicyPreCheckHandler(hostPolicyPreCheck?.OnRequest)
+        End Sub
+
+        ''' <summary>Checks the create/resume answer and copies its workspace path and capabilities.</summary>
+        Private Shared Sub ApplySessionResponse(session As CopilotSession, response As SessionCreateResponse, method As String)
+            If response Is Nothing Then Return
+            If Not String.IsNullOrEmpty(response.SessionId) AndAlso response.SessionId <> session.SessionId Then
+                Throw New InvalidOperationException(
+                    $"{method} returned sessionId {response.SessionId} but the caller requested {session.SessionId}")
+            End If
+            session.WorkspacePath = response.WorkspacePath
+            If response.Capabilities IsNot Nothing Then session.Capabilities = response.Capabilities
+        End Sub
+
+        ''' <summary>
+        ''' Undoes <see cref="TrackSession"/> after a failed create/resume: stops the session and
+        ''' restores the session it replaced, if any.
+        ''' </summary>
+        Private Sub UntrackSession(session As CopilotSession, replaced As CopilotSession)
+            session.Dispose()
+            If replaced IsNot Nothing AndAlso Not replaced.IsDisconnected Then
+                _sessions.TryUpdate(session.SessionId, replaced, session)
+            Else
+                DirectCast(_sessions, ICollection(Of KeyValuePair(Of String, CopilotSession))).Remove(
+                    New KeyValuePair(Of String, CopilotSession)(session.SessionId, session))
+            End If
+        End Sub
+
+        ''' <summary>
+        ''' After create/resume: declares the host policy pre-check when the session supports it.
+        ''' Errors propagate like any other session-creation error.
+        ''' </summary>
+        Private Shared Async Function ConfigureHostPolicyPreCheckAsync(
+            session As CopilotSession,
+            options As HostPolicyPreCheckOptions,
+            cancellationToken As CancellationToken) As Task
+
+            If options Is Nothing Then Return
+            Dim capabilities = Await session.GetPermissionCapabilitiesAsync(cancellationToken)
+            If Not capabilities.HostPolicyPreCheck.GetValueOrDefault(False) Then Return
+            Await session.ConfigurePermissionsAsync(New PermissionsConfigureParams With {
+                .HostPolicyPreCheck = New HostPolicyPreCheckDeclaration With {
+                    .Enabled = True,
+                    .PolicyRevision = options.PolicyRevision
+                }
+            }, cancellationToken)
         End Function
 
         ''' <summary>
@@ -403,6 +479,36 @@ Namespace GitHub.Copilot.SDK
             Await EnsureStartedAsync(cancellationToken)
             Await _rpcClient.InvokeAsync(Of Object)(
                 "managedSettings.clearCache", New Dictionary(Of String, Object)(), cancellationToken)
+        End Function
+
+        ''' <summary>
+        ''' Lists the runtime's slash command catalog (<c>commands.list</c>, experimental). This is the
+        ''' server-scoped catalog, not a session's commands. <paramref name="includeUnavailable"/> also
+        ''' returns commands that are unavailable in the current context; each flag is sent only when set.
+        ''' </summary>
+        Public Async Function ListCommandsAsync(
+            Optional includeUnavailable As Boolean? = Nothing,
+            Optional forgeAgentEnabled As Boolean? = Nothing,
+            Optional cancellationToken As CancellationToken = Nothing
+        ) As Task(Of CommandList)
+
+            Await EnsureStartedAsync(cancellationToken)
+            Dim request As New Dictionary(Of String, Object)
+            If includeUnavailable.HasValue Then request("includeUnavailable") = includeUnavailable.Value
+            If forgeAgentEnabled.HasValue Then request("forgeAgentEnabled") = forgeAgentEnabled.Value
+            Dim result = Await _rpcClient.InvokeAsync(Of CommandList)("commands.list", request, cancellationToken)
+            Return If(result, New CommandList())
+        End Function
+
+        ''' <summary>
+        ''' Gets the runtime-owned instructions for an agent that consolidates a session context board
+        ''' (<c>contextBoard.getConsolidationPrompt</c>, experimental).
+        ''' </summary>
+        Public Async Function GetContextBoardConsolidationPromptAsync(Optional cancellationToken As CancellationToken = Nothing) As Task(Of String)
+            Await EnsureStartedAsync(cancellationToken)
+            Dim result = Await _rpcClient.InvokeAsync(Of JsonElement)(
+                "contextBoard.getConsolidationPrompt", New Dictionary(Of String, Object)(), cancellationToken)
+            Return If(ReadString(result, "prompt"), "")
         End Function
 
         ''' <summary>
@@ -711,6 +817,23 @@ Namespace GitHub.Copilot.SDK
             Return "copilot"
         End Function
 
+        ''' <summary>Parses <c>CliUrl</c>: "host:port", "http://host:port" or a bare port (localhost).</summary>
+        Private Shared Function ParseCliUrl(cliUrl As String) As Tuple(Of String, Integer)
+            Dim text = cliUrl.Trim()
+            Dim schemeEnd = text.IndexOf("://", StringComparison.Ordinal)
+            If schemeEnd >= 0 Then text = text.Substring(schemeEnd + 3)
+            text = text.TrimEnd("/"c)
+            Dim port As Integer
+            If Integer.TryParse(text, port) Then Return Tuple.Create("127.0.0.1", port)
+            Dim colon = text.LastIndexOf(":"c)
+            If colon > 0 AndAlso Integer.TryParse(text.Substring(colon + 1), port) Then
+                Dim host = text.Substring(0, colon)
+                If host = "localhost" Then host = "127.0.0.1"
+                Return Tuple.Create(host, port)
+            End If
+            Throw New ArgumentException($"Invalid CliUrl '{cliUrl}': expected host:port, http://host:port or a port number")
+        End Function
+
         Private Function BuildCliArgs() As String
             Dim parts As New List(Of String)
 
@@ -719,7 +842,8 @@ Namespace GitHub.Copilot.SDK
                 parts.AddRange(_options.CliArgs)
             End If
 
-            parts.Add("--server")
+            parts.Add("--headless")
+            parts.Add("--no-auto-update")
             parts.Add("--stdio")
             parts.Add($"--log-level={_options.LogLevel}")
 
@@ -871,7 +995,7 @@ Namespace GitHub.Copilot.SDK
             End If
 
             If cfg.McpServers IsNot Nothing AndAlso cfg.McpServers.Count > 0 Then
-                request("mcpServers") = cfg.McpServers
+                request("mcpServers") = ToWireMcpServers(cfg.McpServers)
             End If
 
             If cfg.IncludeSubAgentStreamingEvents Then
@@ -902,7 +1026,59 @@ Namespace GitHub.Copilot.SDK
                 request("refreshCustomInstructions") = cfg.RefreshCustomInstructions.Value
             End If
 
+            AddEventDispatchOptions(
+                request, cfg.OnPermissionRequest IsNot Nothing, cfg.OnElicitation IsNot Nothing,
+                cfg.Commands, cfg.ExtensionSources, cfg.ExtensionPaths)
+
             Return request
+        End Function
+
+        ''' <summary>
+        ''' Adds the protocol 4 event-dispatch declarations and the v3.2 root options shared by
+        ''' <c>session.create</c> and <c>session.resume</c>.
+        ''' </summary>
+        Private Shared Sub AddEventDispatchOptions(
+            request As Dictionary(Of String, Object),
+            hasPermissionHandler As Boolean,
+            hasElicitationHandler As Boolean,
+            commands As List(Of CommandDefinition),
+            extensionSources As ExtensionSources,
+            extensionPaths As List(Of String))
+
+            ' Without permissions.request the runtime denies custom tools instead of asking.
+            request("requestPermission") = hasPermissionHandler
+            If hasElicitationHandler Then request("requestElicitation") = True
+            If commands IsNot Nothing AndAlso commands.Count > 0 Then
+                request("commands") = commands.
+                    Where(Function(c) c IsNot Nothing AndAlso Not String.IsNullOrEmpty(c.Name)).
+                    Select(Function(c) New Dictionary(Of String, Object) From {
+                        {"name", c.Name},
+                        {"description", If(c.Description, "")}
+                    }).ToList()
+            End If
+            If extensionSources IsNot Nothing Then request("extensionSources") = extensionSources.ToWire()
+            ' Sent whenever supplied, including an empty list (on resume it removes earlier entries).
+            If extensionPaths IsNot Nothing Then request("extensionPaths") = extensionPaths
+        End Sub
+
+        ''' <summary>
+        ''' Translates MCP server objects into their wire entries; dictionaries and JSON values pass
+        ''' through unchanged.
+        ''' </summary>
+        Private Shared Function ToWireMcpServers(servers As Dictionary(Of String, Object)) As Dictionary(Of String, Object)
+            Dim wire As New Dictionary(Of String, Object)
+            For Each kvp In servers
+                Dim local = TryCast(kvp.Value, MCPStdioServerConfig)
+                Dim remote = TryCast(kvp.Value, MCPHttpServerConfig)
+                If local IsNot Nothing Then
+                    wire(kvp.Key) = local.ToWire()
+                ElseIf remote IsNot Nothing Then
+                    wire(kvp.Key) = remote.ToWire()
+                Else
+                    wire(kvp.Key) = kvp.Value
+                End If
+            Next
+            Return wire
         End Function
 
         ''' <summary>
@@ -1072,6 +1248,7 @@ Namespace GitHub.Copilot.SDK
             _rpcClient.OnRequest("shellAuthentication.cancel", AddressOf HandleShellAuthenticationCancelAsync)
             _rpcClient.OnRequest("memoryStore.store", AddressOf HandleMemoryStoreAsync)
             _rpcClient.OnRequest("userInput.request", AddressOf HandleUserInputRequestAsync)
+            _rpcClient.OnRequest("hostPolicy.preCheck", AddressOf HandleHostPolicyPreCheckAsync)
             If _options.Network IsNot Nothing Then
                 If _options.Network.ResolveProxy IsNot Nothing Then
                     _rpcClient.OnRequest("network.resolveProxy", AddressOf HandleResolveProxyAsync)
@@ -1194,6 +1371,24 @@ Namespace GitHub.Copilot.SDK
             If request.Prompt Is Nothing Then request.Prompt = request.Question
             Dim response = Await session.HandleUserInputRequestAsync(request)
             Return response.ToWire()
+        End Function
+
+        ''' <summary>
+        ''' Answers <c>hostPolicy.preCheck</c> with the owning session's pre-check callback. An unknown
+        ''' session, or one without the callback, gets -32600 "Host policy pre-check owner is unavailable".
+        ''' </summary>
+        Private Async Function HandleHostPolicyPreCheckAsync(params As JsonElement) As Task(Of Object)
+            Dim sessionId = ReadString(params, "sessionId")
+            Dim session As CopilotSession = Nothing
+            If sessionId Is Nothing OrElse Not _sessions.TryGetValue(sessionId, session) Then
+                Throw New RpcRequestException(-32600, "Host policy pre-check owner is unavailable")
+            End If
+            Dim request = JsonSerializer.Deserialize(Of HostPolicyPreCheckRequest)(params.GetRawText())
+            Dim result = Await session.HandleHostPolicyPreCheckAsync(request)
+            Return New Dictionary(Of String, Object) From {
+                {"decision", result.Decision},
+                {"policyRevision", result.PolicyRevision}
+            }
         End Function
 
         ''' <summary>Answers <c>network.resolveProxy</c> {url} with {proxy?}.</summary>
@@ -1356,6 +1551,11 @@ Namespace GitHub.Copilot.SDK
             _sessions.Clear()
 
             _rpcClient?.Dispose()
+
+            Try
+                _tcpClient?.Dispose()
+            Catch
+            End Try
 
             If _process IsNot Nothing Then
                 Try

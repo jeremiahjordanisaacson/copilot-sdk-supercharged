@@ -9,12 +9,13 @@ open CopilotSDK.Supercharged.FSharp
 
 let auditingHandler : PermissionRequestHandler =
     fun request -> async {
-        printfn "[AUDIT] Tool: %s, CallId: %s" request.ToolName request.ToolCallId
-        // Approve read-only tools, reject everything else
-        if request.ToolName.StartsWith("read_") || request.ToolName.StartsWith("get_") then
-            return { Kind = ApproveOnce; UpdraftMessage = None }
+        let kind = PermissionRequest.tryGetKind request |> Option.defaultValue "unknown"
+        printfn "[AUDIT] Kind: %s, Tool: %s, CallId: %s" kind request.ToolName request.ToolCallId
+        // Approve reads, reject everything else (sent as protocol 4 "approve-once" / "reject")
+        if kind = "read" then
+            return { Kind = ApproveOnce; UpdraftMessage = None; DecisionContext = None }
         else
-            return { Kind = Reject; UpdraftMessage = Some "Only read operations are allowed" }
+            return { Kind = Reject; UpdraftMessage = Some "Only read operations are allowed"; DecisionContext = None }
     }
 
 let config =

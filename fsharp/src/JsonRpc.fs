@@ -61,6 +61,11 @@ type JsonRpcException(code: int, message: string, data: JsonElement option) =
     /// for example when session.create or session.resume is blocked by managed policy.
     member _.PolicyHelperFailure : PolicyHelperFailure option = PolicyHelperFailure.tryFromErrorData data
 
+/// Raised by a server-to-client request handler to answer with a specific JSON-RPC error.
+type internal RpcRequestException(code: int, message: string) =
+    inherit Exception(message)
+    member _.Code = code
+
 /// Low-level JSON-RPC transport over streams with Content-Length framing.
 type JsonRpcTransport(input: Stream, output: Stream) =
     let jsonOpts = JsonSerializerOptions(PropertyNamingPolicy = JsonNamingPolicy.CamelCase)
@@ -70,40 +75,84 @@ type JsonRpcTransport(input: Stream, output: Stream) =
     let requestHandlers = System.Collections.Concurrent.ConcurrentDictionary<string, JsonElement option -> Async<obj>>()
     let writeLock = new SemaphoreSlim(1, 1)
     let cts = new CancellationTokenSource()
+    let mutable closed = false
+    // Content-Length counts bytes, so frames are read from the raw stream, not through a text reader.
+    let readBuffer = Array.zeroCreate<byte> 8192
+    let mutable readPos = 0
+    let mutable readLen = 0
 
-    let readHeaderLine (reader: StreamReader) = async {
-        let! line = reader.ReadLineAsync() |> Async.AwaitTask
-        return line
+    let readByte () = async {
+        if readPos < readLen then
+            let b = readBuffer.[readPos]
+            readPos <- readPos + 1
+            return int b
+        else
+            let! n = input.ReadAsync(readBuffer, 0, readBuffer.Length) |> Async.AwaitTask
+            if n <= 0 then
+                return -1
+            else
+                readPos <- 1
+                readLen <- n
+                return int readBuffer.[0]
     }
 
-    let readMessage (reader: StreamReader) = async {
-        let mutable contentLength = -1
-        let mutable keepReading = true
-
-        while keepReading do
-            let! line = readHeaderLine reader
-            if isNull line then
-                keepReading <- false
-            elif line = "" then
-                keepReading <- false
-            elif line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) then
-                let value = line.Substring("Content-Length:".Length).Trim()
-                contentLength <- Int32.Parse(value)
+    /// Read one header line (ASCII, CRLF or LF terminated). None at end of stream.
+    let readHeaderLine () = async {
+        let bytes = ResizeArray<byte>()
+        let mutable reading = true
+        let mutable endOfStream = false
+        while reading do
+            let! b = readByte ()
+            if b < 0 then
+                endOfStream <- true
+                reading <- false
+            elif b = int '\n' then
+                reading <- false
             else
-                ()
-
-        if contentLength <= 0 then
+                bytes.Add(byte b)
+        if endOfStream && bytes.Count = 0 then
             return None
         else
-            let buffer = Array.zeroCreate<char> contentLength
-            let mutable totalRead = 0
-            while totalRead < contentLength do
-                let! read = reader.ReadAsync(buffer, totalRead, contentLength - totalRead) |> Async.AwaitTask
-                if read = 0 then
-                    failwith "Unexpected end of stream"
-                totalRead <- totalRead + read
-            let json = new string(buffer, 0, contentLength)
-            return Some json
+            let count = if bytes.Count > 0 && bytes.[bytes.Count - 1] = byte '\r' then bytes.Count - 1 else bytes.Count
+            return Some (Encoding.ASCII.GetString(bytes.ToArray(), 0, count))
+    }
+
+    let readBody (length: int) = async {
+        let body = Array.zeroCreate<byte> length
+        let buffered = min (readLen - readPos) length
+        if buffered > 0 then
+            Buffer.BlockCopy(readBuffer, readPos, body, 0, buffered)
+            readPos <- readPos + buffered
+        let mutable filled = buffered
+        while filled < length do
+            let! n = input.ReadAsync(body, filled, length - filled) |> Async.AwaitTask
+            if n <= 0 then
+                failwith "Unexpected end of stream"
+            filled <- filled + n
+        return body
+    }
+
+    /// Read the next framed message. None at end of stream.
+    let readMessage () = async {
+        let mutable contentLength = -1
+        let mutable inHeaders = true
+        let mutable endOfStream = false
+        while inHeaders do
+            let! line = readHeaderLine ()
+            match line with
+            | None ->
+                endOfStream <- true
+                inHeaders <- false
+            | Some l when l.Length = 0 ->
+                if contentLength >= 0 then inHeaders <- false
+            | Some l when l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) ->
+                contentLength <- Int32.Parse(l.Substring("Content-Length:".Length).Trim())
+            | Some _ -> ()
+        if endOfStream then
+            return None
+        else
+            let! body = readBody contentLength
+            return Some (Encoding.UTF8.GetString(body))
     }
 
     let writeMessage (json: string) = async {
@@ -130,6 +179,29 @@ type JsonRpcTransport(input: Stream, output: Stream) =
         let responseMsg = sprintf """{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":%s}}""" idRawText code escapedMsg
         do! writeMessage responseMsg
     }
+
+    /// Run a server-to-client request handler off the read loop and send its response.
+    let runRequestHandler (idRawText: string) (handler: JsonElement option -> Async<obj>) (paramData: JsonElement option) =
+        async {
+            try
+                try
+                    let! result = handler paramData
+                    do! sendJsonRpcResponse idRawText result
+                with
+                | :? RpcRequestException as ex -> do! sendJsonRpcErrorResponse idRawText ex.Code ex.Message
+                | ex -> do! sendJsonRpcErrorResponse idRawText -32000 ex.Message
+            with _ ->
+                // The connection is gone; there is nobody left to answer.
+                ()
+        } |> Async.Start
+
+    let invokeNotificationHandler (methodName: string) (paramData: JsonElement option) =
+        match notificationHandlers.TryGetValue(methodName) with
+        | true, handler ->
+            // A failing handler must not stop the read loop.
+            try handler.Invoke(paramData)
+            with _ -> ()
+        | _ -> ()
 
     /// Dispatch an incoming JSON message to pending requests or notification handlers.
     let dispatchMessage (json: string) =
@@ -158,7 +230,7 @@ type JsonRpcTransport(input: Stream, output: Stream) =
             match response.Id with
             | Some id ->
                 match pendingRequests.TryRemove(id) with
-                | true, tcs -> tcs.SetResult(response)
+                | true, tcs -> tcs.TrySetResult(response) |> ignore
                 | _ -> ()
             | None -> ()
         else
@@ -177,41 +249,46 @@ type JsonRpcTransport(input: Stream, output: Stream) =
                         | true, idElem -> idElem.GetRawText()
                         | _ -> "null"
                     match requestHandlers.TryGetValue(methodName) with
-                    | true, handler ->
+                    | true, handler -> runRequestHandler idRawText handler paramData
+                    | _ ->
+                        invokeNotificationHandler methodName paramData
+                        // Every request needs an answer, or the server waits forever.
                         async {
                             try
-                                let! result = handler paramData
-                                do! sendJsonRpcResponse idRawText result
-                            with ex ->
-                                do! sendJsonRpcErrorResponse idRawText -32000 ex.Message
+                                do! sendJsonRpcErrorResponse idRawText -32601 (sprintf "Method not found: %s" methodName)
+                            with _ -> ()
                         } |> Async.Start
-                    | _ ->
-                        match notificationHandlers.TryGetValue(methodName) with
-                        | true, handler -> handler.Invoke(paramData)
-                        | _ -> ()
                 else
-                    match notificationHandlers.TryGetValue(methodName) with
-                    | true, handler -> handler.Invoke(paramData)
-                    | _ -> ()
+                    invokeNotificationHandler methodName paramData
+            | _ -> ()
+
+    /// Fail every request still waiting for a response (the connection is gone).
+    let failPendingRequests (error: exn) =
+        closed <- true
+        for kvp in pendingRequests do
+            match pendingRequests.TryRemove(kvp.Key) with
+            | true, tcs -> tcs.TrySetException(error) |> ignore
             | _ -> ()
 
     /// Start the read loop that dispatches incoming messages.
     member _.StartReadLoop() =
-        let reader = new StreamReader(input, Encoding.UTF8)
         let loop = async {
             try
                 let mutable running = true
                 while running && not cts.Token.IsCancellationRequested do
-                    let! msg = readMessage reader
+                    let! msg = readMessage ()
                     match msg with
-                    | Some json -> dispatchMessage json
+                    | Some json ->
+                        // One malformed message must not stop the loop.
+                        try dispatchMessage json
+                        with _ -> ()
                     | None -> running <- false
+                failPendingRequests (IOException("The JSON-RPC connection was closed."))
             with
             | :? OperationCanceledException -> ()
             | ex ->
                 // Signal all pending requests
-                for kvp in pendingRequests do
-                    kvp.Value.TrySetException(ex) |> ignore
+                failPendingRequests ex
         }
         Async.Start(loop, cts.Token)
 
@@ -223,11 +300,18 @@ type JsonRpcTransport(input: Stream, output: Stream) =
               Id = id
               Method = method
               Params = parameters }
-        let tcs = TaskCompletionSource<JsonRpcResponse>()
+        // Continuations run on the thread pool, never on the read loop that completes them.
+        let tcs = TaskCompletionSource<JsonRpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously)
         pendingRequests.TryAdd(id, tcs) |> ignore
+        if closed then
+            failPendingRequests (IOException("The JSON-RPC connection was closed."))
 
         let json = JsonSerializer.Serialize(request, jsonOpts)
-        do! writeMessage json
+        try
+            do! writeMessage json
+        with ex ->
+            pendingRequests.TryRemove(id) |> ignore
+            return raise ex
 
         let! response = tcs.Task |> Async.AwaitTask
 
@@ -270,10 +354,11 @@ type JsonRpcTransport(input: Stream, output: Stream) =
     member _.RemoveRequest(method: string) =
         requestHandlers.TryRemove(method) |> ignore
 
-    /// Shut down the transport, cancelling any pending reads.
+    /// Shut down the transport, cancelling any pending reads and failing waiting requests.
     member _.Dispose() =
-        cts.Cancel()
-        cts.Dispose()
+        if not cts.IsCancellationRequested then
+            cts.Cancel()
+        failPendingRequests (ObjectDisposedException("JsonRpcTransport"))
 
     interface IDisposable with
         member this.Dispose() = this.Dispose()

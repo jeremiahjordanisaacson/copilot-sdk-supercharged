@@ -66,13 +66,16 @@ type CopilotClient(options: CopilotClientOptions) =
     let buildCliArgs () =
         let args = ResizeArray<string>()
         args.AddRange(options.CliArgs)
+        // Run as a headless JSON-RPC server (without --headless the CLI never answers on stdio).
+        args.Add("--headless")
+        args.Add("--no-auto-update")
+        args.Add("--log-level")
+        args.Add(options.LogLevel)
         if options.UseStdio then
             args.Add("--stdio")
         else
             args.Add("--port")
             args.Add(string options.Port)
-        args.Add("--log-level")
-        args.Add(options.LogLevel)
         match options.SessionIdleTimeoutSeconds with
         | Some t ->
             args.Add("--session-idle-timeout")
@@ -112,6 +115,9 @@ type CopilotClient(options: CopilotClientOptions) =
         | _ -> ()
 
         let proc = Process.Start(psi)
+        // Drain stderr: a full pipe would block the CLI.
+        proc.ErrorDataReceived.Add(fun _ -> ())
+        proc.BeginErrorReadLine()
         cliProcess <- Some proc
         proc
 
@@ -368,14 +374,48 @@ type CopilotClient(options: CopilotClientOptions) =
         return box result
     }
 
+    /// Route a `session.event` notification (`{ sessionId, event }`) to its session.
+    let routeSessionEvent (parameters: JsonElement option) =
+        match parameters with
+        | Some p when p.ValueKind = JsonValueKind.Object ->
+            let eventJson =
+                match p.TryGetProperty("event") with
+                | true, e when e.ValueKind = JsonValueKind.Object -> e
+                | _ -> p
+            let sessionId =
+                tryGetString p "sessionId" |> Option.orElse (tryGetString eventJson "sessionId")
+            match sessionId with
+            | Some sid ->
+                match sessions.TryGetValue(sid) with
+                | true, session -> session.DispatchWireEvent(eventJson)
+                | _ -> ()
+            | None -> ()
+        | _ -> ()
+
+    /// Handle `hostPolicy.preCheck` by asking the owning session's pre-check callback. An unknown
+    /// session, or one without the callback, gets -32600 "Host policy pre-check owner is unavailable".
+    let handleHostPolicyPreCheck (parameters: JsonElement option) : Async<obj> = async {
+        let request = parameters |> Option.bind HostPolicyPreCheckRequest.tryParse
+        match request with
+        | Some r ->
+            match sessions.TryGetValue(r.SessionId) with
+            | true, session ->
+                let! result = session.HandleHostPolicyPreCheckAsync(r)
+                return box (HostPolicyPreCheckResult.toWire result)
+            | _ -> return raise (RpcRequestException(-32600, "Host policy pre-check owner is unavailable"))
+        | None -> return raise (RpcRequestException(-32600, "Host policy pre-check owner is unavailable"))
+    }
+
     /// Register the client-level server-to-client request handlers.
     let registerServerHandlers (t: JsonRpcTransport) =
+        t.OnNotification("session.event", routeSessionEvent)
         t.OnRequest("gitHubToken.getToken", acquireGitHubToken)
         t.OnRequest("hooks.invoke", handleHooksInvoke)
         t.OnRequest("shellAuthentication.request", handleShellAuthentication)
         t.OnRequest("shellAuthentication.cancel", handleShellAuthenticationCancel)
         t.OnRequest("memoryStore.store", handleMemoryStore)
         t.OnRequest("userInput.request", handleUserInputRequest)
+        t.OnRequest("hostPolicy.preCheck", handleHostPolicyPreCheck)
         match options.Network with
         | Some network ->
             if network.ResolveProxy.IsSome then t.OnRequest("network.resolveProxy", handleResolveProxy)
@@ -461,7 +501,14 @@ type CopilotClient(options: CopilotClientOptions) =
             (hasUserInput: bool) =
         tools
         |> Option.iter (fun registered ->
-            WireJson.set request "tools" (box (registered |> List.map (fun r -> Tool.toWire r.Tool))))
+            let definitions =
+                registered
+                |> List.map (fun r ->
+                    let wire = Tool.toWire r.Tool
+                    // The runtime only routes external_tool.requested for tools with a handler.
+                    if not (isNull (box r.Handler)) then wire.["hasHandler"] <- box true
+                    wire)
+            WireJson.set request "tools" (box definitions))
         WireJson.setOpt request "availableTools" availableTools
         WireJson.setOpt request "excludedTools" excludedTools
         providers
@@ -482,6 +529,44 @@ type CopilotClient(options: CopilotClientOptions) =
         if hasMemoryStore then WireJson.set request "hasMemoryStore" (box true)
         if hasUserInput then WireJson.set request "requestUserInput" (box true)
 
+    /// Add the protocol 4 event-dispatch declarations and the v3.2 root options shared by
+    /// session.create and session.resume.
+    let addEventDispatchOptions
+            (request: JsonObject)
+            (hasPermissionHandler: bool)
+            (hasElicitationHandler: bool)
+            (commands: CommandDefinition list option)
+            (extensionSources: ExtensionSources option)
+            (extensionPaths: string list option) =
+        // Without permissions.request the runtime denies custom tools instead of asking.
+        WireJson.set request "requestPermission" (box hasPermissionHandler)
+        if hasElicitationHandler then WireJson.set request "requestElicitation" (box true)
+        commands
+        |> Option.iter (fun definitions ->
+            let wire =
+                definitions
+                |> List.map (fun c ->
+                    let entry = Dictionary<string, obj>()
+                    entry.["name"] <- box c.Name
+                    entry.["description"] <- box (c.Description |> Option.defaultValue "")
+                    entry)
+            WireJson.set request "commands" (box wire))
+        extensionSources |> Option.iter (fun s -> WireJson.set request "extensionSources" (box (ExtensionSources.toWire s)))
+        // Sent whenever supplied, including an empty list (on resume it removes earlier entries).
+        extensionPaths |> Option.iter (fun paths -> WireJson.set request "extensionPaths" (box paths))
+
+    /// Translate MCP server records into their wire entries; other values (dictionaries, JSON)
+    /// pass through unchanged.
+    let toWireMcpServers (servers: IDictionary<string, obj>) : IDictionary<string, obj> =
+        let wire = Dictionary<string, obj>()
+        for KeyValue(name, server) in servers do
+            wire.[name] <-
+                match server with
+                | :? MCPStdioServerConfig as local -> box (MCPStdioServerConfig.toWire local)
+                | :? MCPHttpServerConfig as remote -> box (MCPHttpServerConfig.toWire remote)
+                | other -> other
+        wire :> IDictionary<string, obj>
+
     /// Fail when an empty-mode client creates or resumes a session without AvailableTools.
     let requireAvailableToolsForMode (availableTools: string list option) =
         if clientMode = ClientMode.Empty && availableTools.IsNone then
@@ -495,7 +580,24 @@ type CopilotClient(options: CopilotClientOptions) =
         let grouped = SessionWire.groupSessionParams request isResume
         if clientMode = ClientMode.Empty then SessionWire.applyEmptyModeDefaults grouped else grouped
 
-    /// Wire up a newly created/resumed session and track it.
+    /// Event-path handlers a session answers (`permission.requested`, `elicitation.requested`,
+    /// `command.execute`, `mcp.oauth_required`) plus the host policy pre-check.
+    let configureEventHandlers
+            (session: CopilotSession)
+            (onPermission: PermissionRequestHandler option)
+            (onElicitation: ElicitationHandler option)
+            (onCommand: CommandHandler option)
+            (commands: CommandDefinition list option)
+            (onMcpAuth: McpAuthRequestHandler option)
+            (hostPolicyPreCheck: HostPolicyPreCheckOptions option) =
+        session.SetPermissionHandler(onPermission)
+        session.SetElicitationHandler(onElicitation)
+        session.SetCommandHandler(onCommand, commands)
+        session.SetMcpAuthHandler(onMcpAuth)
+        session.SetHostPolicyPreCheckHandler(hostPolicyPreCheck |> Option.map (fun options -> options.OnRequest))
+
+    /// Wire up a new or resumed session and route it. Called before session.create /
+    /// session.resume is sent, so requests that arrive while it is processed reach the session.
     let trackSession
             (session: CopilotSession)
             (registrationId: string option)
@@ -521,6 +623,30 @@ type CopilotClient(options: CopilotClientOptions) =
             // Only forget the session if a later create/resume did not replace it.
             sessions.TryRemove(KeyValuePair(sid, session)) |> ignore)
         sessions.[sid] <- session
+
+    /// Undo trackSession after a failed create/resume: stop the session and restore the
+    /// session it replaced, if any.
+    let untrackSession (session: CopilotSession) (replaced: CopilotSession option) =
+        session.MarkDisconnected()
+        let sid = session.SessionId
+        match replaced with
+        | Some previous when not previous.IsDisconnected -> sessions.TryUpdate(sid, previous, session) |> ignore
+        | _ -> sessions.TryRemove(KeyValuePair(sid, session)) |> ignore
+
+    /// After create/resume: declare the host policy pre-check when the session supports it.
+    /// Errors propagate like any other session-creation error.
+    let configureHostPolicyPreCheck (session: CopilotSession) (options: HostPolicyPreCheckOptions option) = async {
+        match options with
+        | Some preCheck ->
+            let! capabilities = session.GetPermissionCapabilitiesAsync()
+            if capabilities.HostPolicyPreCheck = Some true then
+                let declaration = { Enabled = true; PolicyRevision = preCheck.PolicyRevision }
+                let! _ =
+                    session.ConfigurePermissionsAsync(
+                        { PermissionsConfigureParams.empty with HostPolicyPreCheck = Some declaration })
+                ()
+        | None -> ()
+    }
 
     /// Create a client with default options.
     new() = new CopilotClient(CopilotClientOptions.defaults)
@@ -590,6 +716,9 @@ type CopilotClient(options: CopilotClientOptions) =
     member _.StopAsync(?cancellationToken: CancellationToken) : Async<unit> = async {
         lock stateLock (fun () -> connectionState <- Disconnected)
         gitHubTokenProviders.Clear()
+        // Sessions stop answering broadcast requests and progress reports become no-ops.
+        for session in sessions.Values do
+            session.MarkDisconnected()
         transport |> Option.iter (fun t -> (t :> IDisposable).Dispose())
         transport <- None
         cliProcess |> Option.iter (fun p ->
@@ -677,29 +806,35 @@ type CopilotClient(options: CopilotClientOptions) =
             config.OnShellAuthenticationRequest.IsSome
             config.OnStoreMemory.IsSome
             config.OnUserInputRequest.IsSome
+        addEventDispatchOptions
+            request
+            (not (isNull (box config.OnPermissionRequest)))
+            config.OnElicitationRequest.IsSome
+            config.Commands
+            config.ExtensionSources
+            config.ExtensionPaths
         WireJson.setOpt request "gitHubToken" config.GitHubToken
         WireJson.setOpt request "modelCapabilities" config.ModelCapabilities
-        WireJson.setOpt request "mcpServers" config.McpServers
+        WireJson.setOpt request "mcpServers" (config.McpServers |> Option.map toWireMcpServers)
         // Create-only options.
         WireJson.setOpt request "name" config.Name
         WireJson.setOpt request "trustWorkingDirectory" config.TrustWorkingDirectory
         WireJson.setOpt request "refreshCustomInstructions" config.RefreshCustomInstructions
+        // The session id is chosen here so the session can be routed before session.create is
+        // answered: the runtime may send session-scoped requests while it processes the call.
+        let localSessionId = Guid.NewGuid().ToString()
+        WireJson.set request "sessionId" (box localSessionId)
         let wireRequest = finalizeSessionParams request false
 
-        let! response =
-            async {
-                try
-                    return! t.SendRequestAsync<{| sessionId: string; workspacePath: string option |}>("session.create", wireRequest)
-                with ex ->
-                    removeGitHubTokenProvider registrationId
-                    return raise ex
-            }
-
-        let session =
-            CopilotSession(
-                response.sessionId,
-                t,
-                response.workspacePath)
+        let session = CopilotSession(localSessionId, t, None)
+        configureEventHandlers
+            session
+            (if isNull (box config.OnPermissionRequest) then None else Some config.OnPermissionRequest)
+            config.OnElicitationRequest
+            config.OnCommand
+            config.Commands
+            config.OnMcpAuthRequest
+            config.HostPolicyPreCheck
         trackSession
             session
             registrationId
@@ -709,6 +844,29 @@ type CopilotClient(options: CopilotClientOptions) =
             config.OnShellAuthenticationRequest
             config.OnStoreMemory
             config.OnUserInputRequest
+
+        try
+            let! response =
+                t.SendRequestAsync<{| sessionId: string; workspacePath: string option |}>("session.create", wireRequest)
+            if not (String.IsNullOrEmpty response.sessionId) && response.sessionId <> localSessionId then
+                failwithf
+                    "session.create returned sessionId %s but the caller requested %s"
+                    response.sessionId
+                    localSessionId
+            session.SetWorkspacePath(response.workspacePath)
+            do! configureHostPolicyPreCheck session config.HostPolicyPreCheck
+            if config.OnMcpAuthRequest.IsSome then
+                // The runtime asks the host for MCP OAuth tokens (mcp.oauth_required) only when a
+                // client registered interest in that event.
+                do!
+                    t.SendRequestAsync<JsonElement>(
+                        "session.eventLog.registerInterest",
+                        {| sessionId = localSessionId; eventType = "mcp.oauth_required" |})
+                    |> Async.Ignore
+        with ex ->
+            untrackSession session None
+            removeGitHubTokenProvider registrationId
+            return raise ex
         return session
     }
 
@@ -755,6 +913,13 @@ type CopilotClient(options: CopilotClientOptions) =
             config.OnShellAuthenticationRequest.IsSome
             config.OnStoreMemory.IsSome
             config.OnUserInputRequest.IsSome
+        addEventDispatchOptions
+            request
+            (not (isNull (box config.OnPermissionRequest)))
+            config.OnElicitationRequest.IsSome
+            config.Commands
+            config.ExtensionSources
+            config.ExtensionPaths
         // Resume-only options.
         WireJson.setOpt request "allowTranscriptRecovery" config.AllowTranscriptRecovery
         WireJson.setOpt request "suppressResumeEvent" config.SuppressResumeEvent
@@ -765,20 +930,20 @@ type CopilotClient(options: CopilotClientOptions) =
             request.["inference"] <- inference
         let wireRequest = finalizeSessionParams request true
 
-        let! response =
-            async {
-                try
-                    return! t.SendRequestAsync<{| sessionId: string; workspacePath: string option |}>("session.resume", wireRequest)
-                with ex ->
-                    removeGitHubTokenProvider registrationId
-                    return raise ex
-            }
-
-        let session =
-            CopilotSession(
-                response.sessionId,
-                t,
-                response.workspacePath)
+        // Route the session before session.resume is sent (see CreateSessionAsync).
+        let replaced =
+            match sessions.TryGetValue(config.SessionId) with
+            | true, existing -> Some existing
+            | _ -> None
+        let session = CopilotSession(config.SessionId, t, None)
+        configureEventHandlers
+            session
+            (if isNull (box config.OnPermissionRequest) then None else Some config.OnPermissionRequest)
+            config.OnElicitationRequest
+            config.OnCommand
+            config.Commands
+            None
+            config.HostPolicyPreCheck
         trackSession
             session
             registrationId
@@ -788,6 +953,21 @@ type CopilotClient(options: CopilotClientOptions) =
             config.OnShellAuthenticationRequest
             config.OnStoreMemory
             config.OnUserInputRequest
+
+        try
+            let! response =
+                t.SendRequestAsync<{| sessionId: string; workspacePath: string option |}>("session.resume", wireRequest)
+            if not (String.IsNullOrEmpty response.sessionId) && response.sessionId <> config.SessionId then
+                failwithf
+                    "session.resume returned sessionId %s but the caller requested %s"
+                    response.sessionId
+                    config.SessionId
+            session.SetWorkspacePath(response.workspacePath)
+            do! configureHostPolicyPreCheck session config.HostPolicyPreCheck
+        with ex ->
+            untrackSession session replaced
+            removeGitHubTokenProvider registrationId
+            return raise ex
         return session
     }
 
@@ -795,6 +975,26 @@ type CopilotClient(options: CopilotClientOptions) =
     member _.ClearManagedSettingsCacheAsync(?cancellationToken: CancellationToken) : Async<JsonElement> = async {
         let t = getTransport ()
         return! t.SendRequestAsync<JsonElement>("managedSettings.clearCache", {||})
+    }
+
+    /// List the runtime's slash command catalog (`commands.list`, experimental). This is the
+    /// server-scoped catalog, not a session's commands. includeUnavailable also returns commands
+    /// that are unavailable in the current context; each flag is sent only when supplied.
+    member _.ListCommandsAsync(?includeUnavailable: bool, ?forgeAgentEnabled: bool, ?cancellationToken: CancellationToken) : Async<CommandList> = async {
+        let t = getTransport ()
+        let request = JsonObject()
+        WireJson.setOpt request "includeUnavailable" includeUnavailable
+        WireJson.setOpt request "forgeAgentEnabled" forgeAgentEnabled
+        let! result = t.SendRequestAsync<JsonElement>("commands.list", request)
+        return CommandList.parse result
+    }
+
+    /// Get the runtime-owned instructions for an agent that consolidates a session context board
+    /// (`contextBoard.getConsolidationPrompt`, experimental).
+    member _.GetContextBoardConsolidationPromptAsync(?cancellationToken: CancellationToken) : Async<string> = async {
+        let t = getTransport ()
+        let! result = t.SendRequestAsync<JsonElement>("contextBoard.getConsolidationPrompt", JsonObject())
+        return tryGetString result "prompt" |> Option.defaultValue ""
     }
 
     /// Save an MCP server secret in the runtime-owned secret store (`mcp.secrets.save`).

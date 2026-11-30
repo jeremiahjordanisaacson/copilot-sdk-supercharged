@@ -37,20 +37,48 @@ module PermissionResultKind =
 /// Result returned by a permission-request handler.
 type PermissionRequestResult =
     { Kind: PermissionResultKind
+      /// Optional feedback sent with a Reject (wire `feedback`); ignored for the other kinds.
       UpdraftMessage: string option
       /// Opaque decision context forwarded with the permission reply.
       DecisionContext: IDictionary<string, obj> option }
 
-/// Permission-request payload sent by the server.
+/// Permission request delivered by a `permission.requested` session event.
 type PermissionRequest =
-    { [<JsonPropertyName("toolName")>]
+    { /// Tool name for tool permission kinds (for example "custom-tool"); "" for other kinds.
+      [<JsonPropertyName("toolName")>]
       ToolName: string
+      /// Tool call that triggered the request; "" when the runtime does not send one.
       [<JsonPropertyName("toolCallId")>]
       ToolCallId: string
+      /// The runtime's full permission request object (`kind`, plus kind-specific fields such
+      /// as `args`, `path`, `fullCommandText` or `url`). Read the kind with PermissionRequest.tryGetKind.
       [<JsonPropertyName("input")>]
       Input: JsonElement option }
 
-/// Handler that decides whether to approve a tool invocation.
+module PermissionRequest =
+    /// The permission kind ("custom-tool", "read", "write", "shell", "url", "mcp", ...), read from Input.
+    let tryGetKind (request: PermissionRequest) : string option =
+        match request.Input with
+        | Some input when input.ValueKind = JsonValueKind.Object ->
+            match input.TryGetProperty("kind") with
+            | true, kind when kind.ValueKind = JsonValueKind.String -> Some (kind.GetString())
+            | _ -> None
+        | _ -> None
+
+    /// Build the handler's request from `permission.requested` data.permissionRequest.
+    let internal ofWire (permissionRequest: JsonElement option) : PermissionRequest =
+        let field (name: string) =
+            match permissionRequest with
+            | Some p when p.ValueKind = JsonValueKind.Object ->
+                match p.TryGetProperty(name) with
+                | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
+                | _ -> ""
+            | _ -> ""
+        { ToolName = field "toolName"
+          ToolCallId = field "toolCallId"
+          Input = permissionRequest }
+
+/// Handler that decides whether to approve a permission request.
 type PermissionRequestHandler = PermissionRequest -> Async<PermissionRequestResult>
 
 // ---------------------------------------------------------------------------
@@ -575,6 +603,49 @@ type ToolHandler = ToolInvocation -> Async<obj>
 type RegisteredTool =
     { Tool: Tool
       Handler: ToolHandler }
+
+/// Per-call state behind ToolInvocation.RequestId and ToolInvocation.ReportProgressAsync.
+type internal ToolInvocationState(requestId: string, report: string -> Async<unit>) =
+    let mutable active = true
+    member _.RequestId = requestId
+    member _.IsActive = active
+    /// Called once the handler returned or failed: later progress reports do nothing.
+    member _.Disable() = active <- false
+    member _.Report(message: string) = report message
+
+module internal ToolInvocationRegistry =
+    // Keyed by reference: only the invocation the SDK passed to the handler carries state.
+    let private states = System.Runtime.CompilerServices.ConditionalWeakTable<ToolInvocation, ToolInvocationState>()
+
+    let attach (invocation: ToolInvocation) (state: ToolInvocationState) = states.AddOrUpdate(invocation, state)
+
+    let tryGet (invocation: ToolInvocation) =
+        match states.TryGetValue(invocation) with
+        | true, state -> Some state
+        | _ -> None
+
+type ToolInvocation with
+    /// The runtime's pending external tool request id for this call (`requestId` of the
+    /// `external_tool.requested` event). None for invocations the SDK did not create, including
+    /// copies made with `{ invocation with ... }`.
+    member this.RequestId : string option =
+        ToolInvocationRegistry.tryGet this |> Option.map (fun state -> state.RequestId)
+
+    /// Report progress for this tool call (experimental). Sends `session.tools.reportProgress`;
+    /// the runtime turns each report into a `tool.execution_progress` session event
+    /// (ToolExecutionProgress) carrying this call's ToolCallId and the message verbatim.
+    /// Best-effort: failures (including runtimes without the method, such as CLI 1.0.113) are
+    /// swallowed and never fail the tool call. Calls after the handler returned or failed, after
+    /// the session or client disconnected, or on an invocation the SDK did not create do nothing.
+    member this.ReportProgressAsync(message: string) : Async<unit> =
+        async {
+            match ToolInvocationRegistry.tryGet this with
+            | Some state when state.IsActive ->
+                try
+                    do! state.Report message
+                with _ -> ()
+            | _ -> ()
+        }
 
 // ---------------------------------------------------------------------------
 // v3.0.0 upstream-sync feature types (SDK protocol 4)
@@ -1167,6 +1238,274 @@ module PermissionsExtensionApprovalsRevokeResult =
         { Revoked = JsonRead.tryBool result "revoked" |> Option.defaultValue false }
 
 // ---------------------------------------------------------------------------
+// v3.2.0: extension sources, host policy pre-check, permission capabilities,
+// runtime command catalog
+// ---------------------------------------------------------------------------
+
+/// Extension discovery sources (session option `extensionSources`). Only the members that are
+/// Some are sent; for example `{ ExtensionSources.empty with Plugins = Some false }` excludes
+/// plugin extension processes. Selecting sources neither enables extensions nor grants trust.
+type ExtensionSources =
+    { /// User-level extensions.
+      User: bool option
+      /// Project-level extensions.
+      Project: bool option
+      /// Extensions provided by installed plugins.
+      Plugins: bool option }
+
+module ExtensionSources =
+    /// No source overrides (every source keeps the runtime default).
+    let empty : ExtensionSources = { User = None; Project = None; Plugins = None }
+
+    /// Build the wire object with only the members that are set.
+    let toWire (sources: ExtensionSources) : IDictionary<string, obj> =
+        let wire = Dictionary<string, obj>()
+        sources.User |> Option.iter (fun v -> wire.["user"] <- box v)
+        sources.Project |> Option.iter (fun v -> wire.["project"] <- box v)
+        sources.Plugins |> Option.iter (fun v -> wire.["plugins"] <- box v)
+        wire :> IDictionary<string, obj>
+
+/// Decisions a host policy pre-check can return (HostPolicyPreCheckResult.Decision).
+module HostPolicyPreCheckDecision =
+    /// The request proceeds without prompting.
+    [<Literal>]
+    let Approve = "approve"
+    /// The request goes to the normal Assisted Permissions flow.
+    [<Literal>]
+    let Defer = "defer"
+
+/// A `hostPolicy.preCheck` request from the runtime (experimental).
+type HostPolicyPreCheckRequest =
+    { SessionId: string
+      /// Runtime-generated correlation id of the permission request.
+      RequestId: string
+      /// The exact permission request (same shape as `permission.requested` data.permissionRequest).
+      PermissionRequest: JsonElement
+      /// The exact user-facing gate (same shape as `permission.requested` data.promptRequest).
+      PromptRequest: JsonElement
+      /// Agent mode captured for the request, when available.
+      AgentMode: string option
+      /// The live policy revision whose decision the runtime will accept.
+      PolicyRevision: int64 }
+
+module HostPolicyPreCheckRequest =
+    let private nullElement =
+        use doc = JsonDocument.Parse("null")
+        doc.RootElement.Clone()
+
+    /// Parse `hostPolicy.preCheck` params. Returns None without a sessionId and a requestId.
+    let tryParse (parameters: JsonElement) : HostPolicyPreCheckRequest option =
+        let element (name: string) =
+            if parameters.ValueKind <> JsonValueKind.Object then nullElement
+            else
+                match parameters.TryGetProperty(name) with
+                | true, v -> v.Clone()
+                | _ -> nullElement
+        match JsonRead.tryString parameters "sessionId", JsonRead.tryString parameters "requestId" with
+        | Some sessionId, Some requestId ->
+            Some
+                { SessionId = sessionId
+                  RequestId = requestId
+                  PermissionRequest = element "permissionRequest"
+                  PromptRequest = element "promptRequest"
+                  AgentMode = JsonRead.tryString parameters "agentMode"
+                  PolicyRevision = JsonRead.tryInt64 parameters "policyRevision" |> Option.defaultValue 0L }
+        | _ -> None
+
+/// The host's pre-check answer: Decision is HostPolicyPreCheckDecision.Approve or .Defer, and
+/// PolicyRevision is the revision the decision was made with.
+type HostPolicyPreCheckResult =
+    { Decision: string
+      PolicyRevision: int64 }
+
+module HostPolicyPreCheckResult =
+    /// Build the `hostPolicy.preCheck` JSON-RPC result.
+    let toWire (result: HostPolicyPreCheckResult) : IDictionary<string, obj> =
+        let wire = Dictionary<string, obj>()
+        wire.["decision"] <- box result.Decision
+        wire.["policyRevision"] <- box result.PolicyRevision
+        wire :> IDictionary<string, obj>
+
+/// Decides a host policy pre-check without prompting and without side effects.
+type HostPolicyPreCheckHandler = HostPolicyPreCheckRequest -> Async<HostPolicyPreCheckResult>
+
+/// Session option HostPolicyPreCheck (experimental): a non-prompting host policy callback the
+/// runtime may consult before the Assisted Permissions judge for eligible path, read and
+/// custom-tool requests. Never sent in the create/resume payload.
+type HostPolicyPreCheckOptions =
+    { /// Host policy revision, 0 through 2^53 - 1.
+      PolicyRevision: int64
+      /// Answers `hostPolicy.preCheck` requests.
+      OnRequest: HostPolicyPreCheckHandler }
+
+/// Result of `session.permissions.getCapabilities`.
+type PermissionsCapabilities =
+    { /// Whether LLM-assisted approval is enabled for the session.
+      AssistedApproval: bool
+      /// Whether managed policy currently permits unconditional approval.
+      BypassPermissions: bool
+      /// Whether the session supports the `hostPolicy.preCheck` capability (None when not reported).
+      HostPolicyPreCheck: bool option }
+
+module PermissionsCapabilities =
+    /// Parse a `session.permissions.getCapabilities` result.
+    let parse (result: JsonElement) : PermissionsCapabilities =
+        { AssistedApproval = JsonRead.tryBool result "assistedApproval" |> Option.defaultValue false
+          BypassPermissions = JsonRead.tryBool result "bypassPermissions" |> Option.defaultValue false
+          HostPolicyPreCheck = JsonRead.tryBool result "hostPolicyPreCheck" }
+
+/// Host policy pre-check declaration sent with `session.permissions.configure`.
+type HostPolicyPreCheckDeclaration =
+    { /// Whether this connection declares the host policy pre-check (false disables it).
+      Enabled: bool
+      /// Host policy revision, 0 through 2^53 - 1.
+      PolicyRevision: int64 }
+
+/// Params of `session.permissions.configure`: a patch where every field is optional and only
+/// the fields that are Some are sent.
+type PermissionsConfigureParams =
+    { /// Auto-approve tool permission requests without prompting.
+      ApproveAllToolPermissionRequests: bool option
+      /// Auto-approve path/URL read permission requests.
+      ApproveAllReadPermissionRequests: bool option
+      /// Instructions appended to the assisted-approval judge's system prompt ("" clears them).
+      AssistedApprovalInstructions: string option
+      /// Declares that this connection's permission handler applies non-human host policy.
+      HostPolicyPermissionHandler: bool option
+      /// Declares (or disables) the host policy pre-check.
+      HostPolicyPreCheck: HostPolicyPreCheckDeclaration option }
+
+module PermissionsConfigureParams =
+    /// A patch that changes nothing.
+    let empty : PermissionsConfigureParams =
+        { ApproveAllToolPermissionRequests = None
+          ApproveAllReadPermissionRequests = None
+          AssistedApprovalInstructions = None
+          HostPolicyPermissionHandler = None
+          HostPolicyPreCheck = None }
+
+    /// Build the wire params (without sessionId) with only the fields that are set.
+    let toWire (parameters: PermissionsConfigureParams) : Dictionary<string, obj> =
+        let wire = Dictionary<string, obj>()
+        parameters.ApproveAllToolPermissionRequests |> Option.iter (fun v -> wire.["approveAllToolPermissionRequests"] <- box v)
+        parameters.ApproveAllReadPermissionRequests |> Option.iter (fun v -> wire.["approveAllReadPermissionRequests"] <- box v)
+        parameters.AssistedApprovalInstructions |> Option.iter (fun v -> wire.["assistedApprovalInstructions"] <- box v)
+        parameters.HostPolicyPermissionHandler |> Option.iter (fun v -> wire.["hostPolicyPermissionHandler"] <- box v)
+        parameters.HostPolicyPreCheck
+        |> Option.iter (fun v ->
+            let declaration = Dictionary<string, obj>()
+            declaration.["enabled"] <- box v.Enabled
+            declaration.["policyRevision"] <- box v.PolicyRevision
+            wire.["hostPolicyPreCheck"] <- box declaration)
+        wire
+
+/// A literal choice a slash command input accepts.
+type SlashCommandInputChoice =
+    { Name: string
+      Description: string }
+
+/// Input hint of a slash command.
+type SlashCommandInput =
+    { /// Hint shown when no input was provided.
+      Hint: string
+      /// Literal choices the input accepts, when offered.
+      Choices: SlashCommandInputChoice list option
+      /// Whether the command requires non-empty input.
+      Required: bool option
+      /// Completion hint, for example "directory".
+      Completion: string option
+      /// Whether the full text after the command name is passed as a single argument.
+      PreserveMultilineInput: bool option }
+
+/// A slash command in the runtime command catalog (`commands.list`).
+type SlashCommandInfo =
+    { /// Canonical command name without a leading slash.
+      Name: string
+      /// Human-readable description.
+      Description: string
+      /// "builtin" (implemented by the runtime), "skill" or "client" (registered by an SDK client).
+      Kind: string
+      /// Whether the command may run while an agent turn is active.
+      AllowDuringAgentExecution: bool
+      /// Display name, including the leading slash.
+      DisplayName: string option
+      /// Command source, such as runtime, skill, or protocol-client.
+      Source: string option
+      /// Canonical aliases without leading slashes.
+      Aliases: string list option
+      /// Optional input hint.
+      Input: SlashCommandInput option
+      /// Whether invoking it stops processing the queued commands.
+      StopsQueueProcessing: bool option
+      /// Whether the command can be the first message in a session.
+      AvailableAtSessionStart: bool option
+      /// Nested terminal argument grammar (ArgsSpec JSON).
+      CliArgsJson: string option
+      /// Skill that provides the command.
+      SkillName: string option
+      /// Plugin that provides the command.
+      PluginName: string option
+      /// Whether the command is experimental.
+      Experimental: bool option
+      /// Whether the command may be the target of `/every` / `/after` schedules.
+      Schedulable: bool option }
+
+/// Result of `commands.list` (CopilotClient.ListCommandsAsync).
+type CommandList =
+    { Commands: SlashCommandInfo list }
+
+module CommandList =
+    let private parseChoice (elem: JsonElement) : SlashCommandInputChoice option =
+        if elem.ValueKind <> JsonValueKind.Object then None
+        else
+            Some
+                { Name = JsonRead.tryString elem "name" |> Option.defaultValue ""
+                  Description = JsonRead.tryString elem "description" |> Option.defaultValue "" }
+
+    let private parseInput (elem: JsonElement) : SlashCommandInput =
+        let choices =
+            match elem.TryGetProperty("choices") with
+            | true, v when v.ValueKind = JsonValueKind.Array ->
+                Some (v.EnumerateArray() |> Seq.choose parseChoice |> Seq.toList)
+            | _ -> None
+        { Hint = JsonRead.tryString elem "hint" |> Option.defaultValue ""
+          Choices = choices
+          Required = JsonRead.tryBool elem "required"
+          Completion = JsonRead.tryString elem "completion"
+          PreserveMultilineInput = JsonRead.tryBool elem "preserveMultilineInput" }
+
+    let private parseCommand (elem: JsonElement) : SlashCommandInfo option =
+        if elem.ValueKind <> JsonValueKind.Object then None
+        else
+            Some
+                { Name = JsonRead.tryString elem "name" |> Option.defaultValue ""
+                  Description = JsonRead.tryString elem "description" |> Option.defaultValue ""
+                  Kind = JsonRead.tryString elem "kind" |> Option.defaultValue ""
+                  AllowDuringAgentExecution = JsonRead.tryBool elem "allowDuringAgentExecution" |> Option.defaultValue false
+                  DisplayName = JsonRead.tryString elem "displayName"
+                  Source = JsonRead.tryString elem "source"
+                  Aliases = JsonRead.tryStringList elem "aliases"
+                  Input = JsonRead.tryObject elem "input" |> Option.map parseInput
+                  StopsQueueProcessing = JsonRead.tryBool elem "stopsQueueProcessing"
+                  AvailableAtSessionStart = JsonRead.tryBool elem "availableAtSessionStart"
+                  CliArgsJson = JsonRead.tryString elem "cliArgsJson"
+                  SkillName = JsonRead.tryString elem "skillName"
+                  PluginName = JsonRead.tryString elem "pluginName"
+                  Experimental = JsonRead.tryBool elem "experimental"
+                  Schedulable = JsonRead.tryBool elem "schedulable" }
+
+    /// Parse a `commands.list` result.
+    let parse (result: JsonElement) : CommandList =
+        let commands =
+            if result.ValueKind <> JsonValueKind.Object then []
+            else
+                match result.TryGetProperty("commands") with
+                | true, v when v.ValueKind = JsonValueKind.Array ->
+                    v.EnumerateArray() |> Seq.choose parseCommand |> Seq.toList
+                | _ -> []
+        { Commands = commands }
+
+// ---------------------------------------------------------------------------
 // Client options
 // ---------------------------------------------------------------------------
 
@@ -1268,6 +1607,54 @@ type MCPHttpServerConfig =
       Url: string
       Headers: IDictionary<string, string> option }
 
+/// Values for an MCP server's `deferTools` (MCPStdioServerConfig.withDeferTools /
+/// MCPHttpServerConfig.withDeferTools). "never" keeps the server's tools in the model's initial
+/// tool list even when tool search is enabled; "auto" lets the runtime defer them behind tool
+/// search. Leave it unset to use the runtime default.
+module McpDeferTools =
+    [<Literal>]
+    let Auto = "auto"
+    [<Literal>]
+    let Never = "never"
+
+module MCPStdioServerConfig =
+    /// Build the `mcp.servers` wire entry (camelCase keys, unset options omitted).
+    let toWire (config: MCPStdioServerConfig) : IDictionary<string, obj> =
+        let wire = Dictionary<string, obj>()
+        config.Type |> Option.iter (fun v -> wire.["type"] <- box v)
+        wire.["command"] <- box config.Command
+        config.Args |> Option.iter (fun v -> wire.["args"] <- box v)
+        config.Env |> Option.iter (fun v -> wire.["env"] <- box (Dictionary<string, string>(v)))
+        config.Cwd |> Option.iter (fun v -> wire.["cwd"] <- box v)
+        config.Tools |> Option.iter (fun v -> wire.["tools"] <- box v)
+        config.Timeout |> Option.iter (fun v -> wire.["timeout"] <- box v)
+        wire :> IDictionary<string, obj>
+
+    /// The wire entry with `deferTools` set (McpDeferTools.Auto or McpDeferTools.Never). Put the
+    /// result in SessionConfig.McpServers.
+    let withDeferTools (deferTools: string) (config: MCPStdioServerConfig) : IDictionary<string, obj> =
+        let wire = toWire config
+        wire.["deferTools"] <- box deferTools
+        wire
+
+module MCPHttpServerConfig =
+    /// Build the `mcp.servers` wire entry (camelCase keys, unset options omitted).
+    let toWire (config: MCPHttpServerConfig) : IDictionary<string, obj> =
+        let wire = Dictionary<string, obj>()
+        wire.["type"] <- box config.Type
+        wire.["url"] <- box config.Url
+        config.Headers |> Option.iter (fun v -> wire.["headers"] <- box (Dictionary<string, string>(v)))
+        config.Tools |> Option.iter (fun v -> wire.["tools"] <- box v)
+        config.Timeout |> Option.iter (fun v -> wire.["timeout"] <- box v)
+        wire :> IDictionary<string, obj>
+
+    /// The wire entry with `deferTools` set (McpDeferTools.Auto or McpDeferTools.Never). Put the
+    /// result in SessionConfig.McpServers.
+    let withDeferTools (deferTools: string) (config: MCPHttpServerConfig) : IDictionary<string, obj> =
+        let wire = toWire config
+        wire.["deferTools"] <- box deferTools
+        wire
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -1278,6 +1665,19 @@ type CommandDefinition =
       Description: string option
       /// JSON Schema describing the command's arguments.
       ArgsSchema: IDictionary<string, obj> option }
+
+/// A registered slash command being run (`command.execute`).
+type CommandContext =
+    { SessionId: string
+      /// The full command text, for example "/deploy production".
+      Command: string
+      /// The command name without the leading slash.
+      CommandName: string
+      /// The raw argument string after the command name.
+      Args: string }
+
+/// Runs a registered slash command (SessionConfig.OnCommand). Raise to report a failure.
+type CommandHandler = CommandContext -> Async<unit>
 
 // ---------------------------------------------------------------------------
 // Response format / image options
@@ -1515,7 +1915,19 @@ type SessionConfig =
       /// Persists agent memories (sends state.hasMemoryStore).
       OnStoreMemory: StoreMemoryHandler option
       /// Answers ask_user requests (`userInput.request`; sends interaction.requestUserInput).
-      OnUserInputRequest: UserInputHandler option }
+      OnUserInputRequest: UserInputHandler option
+      // --- v3.2.0 session options ---
+      /// Runs the slash commands declared in Commands (`command.execute`); match on
+      /// CommandContext.CommandName. Commands without a handler answer "Unknown command: <name>".
+      OnCommand: CommandHandler option
+      /// Extension discovery sources (root-level `extensionSources`); only set members are sent.
+      ExtensionSources: ExtensionSources option
+      /// Standalone extension.mjs / extension.cjs / extension.js modules trusted by the host
+      /// (root-level `extensionPaths`). Sent whenever Some, including Some []. Relative paths
+      /// resolve against the session working directory.
+      ExtensionPaths: string list option
+      /// Host policy pre-check callback (experimental; never sent in the create payload).
+      HostPolicyPreCheck: HostPolicyPreCheckOptions option }
 
 module SessionConfig =
     /// Approve all permission requests automatically.
@@ -1595,7 +2007,11 @@ module SessionConfig =
           CapiEnabled = None
           OnShellAuthenticationRequest = None
           OnStoreMemory = None
-          OnUserInputRequest = None }
+          OnUserInputRequest = None
+          OnCommand = None
+          ExtensionSources = None
+          ExtensionPaths = None
+          HostPolicyPreCheck = None }
 
 // ---------------------------------------------------------------------------
 // Resume session configuration
@@ -1672,7 +2088,21 @@ type ResumeSessionConfig =
       /// Persists agent memories (sends state.hasMemoryStore).
       OnStoreMemory: StoreMemoryHandler option
       /// Answers ask_user requests (`userInput.request`; sends interaction.requestUserInput).
-      OnUserInputRequest: UserInputHandler option }
+      OnUserInputRequest: UserInputHandler option
+      // --- v3.2.0 session options ---
+      /// Handler for elicitation requests (`elicitation.requested`; sends interaction.requestElicitation).
+      OnElicitationRequest: ElicitationHandler option
+      /// Slash commands registered for the resumed session (interaction.commands).
+      Commands: CommandDefinition list option
+      /// Runs the slash commands declared in Commands (`command.execute`).
+      OnCommand: CommandHandler option
+      /// Extension discovery sources (root-level `extensionSources`). Warm resumes cannot change them.
+      ExtensionSources: ExtensionSources option
+      /// Host-trusted extension module paths (root-level `extensionPaths`). Sent whenever Some;
+      /// Some [] removes the entries supplied earlier.
+      ExtensionPaths: string list option
+      /// Host policy pre-check callback (experimental). Re-supply it on every resume.
+      HostPolicyPreCheck: HostPolicyPreCheckOptions option }
 
 module ResumeSessionConfig =
     /// Resume configuration for sessionId with approveAll and every option unset.
@@ -1710,7 +2140,13 @@ module ResumeSessionConfig =
           CapiEnabled = None
           OnShellAuthenticationRequest = None
           OnStoreMemory = None
-          OnUserInputRequest = None }
+          OnUserInputRequest = None
+          OnElicitationRequest = None
+          Commands = None
+          OnCommand = None
+          ExtensionSources = None
+          ExtensionPaths = None
+          HostPolicyPreCheck = None }
 
 // ---------------------------------------------------------------------------
 // Tool result
@@ -1750,6 +2186,25 @@ module ToolResultObject =
           ResultType = "failure"
           BinaryResultsForLlm = None
           Error = Some errorMsg }
+
+    /// Build the `session.tools.handlePendingToolCall` result object (unset options omitted).
+    let toWire (result: ToolResultObject) : IDictionary<string, obj> =
+        let wire = Dictionary<string, obj>()
+        wire.["textResultForLlm"] <- box result.TextResultForLlm
+        wire.["resultType"] <- box result.ResultType
+        result.BinaryResultsForLlm
+        |> Option.iter (fun binaries ->
+            wire.["binaryResultsForLlm"] <-
+                box (
+                    binaries
+                    |> List.map (fun b ->
+                        let entry = Dictionary<string, obj>()
+                        entry.["data"] <- box b.Data
+                        entry.["mimeType"] <- box b.MimeType
+                        entry.["type"] <- box b.Type
+                        entry)))
+        result.Error |> Option.iter (fun v -> wire.["error"] <- box v)
+        wire :> IDictionary<string, obj>
 
 // ---------------------------------------------------------------------------
 // Session events (discriminated union)
@@ -1806,6 +2261,16 @@ type ToolShellOutputData =
       [<JsonPropertyName("stream")>]
       Stream: string option }
 
+/// Data payload for a "tool.execution_progress" event: a progress report for a running tool
+/// call (for example one sent with ToolInvocation.ReportProgressAsync).
+type ToolExecutionProgressData =
+    { /// Tool call the progress belongs to.
+      [<JsonPropertyName("toolCallId")>]
+      ToolCallId: string
+      /// The progress message, verbatim.
+      [<JsonPropertyName("progressMessage")>]
+      ProgressMessage: string }
+
 /// All session events emitted by the Copilot CLI, represented as a discriminated union.
 type SessionEvent =
     | AssistantMessage of AssistantMessageData
@@ -1815,6 +2280,7 @@ type SessionEvent =
     | ToolExecutionStart of ToolExecutionStartData
     | ToolExecutionComplete of ToolExecutionCompleteData
     | ToolShellOutput of ToolShellOutputData
+    | ToolExecutionProgress of ToolExecutionProgressData
     | SessionIdle
     | SessionCompactionStart of SessionCompactionData
     | SessionCompactionComplete of SessionCompactionData
@@ -1851,6 +2317,7 @@ module SessionEvent =
         | "tool.execution_start" -> ToolExecutionStart (deserializeAs raw)
         | "tool.execution_complete" -> ToolExecutionComplete (deserializeAs raw)
         | "tool.shell_output" -> ToolShellOutput (deserializeAs raw)
+        | "tool.execution_progress" -> ToolExecutionProgress (deserializeAs raw)
         | "session.idle" -> SessionIdle
         | "session.compaction_start" -> SessionCompactionStart (deserializeAs raw)
         | "session.compaction_complete" -> SessionCompactionComplete (deserializeAs raw)
@@ -1864,6 +2331,61 @@ type SessionEventEnvelope =
       AgentId: string option
       Ephemeral: bool option
       Event: SessionEvent }
+
+module internal SessionEventEnvelopeMetadata =
+    // Keyed by reference, so a parsed envelope carries occurredAt without a new record field.
+    let occurredAt = System.Runtime.CompilerServices.ConditionalWeakTable<SessionEventEnvelope, string>()
+
+type SessionEventEnvelope with
+    /// ISO 8601 time the event originally happened (wire `occurredAt`), when the runtime sent it.
+    /// Set on copies of events recorded later, such as a sub-agent's event forwarded to its parent:
+    /// Timestamp is when the copy was recorded and OccurredAt is when the event happened. Available
+    /// on envelopes from SessionEventEnvelope.parse and CopilotSession.OnEnvelope (None on envelopes
+    /// you construct or copy with `{ envelope with ... }`).
+    member this.OccurredAt : string option =
+        match SessionEventEnvelopeMetadata.occurredAt.TryGetValue(this) with
+        | true, value -> Some value
+        | _ -> None
+
+module SessionEventEnvelope =
+    /// Parse one session event as sent on the wire (`{ id, timestamp, parentId, agentId,
+    /// ephemeral, occurredAt, type, data }`, the `event` member of a `session.event` notification).
+    let parse (eventJson: JsonElement) : SessionEventEnvelope =
+        let tryString (name: string) =
+            if eventJson.ValueKind <> JsonValueKind.Object then None
+            else
+                match eventJson.TryGetProperty(name) with
+                | true, v when v.ValueKind = JsonValueKind.String -> Some (v.GetString())
+                | _ -> None
+        let eventType = tryString "type" |> Option.defaultValue "unknown"
+        let data =
+            if eventJson.ValueKind <> JsonValueKind.Object then None
+            else
+                match eventJson.TryGetProperty("data") with
+                | true, d -> Some (d.Clone())
+                | _ -> None
+        let evt =
+            try
+                SessionEvent.parse eventType data
+            with _ ->
+                UnknownEvent (eventType, data)
+        let ephemeral =
+            if eventJson.ValueKind <> JsonValueKind.Object then None
+            else
+                match eventJson.TryGetProperty("ephemeral") with
+                | true, v when v.ValueKind = JsonValueKind.True -> Some true
+                | true, v when v.ValueKind = JsonValueKind.False -> Some false
+                | _ -> None
+        let envelope =
+            { Id = tryString "id" |> Option.defaultValue ""
+              Timestamp = tryString "timestamp" |> Option.defaultValue ""
+              ParentId = tryString "parentId"
+              AgentId = tryString "agentId"
+              Ephemeral = ephemeral
+              Event = evt }
+        tryString "occurredAt"
+        |> Option.iter (fun value -> SessionEventEnvelopeMetadata.occurredAt.AddOrUpdate(envelope, value))
+        envelope
 
 // ---------------------------------------------------------------------------
 // Model info
@@ -1947,7 +2469,7 @@ module SessionWire =
         set [ "sessionId"; "model"; "name"; "clientName"; "workingDirectory"; "configDirectory"
               "enableConfigDiscovery"; "systemMessage"; "diagnostics"; "lifecycleDiagnostics"; "cloud"
               "traceparent"; "tracestate"; "suppressResumeEvent"; "continuePendingWork"
-              "allowTranscriptRecovery"; "requestedEnvironmentVariables" ]
+              "allowTranscriptRecovery"; "requestedEnvironmentVariables"; "extensionSources"; "extensionPaths" ]
 
     /// Feature groups. A flat key with one of these names and an object value
     /// is an already-grouped object whose members win over flat keys.

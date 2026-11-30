@@ -13,6 +13,11 @@ Namespace GitHub.Copilot.SDK
     ''' resumed via <see cref="CopilotClient.ResumeSessionAsync"/>.
     ''' Disposing a session releases in-memory resources but preserves session data
     ''' on disk so the conversation can be resumed later.
+    ''' Under SDK protocol 4 the runtime broadcasts custom tool calls, permission prompts,
+    ''' elicitations, slash commands and MCP OAuth requests as session events
+    ''' (<c>external_tool.requested</c>, <c>permission.requested</c>, <c>elicitation.requested</c>,
+    ''' <c>command.execute</c>, <c>mcp.oauth_required</c>). The session runs the matching handler
+    ''' off the transport's read loop and answers with the corresponding session RPC.
     ''' </remarks>
     Public Class CopilotSession
         Implements IDisposable
@@ -20,8 +25,12 @@ Namespace GitHub.Copilot.SDK
         Private ReadOnly _rpc As JsonRpcClient
         Private ReadOnly _eventHandlers As New List(Of Action(Of SessionEvent))
         Private ReadOnly _handlersLock As New Object()
-        Private ReadOnly _toolHandlers As New Dictionary(Of String, Func(Of Object, Task(Of String)))
+        Private ReadOnly _toolHandlers As New System.Collections.Concurrent.ConcurrentDictionary(Of String, DefineTool)
         Private ReadOnly _pendingShellAuthentications As New System.Collections.Concurrent.ConcurrentDictionary(Of String, CancellationTokenSource)
+        ' External tool requests this session is running, keyed by requestId. An entry is removed
+        ' (claimed) right before the answer is sent, so a later external_tool.completed for the same
+        ' request is not mistaken for a cancellation.
+        Private ReadOnly _pendingExternalTools As New System.Collections.Concurrent.ConcurrentDictionary(Of String, Object)
         Private _permissionHandler As PermissionHandler
         Private _exitPlanModeHandler As ExitPlanModeHandler
         Private _traceContextProvider As TraceContextProvider
@@ -30,7 +39,13 @@ Namespace GitHub.Copilot.SDK
         Private _shellAuthenticationHandler As ShellAuthenticationHandler
         Private _storeMemoryHandler As Func(Of StoredMemory, Task)
         Private _userInputHandler As Func(Of UserInputRequest, Task(Of UserInputResponse))
+        Private _elicitationHandler As Func(Of ElicitationRequest, Task(Of ElicitationResponse))
+        Private _commands As New Dictionary(Of String, CommandDefinition)
+        Private _mcpAuthHandler As Func(Of McpAuthRequest, Task(Of String))
+        Private _hostPolicyPreCheckHandler As Func(Of HostPolicyPreCheckRequest, Task(Of HostPolicyPreCheckResult))
+        Private _eventSubscription As IDisposable
         Private _onDetached As Action
+        Private _disconnected As Boolean = False
         Private _disposed As Boolean = False
 
         ''' <summary>Gets the unique identifier for this session.</summary>
@@ -196,12 +211,13 @@ Namespace GitHub.Copilot.SDK
         ' -----------------------------------------------------------------------
 
         ''' <summary>
-        ''' Registers a tool handler that the assistant can invoke.
+        ''' Registers a tool handler that the assistant can invoke. Its handler runs when the runtime
+        ''' broadcasts <c>external_tool.requested</c> for the tool name.
         ''' </summary>
         ''' <param name="tool">The tool definition.</param>
         Public Sub RegisterTool(tool As DefineTool)
             If tool Is Nothing Then Throw New ArgumentNullException(NameOf(tool))
-            _toolHandlers(tool.Name) = tool.Handler
+            _toolHandlers(tool.Name) = tool
         End Sub
 
         ''' <summary>
@@ -272,6 +288,7 @@ Namespace GitHub.Copilot.SDK
             If fallback Then
                 Await _rpc.InvokeAsync(Of Object)("session.destroy", request, cancellationToken)
             End If
+            MarkDisconnected()
             CancelPendingShellAuthentications()
             Dim onDetached = _onDetached
             _onDetached = Nothing
@@ -320,6 +337,37 @@ Namespace GitHub.Copilot.SDK
                 "session.permissions.setMode", New With {.sessionId = SessionId, .mode = mode}, cancellationToken)
         End Function
 
+        ''' <summary>
+        ''' Gets the session's permission capabilities (<c>session.permissions.getCapabilities</c>, experimental).
+        ''' </summary>
+        Public Async Function GetPermissionCapabilitiesAsync(Optional cancellationToken As CancellationToken = Nothing) As Task(Of PermissionsCapabilities)
+            ThrowIfDisposed()
+            Dim result = Await _rpc.InvokeAsync(Of PermissionsCapabilities)(
+                "session.permissions.getCapabilities",
+                New Dictionary(Of String, Object) From {{"sessionId", SessionId}},
+                cancellationToken)
+            Return If(result, New PermissionsCapabilities())
+        End Function
+
+        ''' <summary>
+        ''' Patches the session's permission policy (<c>session.permissions.configure</c>, experimental).
+        ''' Only the members that are set are sent. Returns the runtime's <c>success</c> flag.
+        ''' </summary>
+        Public Async Function ConfigurePermissionsAsync(
+            parameters As PermissionsConfigureParams,
+            Optional cancellationToken As CancellationToken = Nothing) As Task(Of Boolean)
+
+            ThrowIfDisposed()
+            If parameters Is Nothing Then Throw New ArgumentNullException(NameOf(parameters))
+            Dim payload = parameters.ToWire()
+            payload("sessionId") = SessionId
+            Dim result = Await _rpc.InvokeAsync(Of JsonElement)("session.permissions.configure", payload, cancellationToken)
+            Dim success As JsonElement = Nothing
+            Return result.ValueKind = JsonValueKind.Object AndAlso
+                   result.TryGetProperty("success", success) AndAlso
+                   success.ValueKind = JsonValueKind.True
+        End Function
+
         ' -----------------------------------------------------------------------
         '  Host callbacks (hooks, shell authentication, memory store)
         ' -----------------------------------------------------------------------
@@ -349,6 +397,63 @@ Namespace GitHub.Copilot.SDK
         ''' <summary>Registers a callback run once after the session is detached.</summary>
         Friend Sub SetDetachedCallback(callback As Action)
             _onDetached = callback
+        End Sub
+
+        ''' <summary>Registers the elicitation handler (<c>elicitation.requested</c>).</summary>
+        Friend Sub SetElicitationHandler(handler As Func(Of ElicitationRequest, Task(Of ElicitationResponse)))
+            _elicitationHandler = handler
+        End Sub
+
+        ''' <summary>Registers the slash commands this session runs (<c>command.execute</c>).</summary>
+        Friend Sub SetCommands(commands As List(Of CommandDefinition))
+            Dim byName As New Dictionary(Of String, CommandDefinition)
+            If commands IsNot Nothing Then
+                For Each definition In commands
+                    If definition IsNot Nothing AndAlso Not String.IsNullOrEmpty(definition.Name) Then byName(definition.Name) = definition
+                Next
+            End If
+            _commands = byName
+        End Sub
+
+        ''' <summary>Registers the MCP OAuth handler (<c>mcp.oauth_required</c>).</summary>
+        Friend Sub SetMcpAuthHandler(handler As Func(Of McpAuthRequest, Task(Of String)))
+            _mcpAuthHandler = handler
+        End Sub
+
+        ''' <summary>Registers the host policy pre-check handler (<c>hostPolicy.preCheck</c>).</summary>
+        Friend Sub SetHostPolicyPreCheckHandler(handler As Func(Of HostPolicyPreCheckRequest, Task(Of HostPolicyPreCheckResult)))
+            _hostPolicyPreCheckHandler = handler
+        End Sub
+
+        ''' <summary>
+        ''' Answers a <c>hostPolicy.preCheck</c> request. Without a handler (or after a disconnect) the
+        ''' request fails with -32600 "Host policy pre-check owner is unavailable".
+        ''' </summary>
+        Friend Async Function HandleHostPolicyPreCheckAsync(request As HostPolicyPreCheckRequest) As Task(Of HostPolicyPreCheckResult)
+            Dim handler = _hostPolicyPreCheckHandler
+            If handler Is Nothing OrElse _disconnected Then
+                Throw New RpcRequestException(-32600, "Host policy pre-check owner is unavailable")
+            End If
+            Dim result = Await handler(request)
+            If result Is Nothing Then Throw New InvalidOperationException("Host policy pre-check handler returned no result")
+            Return result
+        End Function
+
+        ''' <summary>Whether the session was disconnected.</summary>
+        Friend ReadOnly Property IsDisconnected As Boolean
+            Get
+                Return _disconnected
+            End Get
+        End Property
+
+        ''' <summary>
+        ''' Stops answering broadcast requests: pending tool calls are dropped, the host policy
+        ''' pre-check is cleared, and later progress reports do nothing.
+        ''' </summary>
+        Friend Sub MarkDisconnected()
+            _disconnected = True
+            _hostPolicyPreCheckHandler = Nothing
+            _pendingExternalTools.Clear()
         End Sub
 
         ''' <summary>
@@ -453,24 +558,39 @@ Namespace GitHub.Copilot.SDK
         End Function
 
         ' -----------------------------------------------------------------------
-        '  Internal notification routing
+        '  Internal notification routing (SDK protocol 4 event path)
         ' -----------------------------------------------------------------------
 
         Private Sub SetupNotificationHandlers()
-            _rpc.OnNotification("session.event", Sub(params)
-                                                     Dim evt = DeserializeEvent(params)
-                                                     If evt Is Nothing Then Return
-                                                     If evt.SessionId <> SessionId Then Return
-                                                     DispatchEvent(evt)
-                                                 End Sub)
+            _eventSubscription = _rpc.OnNotification("session.event", AddressOf OnSessionEventNotification)
+        End Sub
 
-            _rpc.OnNotification("session.toolCall", Sub(params)
-                                                        HandleToolCall(params)
-                                                    End Sub)
+        ''' <summary>
+        ''' Handles a <c>session.event</c> notification (<c>{ sessionId, event }</c>): broadcast requests
+        ''' start their handlers off the read loop, then subscribers see the event.
+        ''' </summary>
+        Private Sub OnSessionEventNotification(params As JsonElement)
+            If params.ValueKind <> JsonValueKind.Object Then Return
+            Dim eventElement As JsonElement = Nothing
+            If Not params.TryGetProperty("event", eventElement) OrElse eventElement.ValueKind <> JsonValueKind.Object Then
+                eventElement = params
+            End If
+            Dim eventSessionId = ReadString(params, "sessionId")
+            If eventSessionId Is Nothing Then eventSessionId = ReadString(eventElement, "sessionId")
+            If eventSessionId <> SessionId Then Return
+            eventElement = eventElement.Clone()
 
-            _rpc.OnNotification("session.permissionRequest", Sub(params)
-                                                                 HandlePermissionRequest(params)
-                                                             End Sub)
+            Dim eventType = ReadString(eventElement, "type")
+            Dim data As JsonElement = Nothing
+            If Not _disconnected AndAlso eventType IsNot Nothing AndAlso
+               eventElement.TryGetProperty("data", data) AndAlso data.ValueKind = JsonValueKind.Object Then
+                HandleBroadcastEvent(eventType, data)
+            End If
+
+            Dim evt = DeserializeEvent(eventElement)
+            If evt Is Nothing Then Return
+            evt.SessionId = eventSessionId
+            DispatchEvent(evt)
         End Sub
 
         Private Sub DispatchEvent(evt As SessionEvent)
@@ -488,13 +608,13 @@ Namespace GitHub.Copilot.SDK
             Next
         End Sub
 
-        Private Function DeserializeEvent(params As JsonElement) As SessionEvent
+        Private Function DeserializeEvent(eventElement As JsonElement) As SessionEvent
             Try
                 Dim typeProp As JsonElement = Nothing
-                If Not params.TryGetProperty("type", typeProp) Then Return Nothing
+                If Not eventElement.TryGetProperty("type", typeProp) Then Return Nothing
 
                 Dim eventType = typeProp.GetString()
-                Dim raw = params.GetRawText()
+                Dim raw = eventElement.GetRawText()
 
                 Select Case eventType
                     Case "assistant.message"
@@ -507,14 +627,14 @@ Namespace GitHub.Copilot.SDK
                         Return JsonSerializer.Deserialize(Of SessionIdleEvent)(raw)
                     Case "session.error"
                         Return JsonSerializer.Deserialize(Of SessionErrorEvent)(raw)
-                    Case "tool.call"
-                        Return JsonSerializer.Deserialize(Of ToolCallEvent)(raw)
                     Case "session.compaction_start"
                         Return JsonSerializer.Deserialize(Of SessionCompactionStartEvent)(raw)
                     Case "session.compaction_complete"
                         Return JsonSerializer.Deserialize(Of SessionCompactionCompleteEvent)(raw)
                     Case "tool.shell_output"
                         Return JsonSerializer.Deserialize(Of ToolShellOutputEvent)(raw)
+                    Case "tool.execution_progress"
+                        Return JsonSerializer.Deserialize(Of ToolExecutionProgressEvent)(raw)
                     Case Else
                         Return JsonSerializer.Deserialize(Of SessionEvent)(raw)
                 End Select
@@ -523,66 +643,349 @@ Namespace GitHub.Copilot.SDK
             End Try
         End Function
 
-        Private Sub HandleToolCall(params As JsonElement)
+        Private Shared Function ReadString(element As JsonElement, name As String) As String
+            Dim prop As JsonElement = Nothing
+            If element.ValueKind = JsonValueKind.Object AndAlso element.TryGetProperty(name, prop) AndAlso
+               prop.ValueKind = JsonValueKind.String Then
+                Return prop.GetString()
+            End If
+            Return Nothing
+        End Function
+
+        Private Shared Function ReadBool(element As JsonElement, name As String) As Boolean?
+            Dim prop As JsonElement = Nothing
+            If element.ValueKind = JsonValueKind.Object AndAlso element.TryGetProperty(name, prop) Then
+                If prop.ValueKind = JsonValueKind.True Then Return True
+                If prop.ValueKind = JsonValueKind.False Then Return False
+            End If
+            Return Nothing
+        End Function
+
+        Private Shared Function ReadElement(element As JsonElement, name As String) As JsonElement?
+            Dim prop As JsonElement = Nothing
+            If element.ValueKind = JsonValueKind.Object AndAlso element.TryGetProperty(name, prop) AndAlso
+               prop.ValueKind <> JsonValueKind.Null Then
+                Return prop.Clone()
+            End If
+            Return Nothing
+        End Function
+
+        Private Shared Function ErrorMessage(ex As Exception) As String
+            Dim inner = If(TypeOf ex Is AggregateException AndAlso ex.InnerException IsNot Nothing, ex.InnerException, ex)
+            ' An empty error reads as no error, so the call would count as a success.
+            Return If(String.IsNullOrEmpty(inner.Message), inner.GetType().Name, inner.Message)
+        End Function
+
+        Private Function SessionPayload(requestId As String) As Dictionary(Of String, Object)
+            Return New Dictionary(Of String, Object) From {
+                {"sessionId", SessionId},
+                {"requestId", requestId}
+            }
+        End Function
+
+        ''' <summary>
+        ''' Sends a session RPC whose answer may be <c>{ success: false }</c> (another connection answered
+        ''' first, or the request is gone). That is not an error and is not raised.
+        ''' </summary>
+        Private Async Function SendAnswerAsync(method As String, payload As Dictionary(Of String, Object)) As Task
+            Await _rpc.InvokeAsync(Of JsonElement)(method, payload)
+        End Function
+
+        ''' <summary>Handles broadcast request events. Handlers run on the thread pool, never on the read loop.</summary>
+        Private Sub HandleBroadcastEvent(eventType As String, data As JsonElement)
+            Select Case eventType
+                Case "external_tool.requested"
+                    OnExternalToolRequested(data)
+                Case "external_tool.completed"
+                    ' Still running and not claimed: stop tracking it, so it is not answered.
+                    Dim requestId = ReadString(data, "requestId")
+                    Dim removed As Object = Nothing
+                    If requestId IsNot Nothing Then _pendingExternalTools.TryRemove(requestId, removed)
+                Case "permission.requested"
+                    OnPermissionRequested(data)
+                Case "elicitation.requested"
+                    OnElicitationRequested(data)
+                Case "command.execute"
+                    OnCommandExecute(data)
+                Case "mcp.oauth_required"
+                    OnMcpOAuthRequired(data)
+            End Select
+        End Sub
+
+        ' ----- custom tools -----
+
+        Private Sub OnExternalToolRequested(data As JsonElement)
+            ' Another connection may own the tool: never answer for a tool this session lacks.
+            If ReadBool(data, "hasHandler").GetValueOrDefault(True) = False Then Return
+            Dim requestId = ReadString(data, "requestId")
+            Dim toolName = ReadString(data, "toolName")
+            If requestId Is Nothing OrElse toolName Is Nothing Then Return
+            Dim tool As DefineTool = Nothing
+            If Not _toolHandlers.TryGetValue(toolName, tool) Then Return
+            If tool.Handler Is Nothing AndAlso tool.InvocationHandler Is Nothing Then Return
+            Dim claim As New Object()
+            ' A requestId already in flight is a duplicate.
+            If Not _pendingExternalTools.TryAdd(requestId, claim) Then Return
+            Dim toolCallId = If(ReadString(data, "toolCallId"), "")
+            Dim argumentsElement = ReadElement(data, "arguments")
+            Dim arguments = If(argumentsElement.HasValue, argumentsElement.Value, New JsonElement())
+            Task.Run(Function() ExecuteToolAndRespondAsync(requestId, toolCallId, toolName, arguments, tool, claim))
+        End Sub
+
+        Private Function ClaimExternalTool(requestId As String, claim As Object) As Boolean
+            Return Not _disconnected AndAlso
+                   _pendingExternalTools.TryRemove(New KeyValuePair(Of String, Object)(requestId, claim))
+        End Function
+
+        Private Async Function SendToolAnswerAsync(requestId As String, key As String, value As Object) As Task
+            Dim payload = SessionPayload(requestId)
+            payload(key) = value
+            Await SendAnswerAsync("session.tools.handlePendingToolCall", payload)
+        End Function
+
+        Private Async Function ExecuteToolAndRespondAsync(
+            requestId As String,
+            toolCallId As String,
+            toolName As String,
+            arguments As JsonElement,
+            tool As DefineTool,
+            claim As Object) As Task
+
+            Try
+                Dim invocation As New ToolInvocation(
+                    Async Function(message As String) As Task
+                        If _disconnected Then Return
+                        Dim payload = SessionPayload(requestId)
+                        payload("message") = message
+                        ' Progress is best-effort: older runtimes answer method-not-found.
+                        Try
+                            Await SendAnswerAsync("session.tools.reportProgress", payload)
+                        Catch
+                        End Try
+                    End Function) With {
+                    .SessionId = SessionId,
+                    .ToolCallId = toolCallId,
+                    .ToolName = toolName,
+                    .Arguments = arguments,
+                    .RequestId = requestId
+                }
+
+                Dim result As String = Nothing
+                Dim failure As String = Nothing
+                Try
+                    If tool.InvocationHandler IsNot Nothing Then
+                        result = Await tool.InvocationHandler(arguments, invocation)
+                    Else
+                        result = Await tool.Handler(arguments)
+                    End If
+                Catch ex As Exception
+                    failure = ErrorMessage(ex)
+                Finally
+                    ' A handler can keep its invocation: reports after it returned do nothing.
+                    invocation.Disable()
+                End Try
+
+                ' Answer only a call this session still owns (external_tool.completed or a disconnect
+                ' stops tracking it).
+                If Not ClaimExternalTool(requestId, claim) Then Return
+                Dim deliveryFailure As String = Nothing
+                Try
+                    If failure Is Nothing Then
+                        Await SendToolAnswerAsync(requestId, "result", If(result, ""))
+                    Else
+                        Await SendToolAnswerAsync(requestId, "error", failure)
+                    End If
+                Catch ex As Exception
+                    deliveryFailure = ErrorMessage(ex)
+                End Try
+                If deliveryFailure IsNot Nothing AndAlso Not _disconnected Then
+                    ' The runtime is still waiting on the call: answer it with the delivery failure.
+                    Try
+                        Await SendToolAnswerAsync(requestId, "error", deliveryFailure)
+                    Catch
+                    End Try
+                End If
+            Catch
+                ' Never let a background failure escape.
+            Finally
+                _pendingExternalTools.TryRemove(New KeyValuePair(Of String, Object)(requestId, claim))
+            End Try
+        End Function
+
+        ' ----- permissions -----
+
+        Private Sub OnPermissionRequested(data As JsonElement)
+            ' Already resolved by a permissionRequest hook: no client action is needed.
+            If ReadBool(data, "resolvedByHook").GetValueOrDefault(False) Then Return
+            Dim handler = _permissionHandler
+            Dim requestId = ReadString(data, "requestId")
+            If handler Is Nothing OrElse requestId Is Nothing Then Return
+
+            Dim permissionRequest = ReadElement(data, "permissionRequest")
+            Dim kind As String = Nothing
+            Dim toolName As String = Nothing
+            Dim toolCallId As String = Nothing
+            Dim description As String = Nothing
+            Dim args As JsonElement? = Nothing
+            If permissionRequest.HasValue Then
+                kind = ReadString(permissionRequest.Value, "kind")
+                toolName = ReadString(permissionRequest.Value, "toolName")
+                toolCallId = ReadString(permissionRequest.Value, "toolCallId")
+                description = If(ReadString(permissionRequest.Value, "toolDescription"), ReadString(permissionRequest.Value, "intention"))
+                args = ReadElement(permissionRequest.Value, "args")
+            End If
+            Dim request As New PermissionRequest With {
+                .Kind = kind,
+                .Type = kind,
+                .ToolName = toolName,
+                .Tool = toolName,
+                .ToolCallId = toolCallId,
+                .Description = description,
+                .Input = If(args.HasValue, CObj(args.Value), Nothing),
+                .RequestId = requestId,
+                .SessionId = SessionId,
+                .PermissionRequestJson = permissionRequest,
+                .PromptRequest = ReadElement(data, "promptRequest"),
+                .AgentMode = ReadString(data, "agentMode"),
+                .PermissionMode = ReadString(data, "permissionMode")
+            }
+            Task.Run(Function() ExecutePermissionAndRespondAsync(requestId, request, handler))
+        End Sub
+
+        Private Async Function ExecutePermissionAndRespondAsync(requestId As String, request As PermissionRequest, handler As PermissionHandler) As Task
+            Dim failed = False
+            Try
+                Dim response = Await handler(request)
+                Dim kind = PermissionDecisionKind.ToWireKind(response)
+                If kind = PermissionDecisionKind.NoResult OrElse _disconnected Then Return
+                Dim result As New Dictionary(Of String, Object) From {{"kind", kind}}
+                If kind = PermissionDecisionKind.Reject AndAlso Not String.IsNullOrEmpty(response?.Reason) Then
+                    result("feedback") = response.Reason
+                End If
+                Dim payload = SessionPayload(requestId)
+                payload("result") = result
+                Await SendAnswerAsync("session.permissions.handlePendingPermissionRequest", payload)
+            Catch
+                failed = True
+            End Try
+            If failed AndAlso Not _disconnected Then
+                ' The handler failed (or its answer could not be delivered): no user can decide.
+                Try
+                    Dim payload = SessionPayload(requestId)
+                    payload("result") = New Dictionary(Of String, Object) From {{"kind", PermissionDecisionKind.UserNotAvailable}}
+                    Await SendAnswerAsync("session.permissions.handlePendingPermissionRequest", payload)
+                Catch
+                End Try
+            End If
+        End Function
+
+        ' ----- elicitation -----
+
+        Private Sub OnElicitationRequested(data As JsonElement)
+            Dim handler = _elicitationHandler
+            Dim requestId = ReadString(data, "requestId")
+            If handler Is Nothing OrElse requestId Is Nothing Then Return
+            Dim request As New ElicitationRequest With {
+                .RequestId = requestId,
+                .SessionId = SessionId,
+                .Message = If(ReadString(data, "message"), ""),
+                .RequestedSchema = ReadElement(data, "requestedSchema"),
+                .Mode = ReadString(data, "mode"),
+                .Type = ReadString(data, "mode"),
+                .ElicitationSource = ReadString(data, "elicitationSource"),
+                .Url = ReadString(data, "url"),
+                .Meta = ReadElement(data, "_meta")
+            }
+            Task.Run(Function() ExecuteElicitationAndRespondAsync(requestId, request, handler))
+        End Sub
+
+        Private Async Function ExecuteElicitationAndRespondAsync(
+            requestId As String,
+            request As ElicitationRequest,
+            handler As Func(Of ElicitationRequest, Task(Of ElicitationResponse))) As Task
+
+            Dim failed = False
+            Try
+                Dim response = Await handler(request)
+                Dim action = If(response?.Action, response?.Result)
+                action = If(action, "").ToLowerInvariant()
+                If action <> "accept" AndAlso action <> "decline" AndAlso action <> "cancel" Then action = "cancel"
+                Dim result As New Dictionary(Of String, Object) From {{"action", action}}
+                If response?.Content IsNot Nothing Then result("content") = response.Content
+                Dim payload = SessionPayload(requestId)
+                payload("result") = result
+                Await SendAnswerAsync("session.ui.handlePendingElicitation", payload)
+            Catch
+                failed = True
+            End Try
+            If failed Then
+                ' The handler failed: cancel so the request does not hang.
+                Try
+                    Dim payload = SessionPayload(requestId)
+                    payload("result") = New Dictionary(Of String, Object) From {{"action", "cancel"}}
+                    Await SendAnswerAsync("session.ui.handlePendingElicitation", payload)
+                Catch
+                End Try
+            End If
+        End Function
+
+        ' ----- slash commands -----
+
+        Private Sub OnCommandExecute(data As JsonElement)
+            Dim requestId = ReadString(data, "requestId")
+            If requestId Is Nothing Then Return
+            Dim commandName = If(ReadString(data, "commandName"), "")
+            Dim args = If(ReadString(data, "args"), "")
+            Dim definition As CommandDefinition = Nothing
+            _commands.TryGetValue(commandName, definition)
             Task.Run(Async Function()
+                         Dim payload = SessionPayload(requestId)
+                         If definition Is Nothing OrElse definition.Handler Is Nothing Then
+                             payload("error") = $"Unknown command: {commandName}"
+                         Else
+                             Try
+                                 Await definition.Handler(args)
+                             Catch ex As Exception
+                                 payload("error") = ErrorMessage(ex)
+                             End Try
+                             If _disconnected Then Return
+                         End If
                          Try
-                             Dim toolName As String = Nothing
-                             Dim toolCallId As String = Nothing
-
-                             Dim nameProp As JsonElement = Nothing
-                             If params.TryGetProperty("toolName", nameProp) Then
-                                 toolName = nameProp.GetString()
-                             End If
-
-                             Dim idProp As JsonElement = Nothing
-                             If params.TryGetProperty("toolCallId", idProp) Then
-                                 toolCallId = idProp.GetString()
-                             End If
-
-                             If toolName Is Nothing OrElse toolCallId Is Nothing Then Return
-
-                             Dim handler As Func(Of Object, Task(Of String)) = Nothing
-                             If Not _toolHandlers.TryGetValue(toolName, handler) Then
-                                 Await _rpc.NotifyAsync("session.toolResult", New With {
-                                     .sessionId = SessionId,
-                                     .toolCallId = toolCallId,
-                                     .result = "Tool not found",
-                                     .resultType = "failure"
-                                 })
-                                 Return
-                             End If
-
-                             Dim inputProp As JsonElement = Nothing
-                             params.TryGetProperty("input", inputProp)
-
-                             Dim result = Await handler(inputProp)
-                             Await _rpc.NotifyAsync("session.toolResult", New With {
-                                 .sessionId = SessionId,
-                                 .toolCallId = toolCallId,
-                                 .result = result,
-                                 .resultType = "success"
-                             })
-                         Catch ex As Exception
-                             ' Best effort
+                             Await SendAnswerAsync("session.commands.handlePendingCommand", payload)
+                         Catch
                          End Try
                      End Function)
         End Sub
 
-        Private Sub HandlePermissionRequest(params As JsonElement)
+        ' ----- MCP OAuth -----
+
+        Private Sub OnMcpOAuthRequired(data As JsonElement)
+            Dim handler = _mcpAuthHandler
+            Dim requestId = ReadString(data, "requestId")
+            If handler Is Nothing OrElse requestId Is Nothing Then Return
+            Dim request As New McpAuthRequest With {
+                .SessionId = SessionId,
+                .RequestId = requestId,
+                .ServerName = ReadString(data, "serverName"),
+                .ServerUrl = ReadString(data, "serverUrl"),
+                .Reason = ReadString(data, "reason")
+            }
             Task.Run(Async Function()
+                         Dim cancelled As New Dictionary(Of String, Object) From {{"kind", "cancelled"}}
+                         Dim result As Dictionary(Of String, Object) = cancelled
                          Try
-                             If _permissionHandler Is Nothing Then Return
-
-                             Dim request = JsonSerializer.Deserialize(Of PermissionRequest)(params.GetRawText())
-                             Dim response = Await _permissionHandler(request)
-
-                             Await _rpc.NotifyAsync("session.permissionResponse", New With {
-                                 .sessionId = SessionId,
-                                 .allowed = response.Allowed,
-                                 .reason = response.Reason
-                             })
+                             Dim token = Await handler(request)
+                             If Not String.IsNullOrEmpty(token) Then
+                                 result = New Dictionary(Of String, Object) From {{"kind", "token"}, {"accessToken", token}}
+                             End If
                          Catch
-                             ' Best effort
+                             result = cancelled
+                         End Try
+                         Try
+                             Dim payload = SessionPayload(requestId)
+                             payload("result") = result
+                             Await SendAnswerAsync("session.mcp.oauth.handlePendingRequest", payload)
+                         Catch
                          End Try
                      End Function)
         End Sub
@@ -610,6 +1013,8 @@ Namespace GitHub.Copilot.SDK
             If _disposed Then Return
             _disposed = True
 
+            MarkDisconnected()
+            _eventSubscription?.Dispose()
             CancelPendingShellAuthentications()
             SyncLock _handlersLock
                 _eventHandlers.Clear()

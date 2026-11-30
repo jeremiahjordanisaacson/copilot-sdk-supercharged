@@ -46,6 +46,136 @@ async {
 } |> Async.RunSynchronously
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Under SDK protocol 4 the CLI never sends `tool.call` or `permission.request` requests. Custom tool
+calls, permission prompts, elicitations, slash commands and MCP OAuth requests arrive as broadcast
+session events (`external_tool.requested`, `permission.requested`, `elicitation.requested`,
+`command.execute`, `mcp.oauth_required`). The session runs your handler off the transport's read
+loop and answers with the matching session RPC (`session.tools.handlePendingToolCall`,
+`session.permissions.handlePendingPermissionRequest`, `session.ui.handlePendingElicitation`,
+`session.commands.handlePendingCommand`, `session.mcp.oauth.handlePendingRequest`). Tools are
+declared with `hasHandler: true`, and `permissions.request: true` is sent because every session has
+an `OnPermissionRequest` handler. A session only answers for tools it registered, so several
+clients can share a session. The APIs marked experimental below need a runtime that implements
+them; older runtimes answer with a method-not-found `JsonRpcException` (tool progress swallows it).
+
+### Tool progress (experimental)
+
+A handler created with `DefineTool.create` receives the `ToolInvocation`. Call
+`invocation.ReportProgressAsync message` to send `session.tools.reportProgress`; the runtime emits a
+`ToolExecutionProgress` event (`tool.execution_progress`) with the call's `ToolCallId` and the message
+verbatim in `ProgressMessage`. Reporting is best-effort: failures (including CLI 1.0.113, which lacks
+the method) are swallowed and never fail the tool call, and calls after the handler returned, after a
+disconnect, or on a copy of the invocation do nothing. `invocation.RequestId` is the runtime's
+pending request id.
+
+```fsharp
+let buildTool =
+    DefineTool.create "build_project" "Build the project" None (fun invocation -> async {
+        do! invocation.ReportProgressAsync "Restoring packages"
+        do! restorePackages ()
+        do! invocation.ReportProgressAsync "Compiling"
+        return box (compile ()) })
+
+let! session = client.CreateSessionAsync({ SessionConfig.defaults with Tools = Some [ buildTool ] })
+use _ = session.On(function
+    | ToolExecutionProgress data -> printfn "[%s] %s" data.ToolCallId data.ProgressMessage
+    | _ -> ())
+```
+
+### MCP tool deferral
+
+`MCPStdioServerConfig.withDeferTools` and `MCPHttpServerConfig.withDeferTools` build the
+`mcp.servers` entry with `deferTools`: `McpDeferTools.Never` keeps the server's tools in the model's
+initial tool list even when tool search is enabled, `McpDeferTools.Auto` lets the runtime defer them
+behind tool search. Records put directly in `McpServers` (or `MCPStdioServerConfig.toWire`) omit
+`deferTools`, which uses the runtime default.
+
+```fsharp
+let github : MCPHttpServerConfig =
+    { Tools = None; Type = "http"; Timeout = None; Url = "https://api.githubcopilot.com/mcp/"; Headers = None }
+let config =
+    { SessionConfig.defaults with
+        McpServers = Some (dict [ "github", box (MCPHttpServerConfig.withDeferTools McpDeferTools.Never github) ]) }
+```
+
+### Extension sources and paths
+
+`ExtensionSources` and `ExtensionPaths` on `SessionConfig` and `ResumeSessionConfig` are sent as the
+root-level `extensionSources` and `extensionPaths`. `ExtensionSources` has optional `User`, `Project`
+and `Plugins` members and only the members that are `Some` are sent (for example
+`Plugins = Some false` excludes plugin extension processes). `ExtensionPaths` lists standalone
+`extension.mjs` / `extension.cjs` / `extension.js` modules trusted by the host; it is sent whenever it
+is `Some`, including `Some []`, which on resume removes previously supplied entries. Relative paths
+resolve against the session working directory. Neither option enables extensions or grants trust, a
+warm resume cannot change source overrides, and both require a supporting runtime.
+
+```fsharp
+let config =
+    { SessionConfig.defaults with
+        ExtensionSources = Some { ExtensionSources.empty with Plugins = Some false }
+        ExtensionPaths = Some [ "./extensions/audit/extension.mjs" ] }
+```
+
+### Host policy pre-check (experimental)
+
+`HostPolicyPreCheck = Some { PolicyRevision = 7L; OnRequest = ... }` on `SessionConfig` or
+`ResumeSessionConfig` registers a non-prompting host policy callback before `session.create` /
+`session.resume` is sent; it is never part of the payload. After the session starts, the client calls
+`session.permissions.getCapabilities` and, only when `HostPolicyPreCheck` is `Some true`, sends
+`session.permissions.configure` with `hostPolicyPreCheck: { enabled: true, policyRevision }`. The
+runtime then sends `hostPolicy.preCheck` requests (`HostPolicyPreCheckRequest`), and your callback
+returns `HostPolicyPreCheckDecision.Approve` (the request proceeds) or `HostPolicyPreCheckDecision.Defer`
+(the normal Assisted Permissions flow decides) with the policy revision it used. The callback must
+decide without prompting or side effects. Re-supply the option on resume; unsupported and remote
+runtimes ignore it. The raw RPCs are `session.GetPermissionCapabilitiesAsync()` and
+`session.ConfigurePermissionsAsync(PermissionsConfigureParams)`.
+
+```fsharp
+let config =
+    { SessionConfig.defaults with
+        HostPolicyPreCheck =
+            Some { PolicyRevision = 7L
+                   OnRequest = fun request -> async {
+                       let decision =
+                           if policyAllows request.PermissionRequest then HostPolicyPreCheckDecision.Approve
+                           else HostPolicyPreCheckDecision.Defer
+                       return { Decision = decision; PolicyRevision = request.PolicyRevision } } } }
+```
+
+### Runtime command catalog and context board prompt (experimental)
+
+`client.ListCommandsAsync(includeUnavailable = true)` calls the server-scoped `commands.list` (not
+the session's commands) and returns a `CommandList` of `SlashCommandInfo` (`Name`, `Description`,
+`Kind` (`"builtin"`, `"skill"` or `"client"`), `AllowDuringAgentExecution`, plus optional `Aliases`,
+`Input`, `DisplayName` and more). `includeUnavailable` also returns the commands that are unavailable
+in the current context; it and `forgeAgentEnabled` are sent only when supplied.
+`client.GetContextBoardConsolidationPromptAsync()` returns the runtime-owned instructions
+(`contextBoard.getConsolidationPrompt`) for an agent that consolidates a session context board.
+
+```fsharp
+let! catalog = client.ListCommandsAsync(includeUnavailable = true)
+for command in catalog.Commands do
+    printfn "/%s [%s] %s" command.Name command.Kind command.Description
+let! prompt = client.GetContextBoardConsolidationPromptAsync()
+```
+
+### Event `occurredAt`
+
+`session.OnEnvelope` delivers each event as a `SessionEventEnvelope` (`Id`, `Timestamp`, `ParentId`,
+`AgentId`, `Ephemeral`, `Event`). Its `OccurredAt` member is the envelope's `occurredAt` when the
+runtime sent it: on copies of events recorded later, such as a sub-agent's event forwarded to its
+parent, `Timestamp` is when the copy was recorded and `OccurredAt` is when the event happened.
+`SessionEventEnvelope.parse` reads the same fields from raw event JSON. `OccurredAt` is `None` on
+envelopes you construct or copy with `{ envelope with ... }`.
+
+```fsharp
+use _ = session.OnEnvelope(fun envelope ->
+    let happenedAt = envelope.OccurredAt |> Option.defaultValue envelope.Timestamp
+    printfn "%A happened at %s" envelope.Event happenedAt)
+```
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The six new `CopilotClient` methods call
@@ -213,8 +343,11 @@ async {
   it is an experimental upstream surface that depends on the runtime's in-process hosting library.
 - In-process native runtime hosting is not the default connection: this SDK keeps spawning the CLI
   (stdio or TCP) or connecting to `CliUrl`. The existing `InProcess` option is unchanged.
-- Tool invocations still arrive on this SDK's `session.toolCall` path; `Tools` now declares the
-  definitions to the runtime, but host-owned `external_tool.requested` cancellation is not exposed.
+- Tool calls arrive as `external_tool.requested` session events and are answered with
+  `session.tools.handlePendingToolCall` (see [Tool Progress, MCP Tool Deferral, and Extension
+  Sources](#tool-progress-mcp-tool-deferral-and-extension-sources)). When the runtime settles a call
+  first (`external_tool.completed`), the handler's async workflow is cancelled and the call is not
+  answered.
 
 ## API Reference
 
@@ -351,6 +484,7 @@ session.Events
 | `AssistantReasoningDelta` | `AssistantMessageDeltaData` | Streaming reasoning chunk |
 | `ToolExecutionStart` | `ToolExecutionStartData` | Tool invocation started |
 | `ToolExecutionComplete` | `ToolExecutionCompleteData` | Tool invocation finished |
+| `ToolExecutionProgress` | `ToolExecutionProgressData` | Tool progress report (`ToolCallId`, `ProgressMessage`) |
 | `SessionIdle` | (none) | Session finished processing |
 | `SessionCompactionStart` | `SessionCompactionData` | Compaction started |
 | `SessionCompactionComplete` | `SessionCompactionData` | Compaction finished |
@@ -401,6 +535,16 @@ session.RegisterTools [greetTool; weatherTool; calculatorTool]
 
 ### Permission Handling
 
+`OnPermissionRequest` answers the runtime's `permission.requested` events (every session sends
+`permissions.request: true`). The handler receives a `PermissionRequest` whose `Input` is the
+runtime's full permission request object (`kind` plus kind-specific fields such as `args`, `path` or
+`fullCommandText`); `PermissionRequest.tryGetKind` reads the kind (`"custom-tool"`, `"read"`,
+`"write"`, `"shell"`, `"url"`, `"mcp"`, ...). The result kinds are the protocol 4 decisions:
+`ApproveOnce` (`approve-once`), `Reject` (`reject`; `UpdraftMessage` is sent as its `feedback`),
+`UserNotAvailable` (`user-not-available`) and `NoResult` (do not answer, another client decides). A
+handler that throws answers `user-not-available`; requests already resolved by a hook are not
+passed to the handler.
+
 ```fsharp
 // Built-in handlers
 SessionConfig.approveAll   // Approves every permission request
@@ -409,11 +553,33 @@ SessionConfig.rejectAll    // Rejects every permission request
 // Custom handler
 let myHandler : PermissionRequestHandler =
     fun request -> async {
-        if request.ToolName = "dangerous_tool" then
-            return { Kind = Reject; UpdraftMessage = Some "Not allowed" }
-        else
-            return { Kind = ApproveOnce; UpdraftMessage = None }
+        match PermissionRequest.tryGetKind request with
+        | Some "shell" ->
+            return { Kind = Reject; UpdraftMessage = Some "Shell commands are not allowed"; DecisionContext = None }
+        | _ ->
+            return { Kind = ApproveOnce; UpdraftMessage = None; DecisionContext = None }
     }
+```
+
+### Elicitation and Slash Commands
+
+`OnElicitationRequest` (on `SessionConfig` and `ResumeSessionConfig`) answers
+`elicitation.requested` events with `session.ui.handlePendingElicitation`; return an
+`ElicitationResult` whose `Action` is `"accept"`, `"decline"` or `"cancel"` (a failing handler answers
+`"cancel"`). Slash commands declared in `Commands` run through `OnCommand` when the runtime sends
+`command.execute`; raise to report a failure, and commands without a handler are answered with
+`Unknown command: <name>`.
+
+```fsharp
+let config =
+    { SessionConfig.defaults with
+        OnElicitationRequest = Some (fun context -> async {
+            return { Action = "accept"; Content = Some (dict [ "name", box "Mona" ]) } })
+        Commands = Some [ { Name = "deploy"; Description = Some "Deploy the app"; ArgsSchema = None } ]
+        OnCommand = Some (fun context -> async {
+            match context.CommandName with
+            | "deploy" -> do! deploy context.Args
+            | other -> failwithf "Unsupported command %s" other }) }
 ```
 
 ## What's New in v2.6.0
@@ -525,8 +691,8 @@ let! resumed =
 
 ### Parity notes
 
-- Host-owned external tool cancellation (`external_tool.requested` / `external_tool.completed`) is
-  N/A for this SDK: tool invocations arrive on the SDK's tool-call request path.
+- Host-owned external tool cancellation: an `external_tool.completed` event for a call that is still
+  running cancels the handler's async workflow and the call is not answered.
 - Experimental host-integration callbacks — skill provider, installation confirmation, extension
   launch provider, and Entra/Kerberos auth callbacks — are not yet available in this SDK.
 - This SDK has no `SetModel` method, so the optional `autoTier` argument of
@@ -635,6 +801,9 @@ dotnet build
 cd fsharp/tests
 dotnet test
 ```
+
+The protocol tests (`tests/ProtocolTests.fs`) drive the public API against a fake CLI over TCP. The
+real-CLI conformance client is in [`conformance/`](conformance/README.md).
 
 ## Examples
 

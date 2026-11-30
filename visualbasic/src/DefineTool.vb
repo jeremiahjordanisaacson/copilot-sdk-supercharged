@@ -53,18 +53,29 @@ Namespace GitHub.Copilot.SDK
         Public Property Handler As Func(Of Object, Task(Of String))
 
         ''' <summary>
+        ''' Handler variant that also receives the call's <see cref="ToolInvocation"/> (session id, tool
+        ''' call id, request id and <see cref="ToolInvocation.ReportProgressAsync"/>). Used instead of
+        ''' <see cref="Handler"/> when set.
+        ''' </summary>
+        Public Property InvocationHandler As Func(Of Object, ToolInvocation, Task(Of String))
+
+        ''' <summary>
         ''' Whether repeating a call with the same arguments is safe (no additional side effects).
         ''' Sent as <c>idempotent</c> in <c>tools.definitions</c>; omitted when Nothing.
         ''' </summary>
         Public Property Idempotent As Boolean? = Nothing
 
-        ''' <summary>Build the <c>tools.definitions</c> wire entry for this tool.</summary>
+        ''' <summary>
+        ''' Build the <c>tools.definitions</c> wire entry for this tool. <c>hasHandler</c> is True when a
+        ''' handler is set: the runtime only routes <c>external_tool.requested</c> for tools with a handler.
+        ''' </summary>
         Public Function ToWire() As Dictionary(Of String, Object)
             Dim d As New Dictionary(Of String, Object) From {
                 {"name", Name},
                 {"description", Description}
             }
             If ParametersSchema IsNot Nothing Then d("parameters") = ParametersSchema
+            If Handler IsNot Nothing OrElse InvocationHandler IsNot Nothing Then d("hasHandler") = True
             If Idempotent.HasValue Then d("idempotent") = Idempotent.Value
             Return d
         End Function
