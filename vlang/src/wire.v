@@ -477,3 +477,324 @@ pub fn verify_protocol_version(result string) ! {
 		return error('SDK protocol version mismatch: SDK supports version ${protocol_version}, but server reports version ${reported.str()}. Please update your SDK or server to ensure compatibility.')
 	}
 }
+
+// --- v3.2.0: protocol 4 event-path and feature payloads ---
+
+fn any_i64(obj map[string]json2.Any, key string) i64 {
+	value := obj[key] or { return 0 }
+	if value is json2.Null || value is string || value is bool {
+		return 0
+	}
+	return value.i64()
+}
+
+fn any_opt_bool(obj map[string]json2.Any, key string) ?bool {
+	value := obj[key] or { return none }
+	if value is bool {
+		return value
+	}
+	return none
+}
+
+fn string_list_json(items []string) string {
+	return '[${items.map(json_str(it)).join(',')}]'
+}
+
+fn string_map_json(values map[string]string) string {
+	mut parts := map[string]string{}
+	for key, value in values {
+		parts[json_str(key)] = json_str(value)
+	}
+	return build_params(parts)
+}
+
+// parse_permission_request decodes `permission.requested` event data. The
+// legacy `action`, `resource` and `description` fields are derived from the
+// protocol 4 request.
+pub fn parse_permission_request(raw string, session_id string) PermissionRequest {
+	data := decode_object(raw)
+	mut request := map[string]json2.Any{}
+	if value := data['permissionRequest'] {
+		if value is map[string]json2.Any {
+			request = value.clone()
+		}
+	}
+	mut resource := ''
+	for key in ['path', 'fileName', 'url', 'fullCommandText', 'toolName', 'serverName'] {
+		resource = any_str(request, key)
+		if resource.len > 0 {
+			break
+		}
+	}
+	mut description := any_str(request, 'intention')
+	if description.len == 0 {
+		description = any_str(request, 'toolDescription')
+	}
+	return PermissionRequest{
+		resource:             resource
+		action:               any_str(request, 'kind')
+		description:          description
+		kind:                 any_str(request, 'kind')
+		tool_call_id:         any_str(request, 'toolCallId')
+		tool_name:            any_str(request, 'toolName')
+		session_id:           session_id
+		request_id:           any_str(data, 'requestId')
+		raw:                  any_raw(data, 'permissionRequest')
+		prompt_request:       any_raw(data, 'promptRequest')
+		agent_mode:           any_str(data, 'agentMode')
+		permission_mode:      any_str(data, 'permissionMode')
+		owner_session_id:     any_str(data, 'ownerSessionId')
+		program_tool_call_id: any_str(data, 'programToolCallId')
+	}
+}
+
+// permission_wire_kind returns the protocol 4 decision kind of a response:
+// `kind` with legacy values mapped, or `approved` when `kind` is empty.
+pub fn permission_wire_kind(response PermissionResponse) string {
+	if response.kind.len == 0 {
+		return if response.approved { permission_approve_once } else { permission_reject }
+	}
+	return match response.kind {
+		'approved', 'approve', 'allow' {
+			permission_approve_once
+		}
+		'approved-for-session' {
+			permission_approve_for_session
+		}
+		'approved-for-location' {
+			permission_approve_for_location
+		}
+		'denied-interactively-by-user', 'denied-by-rules',
+		'denied-no-approval-rule-and-could-not-request-from-user',
+		'denied-by-content-exclusion-policy', 'denied-by-permission-request-hook', 'denied', 'deny' {
+			permission_reject
+		}
+		else {
+			response.kind
+		}
+	}
+}
+
+// permission_result_json renders the `result` of
+// `session.permissions.handlePendingPermissionRequest`.
+pub fn permission_result_json(response PermissionResponse) string {
+	mut parts := raw_object_members(response.extra)
+	kind := permission_wire_kind(response)
+	parts['kind'] = json_str(kind)
+	if kind == permission_reject && response.feedback.len > 0 {
+		parts['feedback'] = json_str(response.feedback)
+	}
+	return build_params(parts)
+}
+
+// parse_elicitation_request decodes `elicitation.requested` event data.
+pub fn parse_elicitation_request(raw string, session_id string) ElicitationRequest {
+	data := decode_object(raw)
+	return ElicitationRequest{
+		session_id:         session_id
+		request_id:         any_str(data, 'requestId')
+		message:            any_str(data, 'message')
+		mode:               any_str(data, 'mode')
+		requested_schema:   any_raw(data, 'requestedSchema')
+		elicitation_source: any_str(data, 'elicitationSource')
+		url:                any_str(data, 'url')
+		meta:               any_raw(data, '_meta')
+	}
+}
+
+// to_json renders the `result` of `session.ui.handlePendingElicitation`;
+// `content` and `_meta` are sent only when they are JSON objects.
+pub fn (r ElicitationResult) to_json() string {
+	mut parts := map[string]string{}
+	parts['action'] = json_str(if r.action.len > 0 { r.action } else { 'cancel' })
+	if r.content.trim_space().starts_with('{') {
+		parts['content'] = r.content
+	}
+	if r.meta.trim_space().starts_with('{') {
+		parts['_meta'] = r.meta
+	}
+	return build_params(parts)
+}
+
+// parse_exit_plan_mode_request decodes `exitPlanMode.request` params.
+pub fn parse_exit_plan_mode_request(raw string) ExitPlanModeRequest {
+	obj := decode_object(raw)
+	return ExitPlanModeRequest{
+		session_id:         any_str(obj, 'sessionId')
+		summary:            any_str(obj, 'summary')
+		plan_content:       any_str(obj, 'planContent')
+		actions:            any_str_list(obj, 'actions')
+		recommended_action: any_str(obj, 'recommendedAction')
+	}
+}
+
+// exit_plan_mode_response_json renders the `exitPlanMode.request` answer.
+pub fn exit_plan_mode_response_json(response ExitPlanModeResponse) string {
+	mut parts := map[string]string{}
+	parts['approved'] = bool_json(response.approved)
+	if response.selected_action.len > 0 {
+		parts['selectedAction'] = json_str(response.selected_action)
+	}
+	if response.feedback.len > 0 {
+		parts['feedback'] = json_str(response.feedback)
+	}
+	return build_params(parts)
+}
+
+// parse_host_policy_pre_check_request decodes `hostPolicy.preCheck` params.
+pub fn parse_host_policy_pre_check_request(raw string) HostPolicyPreCheckRequest {
+	obj := decode_object(raw)
+	return HostPolicyPreCheckRequest{
+		session_id:         any_str(obj, 'sessionId')
+		request_id:         any_str(obj, 'requestId')
+		permission_request: any_raw(obj, 'permissionRequest')
+		prompt_request:     any_raw(obj, 'promptRequest')
+		agent_mode:         any_str(obj, 'agentMode')
+		policy_revision:    any_i64(obj, 'policyRevision')
+	}
+}
+
+// parse_permissions_capabilities decodes a `session.permissions.getCapabilities` result.
+pub fn parse_permissions_capabilities(raw string) PermissionsCapabilities {
+	obj := decode_object(raw)
+	return PermissionsCapabilities{
+		assisted_approval:     any_bool(obj, 'assistedApproval')
+		bypass_permissions:    any_bool(obj, 'bypassPermissions')
+		host_policy_pre_check: any_opt_bool(obj, 'hostPolicyPreCheck')
+	}
+}
+
+fn (p PermissionsConfigureParams) to_parts() map[string]string {
+	mut parts := map[string]string{}
+	if check := p.host_policy_pre_check {
+		parts['hostPolicyPreCheck'] = '{"enabled":${bool_json(check.enabled)},"policyRevision":${check.policy_revision}}'
+	}
+	if value := p.approve_all_tool_permission_requests {
+		parts['approveAllToolPermissionRequests'] = bool_json(value)
+	}
+	if value := p.approve_all_read_permission_requests {
+		parts['approveAllReadPermissionRequests'] = bool_json(value)
+	}
+	if value := p.assisted_approval_instructions {
+		parts['assistedApprovalInstructions'] = json_str(value)
+	}
+	if value := p.host_policy_permission_handler {
+		parts['hostPolicyPermissionHandler'] = bool_json(value)
+	}
+	return parts
+}
+
+// to_json renders the set fields of `session.permissions.configure` params.
+pub fn (p PermissionsConfigureParams) to_json() string {
+	return build_params(p.to_parts())
+}
+
+// to_json renders root-level `extensionSources` with only the keys that are set.
+pub fn (e ExtensionSources) to_json() string {
+	mut parts := map[string]string{}
+	if value := e.user {
+		parts['user'] = bool_json(value)
+	}
+	if value := e.project {
+		parts['project'] = bool_json(value)
+	}
+	if value := e.plugins {
+		parts['plugins'] = bool_json(value)
+	}
+	return build_params(parts)
+}
+
+// to_json renders one `mcp.servers` entry; `deferTools` is sent only when set.
+pub fn (m McpServerConfig) to_json() string {
+	mut parts := map[string]string{}
+	parts['type'] = json_str(match m.server_type {
+		.stdio { 'stdio' }
+		.http { 'http' }
+	})
+	if m.command.len > 0 {
+		parts['command'] = json_str(m.command)
+	}
+	if m.args.len > 0 {
+		parts['args'] = string_list_json(m.args)
+	}
+	if m.url.len > 0 {
+		parts['url'] = json_str(m.url)
+	}
+	if m.env.len > 0 {
+		parts['env'] = string_map_json(m.env)
+	}
+	if m.headers.len > 0 {
+		parts['headers'] = string_map_json(m.headers)
+	}
+	if m.defer_tools.len > 0 {
+		parts['deferTools'] = json_str(m.defer_tools)
+	}
+	return build_params(parts)
+}
+
+// to_json renders one `interaction.commands` entry (the handler is not sent).
+pub fn (c CommandDefinition) to_json() string {
+	return '{"name":${json_str(c.name)},"description":${json_str(c.description)}}'
+}
+
+// to_json renders `commands.list` params with only the fields that are set.
+pub fn (r RuntimeCommandCatalogRequest) to_json() string {
+	mut parts := map[string]string{}
+	if value := r.include_unavailable {
+		parts['includeUnavailable'] = bool_json(value)
+	}
+	if value := r.forge_agent_enabled {
+		parts['forgeAgentEnabled'] = bool_json(value)
+	}
+	return build_params(parts)
+}
+
+fn parse_slash_command_info(obj map[string]json2.Any) SlashCommandInfo {
+	mut input := ?SlashCommandInput(none)
+	if value := obj['input'] {
+		if value is map[string]json2.Any {
+			input = SlashCommandInput{
+				hint:                     any_str(value, 'hint')
+				choices:                  any_raw(value, 'choices')
+				required:                 any_opt_bool(value, 'required')
+				completion:               any_str(value, 'completion')
+				preserve_multiline_input: any_opt_bool(value, 'preserveMultilineInput')
+			}
+		}
+	}
+	return SlashCommandInfo{
+		name:                         any_str(obj, 'name')
+		description:                  any_str(obj, 'description')
+		kind:                         any_str(obj, 'kind')
+		allow_during_agent_execution: any_bool(obj, 'allowDuringAgentExecution')
+		display_name:                 any_str(obj, 'displayName')
+		source:                       any_str(obj, 'source')
+		aliases:                      any_str_list(obj, 'aliases')
+		input:                        input
+		stops_queue_processing:       any_opt_bool(obj, 'stopsQueueProcessing')
+		available_at_session_start:   any_opt_bool(obj, 'availableAtSessionStart')
+		cli_args_json:                any_str(obj, 'cliArgsJson')
+		skill_name:                   any_str(obj, 'skillName')
+		plugin_name:                  any_str(obj, 'pluginName')
+		experimental:                 any_opt_bool(obj, 'experimental')
+		schedulable:                  any_opt_bool(obj, 'schedulable')
+	}
+}
+
+// parse_command_list decodes a `commands.list` result.
+pub fn parse_command_list(raw string) CommandList {
+	obj := decode_object(raw)
+	mut commands := []SlashCommandInfo{}
+	if value := obj['commands'] {
+		if value is []json2.Any {
+			for item in value {
+				if item is map[string]json2.Any {
+					commands << parse_slash_command_info(item)
+				}
+			}
+		}
+	}
+	return CommandList{
+		commands: commands
+	}
+}

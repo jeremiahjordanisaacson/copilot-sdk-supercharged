@@ -16,6 +16,7 @@ import std.format : format;
 import std.stdio : File, stderr;
 import std.uuid : randomUUID;
 import core.sync.mutex : Mutex;
+import core.time : Duration, MonoTime, msecs, seconds;
 
 import copilot.types;
 import copilot.jsonrpc;
@@ -93,6 +94,56 @@ string[] resolveCliCommand(string cliPath) @safe
     if (path.toLower.endsWith(".js"))
         return ["node", path];
     return [path];
+}
+
+/// Mark the declared tools that have a bound handler with `hasHandler`
+/// (true when the binding has a handler, false for declaration-only tools).
+/// Tools without a binding are left unmarked so handlers registered later
+/// with `registerTool` still answer them.
+private void markToolHandlers(ref JSONValue params, ToolBinding[] bindings) @trusted
+{
+    if (bindings.length == 0 || params.type != JSONType.object) return;
+    auto pTools = "tools" in params;
+    if (pTools is null || (*pTools).type != JSONType.array) return;
+    bool[string] bound;
+    foreach (ref b; bindings)
+        bound[b.tool.name] = b.hasHandler;
+    foreach (ref tool; (*pTools).array)
+    {
+        auto pHas = jsonString(tool, "name") in bound;
+        if (pHas !is null)
+            tool["hasHandler"] = *pHas;
+    }
+}
+
+/// Reject an incomplete host policy pre-check option before contacting the runtime.
+private void validateHostPolicyPreCheck(Nullable!HostPolicyPreCheckOptions options) @safe
+{
+    if (options.isNull) return;
+    enforce(options.get.onRequest !is null, "hostPolicyPreCheck.onRequest is required");
+    enforce(options.get.policyRevision >= 0 && options.get.policyRevision <= 9_007_199_254_740_991,
+        "hostPolicyPreCheck.policyRevision must be between 0 and 2^53 - 1");
+}
+
+/// Wait up to `timeout` for a child process to exit.
+private bool waitForExit(Pid pid, Duration timeout) @trusted
+{
+    import core.thread : Thread;
+    import std.process : tryWait;
+    auto deadline = MonoTime.currTime + timeout;
+    while (true)
+    {
+        try
+        {
+            if (tryWait(pid).terminated) return true;
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+        if (MonoTime.currTime >= deadline) return false;
+        Thread.sleep(50.msecs);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -180,29 +231,32 @@ final class CopilotClient
         }
     }
 
-    /// Gracefully stop the CLI and clean up resources.
+    /// Gracefully stop the CLI and clean up resources. The runtime exits when
+    /// its stdin closes; a runtime that does not exit within 10 seconds is
+    /// killed.
     void stop() @trusted
     {
         if (!_started) return;
 
-        // Notify all sessions.
-        _sessionsMutex.lock();
-        scope(exit) _sessionsMutex.unlock();
-        foreach (ref s; _sessions)
-            s.markStopped();
-        _sessions = null;
+        // Notify all sessions. The lock is released before waiting on the
+        // runtime: the reader thread needs it to route events.
+        _stopSessions();
         _clearGitHubTokenProviders();
 
         if (_rpc !is null)
         {
-            try { _rpc.request("shutdown"); } catch (Exception) {}
             _rpc.stop();
             _rpc = null;
         }
 
         if (!_isExternal && _childPid !is null)
         {
-            try { _childPid.wait(); } catch (Exception) {}
+            try { _childStdin.close(); } catch (Exception) {}
+            if (!waitForExit(_childPid, 10.seconds))
+            {
+                try { kill(_childPid); } catch (Exception) {}
+                try { _childPid.wait(); } catch (Exception) {}
+            }
             _childPid = null;
         }
 
@@ -214,11 +268,7 @@ final class CopilotClient
     {
         if (!_started) return;
 
-        _sessionsMutex.lock();
-        scope(exit) _sessionsMutex.unlock();
-        foreach (ref s; _sessions)
-            s.markStopped();
-        _sessions = null;
+        _stopSessions();
         _clearGitHubTokenProviders();
 
         if (_rpc !is null)
@@ -237,6 +287,21 @@ final class CopilotClient
         _started = false;
     }
 
+    /// Mark every session stopped and stop routing to them.
+    private void _stopSessions() @trusted
+    {
+        CopilotSession[] stopped;
+        {
+            _sessionsMutex.lock();
+            scope(exit) _sessionsMutex.unlock();
+            foreach (s; _sessions)
+                stopped ~= s;
+            _sessions = null;
+        }
+        foreach (s; stopped)
+            s.markStopped();
+    }
+
     /// Whether the client has been started.
     @property bool isStarted() const @safe pure nothrow { return _started; }
 
@@ -247,13 +312,32 @@ final class CopilotClient
     /// Create a new conversation session.
     CopilotSession createSession(SessionConfig config = SessionConfig.init) @trusted
     {
+        return _createSession(config, null);
+    }
+
+    /// Create a session with pre-registered tool bindings. The tools are
+    /// declared with `hasHandler` and their handlers are registered before the
+    /// session can receive events.
+    CopilotSession createSession(SessionConfig config, ToolBinding[] bindings) @trusted
+    {
+        // Merge tool schemas into the config.
+        import std.algorithm : map;
+        import std.array : array;
+        config.tools = bindings.map!(b => b.tool).array;
+        return _createSession(config, bindings);
+    }
+
+    private CopilotSession _createSession(SessionConfig config, ToolBinding[] bindings) @trusted
+    {
         enforce(_started, "client not started");
         enforce(config.gitHubToken.isNull || config.gitHubTokenProvider is null,
             "gitHubToken and gitHubTokenProvider are mutually exclusive");
         enforce(_opts.mode != ClientMode.empty || !config.availableTools.isNull,
             `client mode "empty" requires availableTools on every session`);
+        validateHostPolicyPreCheck(config.hostPolicyPreCheck);
 
         auto params = config.toJson();
+        markToolHandlers(params, bindings);
         auto registrationId = _registerGitHubTokenProvider(config.gitHubTokenProvider, params);
         scope (failure) _unregisterGitHubTokenProvider(registrationId);
 
@@ -266,43 +350,48 @@ final class CopilotClient
         enforce(info.sessionId.length > 0, "server returned empty sessionId");
         _assignGitHubTokenProvider(registrationId, info.sessionId);
 
+        // Install every handler before the session becomes routable.
         auto session = new CopilotSession(info.sessionId, _rpc);
         session.configureHooks(config.onSubagentStart, config.onSubagentStop);
         session.configureCallbacks(config.onShellAuthenticationRequest, config.onStoreMemory,
             config.onUserInputRequest);
+        session.configureEventHandlers(config.onPermissionRequest, config.onElicitationRequest,
+            config.commands, config.onMcpAuthRequest, config.onExitPlanModeRequest,
+            config.hostPolicyPreCheck.isNull ? null : config.hostPolicyPreCheck.get.onRequest);
+        session.registerTools(bindings);
         session.setReleaseHandler(&_releaseSession);
 
-        // Register tool handlers if tools were provided.
-        // (The config.tools array carries the schema; the caller registers
-        // ToolBinding handlers separately via session.registerTool.)
-
-        _sessionsMutex.lock();
-        scope(exit) _sessionsMutex.unlock();
-        _sessions[info.sessionId] = session;
-
-        return session;
-    }
-
-    /// Create a session with pre-registered tool bindings.
-    CopilotSession createSession(SessionConfig config, ToolBinding[] bindings) @trusted
-    {
-        // Merge tool schemas into the config.
-        import std.algorithm : map;
-        import std.array : array;
-        config.tools = bindings.map!(b => b.tool).array;
-        auto session = createSession(config);
-        session.registerTools(bindings);
+        _trackSession(info.sessionId, session);
+        scope (failure) _forgetSession(info.sessionId, session);
+        _completeSessionSetup(session, config.hostPolicyPreCheck, config.onMcpAuthRequest !is null);
         return session;
     }
 
     /// Resume a previously created session.
     CopilotSession resumeSession(ResumeSessionConfig config) @trusted
     {
+        return _resumeSession(config, null);
+    }
+
+    /// Resume a session with tool bindings (declared with `hasHandler` and
+    /// registered before the session can receive events).
+    CopilotSession resumeSession(ResumeSessionConfig config, ToolBinding[] bindings) @trusted
+    {
+        import std.algorithm : map;
+        import std.array : array;
+        config.tools = bindings.map!(b => b.tool).array;
+        return _resumeSession(config, bindings);
+    }
+
+    private CopilotSession _resumeSession(ResumeSessionConfig config, ToolBinding[] bindings) @trusted
+    {
         enforce(_started, "client not started");
         enforce(_opts.mode != ClientMode.empty || !config.availableTools.isNull,
             `client mode "empty" requires availableTools on every session`);
+        validateHostPolicyPreCheck(config.hostPolicyPreCheck);
 
         auto params = config.toJson();
+        markToolHandlers(params, bindings);
         auto registrationId = _registerGitHubTokenProvider(config.gitHubTokenProvider, params);
         scope (failure) _unregisterGitHubTokenProvider(registrationId);
 
@@ -319,13 +408,61 @@ final class CopilotClient
         session.configureHooks(config.onSubagentStart, config.onSubagentStop);
         session.configureCallbacks(config.onShellAuthenticationRequest, config.onStoreMemory,
             config.onUserInputRequest);
+        session.configureEventHandlers(config.onPermissionRequest, config.onElicitationRequest,
+            config.commands, config.onMcpAuthRequest, config.onExitPlanModeRequest,
+            config.hostPolicyPreCheck.isNull ? null : config.hostPolicyPreCheck.get.onRequest);
+        session.registerTools(bindings);
         session.setReleaseHandler(&_releaseSession);
 
+        _trackSession(sid, session);
+        scope (failure) _forgetSession(sid, session);
+        _completeSessionSetup(session, config.hostPolicyPreCheck, config.onMcpAuthRequest !is null);
+        return session;
+    }
+
+    /// Route events and callbacks for a session.
+    private void _trackSession(string sessionId, CopilotSession session) @trusted
+    {
         _sessionsMutex.lock();
         scope(exit) _sessionsMutex.unlock();
-        _sessions[sid] = session;
+        _sessions[sessionId] = session;
+    }
 
-        return session;
+    /// Undo `_trackSession` after a failed create or resume.
+    private void _forgetSession(string sessionId, CopilotSession session) @trusted
+    {
+        session.markStopped();
+        _sessionsMutex.lock();
+        scope(exit) _sessionsMutex.unlock();
+        auto p = sessionId in _sessions;
+        if (p !is null && *p is session)
+            _sessions.remove(sessionId);
+    }
+
+    /// Finish create or resume: enable the host policy pre-check when the
+    /// runtime supports it, and register interest in MCP OAuth requests.
+    /// Errors propagate like any other session-creation error.
+    private void _completeSessionSetup(CopilotSession session,
+        Nullable!HostPolicyPreCheckOptions hostPolicy, bool mcpAuth) @trusted
+    {
+        if (!hostPolicy.isNull)
+        {
+            auto capabilities = session.getPermissionCapabilities();
+            if (!capabilities.hostPolicyPreCheck.isNull && capabilities.hostPolicyPreCheck.get)
+            {
+                PermissionsConfigureParams configure;
+                configure.hostPolicyPreCheck = PermissionsConfigureHostPolicyPreCheck(true,
+                    hostPolicy.get.policyRevision);
+                session.configurePermissions(configure);
+            }
+        }
+        if (mcpAuth)
+        {
+            auto params = JSONValue(string[string].init);
+            params["sessionId"] = session.sessionId;
+            params["eventType"] = SessionEventType.mcpOauthRequired;
+            _rpc.request("session.eventLog.registerInterest", params);
+        }
     }
 
     /// Delete a session by ID.
@@ -491,6 +628,27 @@ final class CopilotClient
         return Nullable!string.init;
     }
 
+    /// List the runtime's slash-command catalog (`commands.list`,
+    /// experimental). Set `request.includeUnavailable` to also list commands
+    /// that are unavailable before a session exists. Not the session-scoped
+    /// `session.commands.list`.
+    CommandList listCommands(RuntimeCommandCatalogRequest request = RuntimeCommandCatalogRequest.init) @trusted
+    {
+        enforce(_started, "client not started");
+        return CommandList.fromJson(_rpc.request("commands.list", request.toJson()));
+    }
+
+    /// Get the runtime-owned instructions for an agent that consolidates a
+    /// session context board (`contextBoard.getConsolidationPrompt`,
+    /// experimental).
+    string getContextBoardConsolidationPrompt() @trusted
+    {
+        enforce(_started, "client not started");
+        auto result = _rpc.request("contextBoard.getConsolidationPrompt",
+            JSONValue(string[string].init));
+        return jsonString(result, "prompt");
+    }
+
     /// Get session metadata by session ID.
     JSONValue getSessionMetadata(string sessionId) @trusted
     {
@@ -573,10 +731,25 @@ final class CopilotClient
         _childStdin  = stdinPipe.writeEnd;
         _childStdout = stdoutPipe.readEnd;
 
-        _rpc = new JsonRpcClient(_childStdout, _childStdin);
+        _attachRpc(_childStdout, _childStdin);
+    }
+
+    /// Create the JSON-RPC client over `input`/`output`, register the
+    /// notification and request handlers, and start the reader thread.
+    private void _attachRpc(File input, File output) @trusted
+    {
+        _rpc = new JsonRpcClient(input, output);
         _rpc.onNotification(&_onNotification);
         _registerRequestHandlers();
         _rpc.start();
+    }
+
+    /// Use an already-open transport instead of spawning the CLI (unit
+    /// tests). No handshake is performed.
+    package void attachTransport(File input, File output) @trusted
+    {
+        _attachRpc(input, output);
+        _started = true;
     }
 
     /// Connect to an external CLI server over TCP.
@@ -629,6 +802,9 @@ final class CopilotClient
         if (pEphemeral !is null && ((*pEphemeral).type == JSONType.true_
             || (*pEphemeral).type == JSONType.false_))
             event.ephemeral = (*pEphemeral).type == JSONType.true_;
+        auto pOccurredAt = "occurredAt" in eventJson;
+        if (pOccurredAt !is null && (*pOccurredAt).type == JSONType.string)
+            event.occurredAt = (*pOccurredAt).str;
 
         CopilotSession session;
         () @trusted {
@@ -692,7 +868,9 @@ final class CopilotClient
         _rpc.request("network.setProvider", params);
     }
 
-    /// Register handlers for server-to-client requests.
+    /// Register handlers for server-to-client requests. Custom tools,
+    /// permissions, elicitations, and commands are not requests under
+    /// protocol 4: they arrive as session events (see `CopilotSession`).
     private void _registerRequestHandlers() @trusted
     {
         _rpc.onRequest("gitHubToken.getToken", &_onGitHubTokenRequest);
@@ -701,6 +879,8 @@ final class CopilotClient
         _rpc.onRequest("shellAuthentication.cancel", &_onShellAuthenticationCancel);
         _rpc.onRequest("memoryStore.store", &_onMemoryStore);
         _rpc.onRequest("userInput.request", &_onUserInputRequest);
+        _rpc.onRequest("exitPlanMode.request", &_onExitPlanModeRequest);
+        _rpc.onRequest("hostPolicy.preCheck", &_onHostPolicyPreCheck);
         if (_opts.network.resolveProxy !is null)
             _rpc.onRequest("network.resolveProxy", &_onResolveProxy);
         if (_opts.network.authenticateNegotiate !is null)
@@ -727,11 +907,32 @@ final class CopilotClient
         return session.handleShellAuthentication(params);
     }
 
-    /// Acknowledge `shellAuthentication.cancel`. Requests are answered
-    /// synchronously on the reader thread, so the request was already answered.
+    /// Acknowledge `shellAuthentication.cancel`. The SDK cannot interrupt a
+    /// running handler; its answer is still sent when it returns.
     private JSONValue _onShellAuthenticationCancel(JSONValue params) @trusted
     {
         return JSONValue(string[string].init);
+    }
+
+    /// Answer `exitPlanMode.request` through the session's handler
+    /// (`{ approved: true }` when none is registered).
+    private JSONValue _onExitPlanModeRequest(JSONValue params) @trusted
+    {
+        auto sid = jsonString(params, "sessionId");
+        auto session = _findSession(sid);
+        enforce(session !is null, "Session not found: " ~ sid);
+        return session.handleExitPlanMode(params);
+    }
+
+    /// Answer `hostPolicy.preCheck` (experimental) through the session's
+    /// handler. An unknown session, or one without a handler, gets JSON-RPC
+    /// error -32600.
+    private JSONValue _onHostPolicyPreCheck(JSONValue params) @trusted
+    {
+        auto session = _findSession(jsonString(params, "sessionId"));
+        if (session is null || !session.hasHostPolicyPreCheck())
+            throw new JsonRpcError("Host policy pre-check owner is unavailable", invalidRequestCode);
+        return session.handleHostPolicyPreCheck(params);
     }
 
     /// Deliver `memoryStore.store` to the session's memory-store callback.

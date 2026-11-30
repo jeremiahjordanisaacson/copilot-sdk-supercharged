@@ -25,8 +25,8 @@ void main()
     Appender!string fullResponse;
     bool reasoningPhase = false;
 
-    session.addEventListener((SessionEvent ev) {
-        final switch (ev.type) with (SessionEventType)
+    session.addEventListener((SessionEvent ev) @trusted {
+        switch (ev.type) with (SessionEventType)
         {
             case assistantMessageDelta:
                 // Incremental content chunk.
@@ -62,8 +62,8 @@ void main()
                 writeln("[session idle]");
                 break;
 
-            case toolCall, sessionError, sessionEnd,
-                 compactionStart, compactionComplete, unknown:
+            default:
+                // Other event types (tools, permissions, errors, compaction).
                 break;
         }
     });

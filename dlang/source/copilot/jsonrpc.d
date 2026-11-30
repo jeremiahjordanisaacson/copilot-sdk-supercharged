@@ -40,6 +40,12 @@ alias RequestHandler = JSONValue delegate(JSONValue params);
 /// JSON-RPC "method not found" error code.
 enum int methodNotFoundCode = -32601;
 
+/// JSON-RPC "invalid request" error code.
+enum int invalidRequestCode = -32600;
+
+/// JSON-RPC "internal error" code, used when a request handler throws.
+enum int internalErrorCode = -32603;
+
 // ---------------------------------------------------------------------------
 // JsonRpcClient
 // ---------------------------------------------------------------------------
@@ -99,13 +105,19 @@ final class JsonRpcClient
     /// Stop the reader and clean up.
     void stop() @trusted
     {
-        _running = false;
-        // Unblock all waiting requests.
+        _failPending("client stopped");
+    }
+
+    /// Mark the client stopped and fail every waiting request.
+    private void _failPending(string reason) @trusted
+    {
         _pendingMutex.lock();
         scope(exit) _pendingMutex.unlock();
+        _running = false;
+        // Unblock all waiting requests.
         foreach (ref pr; _pending)
         {
-            pr.errorMsg = "client stopped";
+            pr.errorMsg = reason;
             pr.fulfilled = true;
             pr.cond.notify();
         }
@@ -113,7 +125,8 @@ final class JsonRpcClient
     }
 
     /// Send a JSON-RPC request and wait for the response.
-    /// Returns the `result` field, or throws on error.
+    /// Returns the `result` field, or throws on error. Throws at once when
+    /// the client is stopped or the connection closed.
     JSONValue request(string method, JSONValue params = JSONValue(null)) @trusted
     {
         int id;
@@ -123,6 +136,8 @@ final class JsonRpcClient
         {
             _pendingMutex.lock();
             scope(exit) _pendingMutex.unlock();
+            if (!_running)
+                throw new JsonRpcError("client stopped");
             id = _nextId++;
             pr = new PendingRequest();
             pr.cond = new Condition(_pendingMutex);
@@ -137,7 +152,17 @@ final class JsonRpcClient
         if (params.type != JSONType.null_)
             msg["params"] = params;
 
-        _writeMessage(msg);
+        try
+        {
+            _writeMessage(msg);
+        }
+        catch (Exception e)
+        {
+            _pendingMutex.lock();
+            scope(exit) _pendingMutex.unlock();
+            _pending.remove(id);
+            throw e;
+        }
 
         // Wait for the response.
         {
@@ -182,7 +207,8 @@ final class JsonRpcClient
         _output.flush();
     }
 
-    /// Background loop that reads Content-Length framed messages.
+    /// Background loop that reads Content-Length framed messages. When the
+    /// stream ends, every waiting request fails instead of hanging.
     private void _readerLoop() @trusted
     {
         try
@@ -198,6 +224,7 @@ final class JsonRpcClient
         {
             // Stream closed or parse error -- stop gracefully.
         }
+        _failPending("connection closed");
     }
 
     /// Read one Content-Length framed message. Returns null on EOF.
@@ -324,30 +351,43 @@ final class JsonRpcClient
     }
 
     /// Invoke the registered handler for a server-to-client request and reply.
+    /// Handlers run on a worker thread, so a handler that waits for an RPC
+    /// response (which the reader thread delivers) cannot deadlock. A thrown
+    /// `JsonRpcError` keeps its code; other exceptions become -32603.
     private void _handleRequest(JSONValue id, string method, JSONValue params) @trusted
     {
-        auto reply = JSONValue(string[string].init);
-        reply["jsonrpc"] = "2.0";
-        reply["id"] = id;
-
         auto pHandler = method in _requestHandlers;
         if (pHandler is null)
         {
+            auto reply = JSONValue(string[string].init);
+            reply["jsonrpc"] = "2.0";
+            reply["id"] = id;
             reply["error"] = _errorObject(methodNotFoundCode, "Method not found: " ~ method);
+            _writeMessage(reply);
+            return;
         }
-        else
-        {
+
+        auto handler = *pHandler;
+        auto worker = new Thread({
+            auto reply = JSONValue(string[string].init);
+            reply["jsonrpc"] = "2.0";
+            reply["id"] = id;
             try
             {
-                reply["result"] = (*pHandler)(params);
+                reply["result"] = handler(params);
+            }
+            catch (JsonRpcError e)
+            {
+                reply["error"] = _errorObject(e.code != 0 ? e.code : internalErrorCode, e.msg);
             }
             catch (Exception e)
             {
-                reply["error"] = _errorObject(-32603, e.msg);
+                reply["error"] = _errorObject(internalErrorCode, e.msg);
             }
-        }
-
-        _writeMessage(reply);
+            try { _writeMessage(reply); } catch (Exception) {}
+        });
+        worker.isDaemon = true;
+        worker.start();
     }
 
     /// Build a JSON-RPC error object.

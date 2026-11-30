@@ -39,13 +39,13 @@ pub mut:
 	streaming                           bool = true // receive streaming delta events
 	agent                               string // agent name for scoped behaviour
 	history                             []HistoryEntry // conversation history to seed the session
-	on_permission_request               fn (PermissionRequest) PermissionResponse = unsafe { nil }
+	on_permission_request               fn (PermissionRequest) PermissionResponse = unsafe { nil } // answers permission.requested events (wire: permissions.request)
 	excluded_tools                      []string // tools to exclude
-	mcp_servers                         map[string]McpServerConfig // MCP server configs
+	mcp_servers                         map[string]McpServerConfig // MCP server configs (wire: mcp.servers)
 	model_capabilities                  map[string]string // model capabilities override
 	enable_config_discovery             bool // auto-discover config
 	include_sub_agent_streaming_events  bool // include sub-agent streaming events
-	commands                            []CommandDefinition // command definitions
+	commands                            []CommandDefinition // slash commands; each handler answers command.execute (wire: interaction.commands)
 	skill_directories                   []string // skill directories
 	disabled_skills                     []string // disabled skills
 	working_directory                   string // working directory
@@ -53,7 +53,7 @@ pub mut:
 	reasoning_effort                    string // reasoning effort level
 	response_format                     string // response format: "text", "image", "json_object"
 	request_headers                     map[string]string // additional request headers
-	elicitation_handler                 fn (map[string]string) map[string]string = unsafe { nil }
+	elicitation_handler                 fn (map[string]string) map[string]string = unsafe { nil } // unused (its declared type cannot be assigned); set on_elicitation_request
 	idle_timeout                        int    // session idle timeout in seconds
 	instruction_directories             []string // directories to search for instruction files
 	// --- Upstream-sync session configuration (parity with @github/copilot-sdk) ---
@@ -80,7 +80,7 @@ pub mut:
 	experimental_mode                   bool // enable experimental mode (wire: experimentalMode)
 	content_exclusion                   bool // enable content exclusion (wire: contentExclusion)
 	on_user_prompt_transformed          UserPromptTransformedHandler = unsafe { nil } // user-prompt-transformed hook (wire: userPromptTransformed)
-	exit_plan_mode_handler              ExitPlanModeHandler = unsafe { nil } // answers exit-plan-mode requests
+	exit_plan_mode_handler              ExitPlanModeHandler = unsafe { nil } // answers exitPlanMode.request (wire: interaction.requestExitPlanMode)
 	// --- v3.0.0 / SDK protocol 4 session options ---
 	available_tools                     ?[]string // tool allowlist; required on every session in .empty client mode
 	ask_user_variant                    string // 'legacy' or 'elicitation' (wire: interaction.askUserVariant)
@@ -104,6 +104,11 @@ pub mut:
 	on_shell_authentication_request     ShellAuthenticationHandler = unsafe { nil } // answers shellAuthentication.request
 	on_store_memory                     StoreMemoryHandler = unsafe { nil } // answers memoryStore.store
 	on_user_input_request               UserInputHandler = unsafe { nil } // answers userInput.request, including image answers (wire: interaction.requestUserInput)
+	// --- v3.2.0 / protocol 4 event-path handlers and options ---
+	on_elicitation_request              ElicitationHandler = unsafe { nil } // answers elicitation.requested events (wire: interaction.requestElicitation)
+	host_policy_pre_check               ?HostPolicyPreCheckOptions // experimental client-side host policy pre-check; never sent in the payload
+	extension_sources                   ?ExtensionSources // extension discovery sources (root-level extensionSources; only set keys are sent)
+	extension_paths                     ?[]string // standalone extension modules trusted by the host (root-level extensionPaths; sent when set, including [])
 }
 
 // ResumeSessionOptions configures `resume_session_with`.
@@ -148,13 +153,14 @@ pub:
 // SessionEvent is the envelope for every event received from the server.
 pub struct SessionEvent {
 pub:
-	event_type string @[json: 'type']
-	raw_data   string @[json: 'data']
-	id         string @[json: 'id']
-	timestamp  string @[json: 'timestamp']
-	parent_id  string @[json: 'parentId']
-	agent_id   string @[json: 'agentId']
-	ephemeral  bool   @[json: 'ephemeral']
+	event_type  string @[json: 'type']
+	raw_data    string @[json: 'data']
+	id          string @[json: 'id']
+	timestamp   string @[json: 'timestamp']
+	parent_id   string @[json: 'parentId']
+	agent_id    string @[json: 'agentId']
+	ephemeral   bool   @[json: 'ephemeral']
+	occurred_at string @[json: 'occurredAt'] // ISO 8601 time the event happened ('' when not sent); for copies recorded later (a sub-agent event forwarded to its parent) `timestamp` is when the copy was recorded
 }
 
 // MessageData holds a completed assistant message.
@@ -170,7 +176,9 @@ pub:
 	content string @[json: 'content']
 }
 
-// ToolCallRequest is sent by the server when it wants to invoke a tool.
+// ToolCallRequest is a legacy tool call shape, kept for source compatibility.
+// Protocol 4 never sends it: custom tools arrive as `external_tool.requested`
+// events, which the SDK answers itself.
 pub struct ToolCallRequest {
 pub:
 	id        string @[json: 'id']
@@ -178,7 +186,8 @@ pub:
 	arguments string @[json: 'arguments'] // JSON-encoded arguments
 }
 
-// ToolCallResponse is sent back to the server after executing a tool.
+// ToolCallResponse is a legacy tool result shape, kept for source
+// compatibility; the SDK answers with `session.tools.handlePendingToolCall`.
 pub struct ToolCallResponse {
 pub:
 	id     string @[json: 'id']
@@ -186,21 +195,52 @@ pub:
 	error  string @[json: 'error']
 }
 
-// PermissionRequest is emitted when the model requests elevated permissions.
+// PermissionRequest is a permission prompt (`permission.requested` event).
+// The legacy `resource`, `action` and `description` fields are filled from the
+// protocol 4 request: `action` is the kind, `resource` the path, URL, command,
+// or tool name, and `description` the intention or tool description.
 pub struct PermissionRequest {
 pub:
-	resource    string @[json: 'resource']
-	action      string @[json: 'action']
-	description string @[json: 'description']
+	resource             string @[json: 'resource']
+	action               string @[json: 'action']
+	description          string @[json: 'description']
+	kind                 string @[json: 'kind'] // 'custom-tool', 'read', 'write', 'shell', 'url', 'mcp', ...
+	tool_call_id         string @[json: 'toolCallId']
+	tool_name            string @[json: 'toolName'] // 'custom-tool' and 'mcp' requests
+	session_id           string // session that raised the request
+	request_id           string // runtime id of the pending request
+	raw                  string // raw JSON of the complete permission request
+	prompt_request       string // raw JSON of the user-facing prompt ('' when absent)
+	agent_mode           string
+	permission_mode      string
+	owner_session_id     string
+	program_tool_call_id string
 }
 
-// PermissionResponse is the answer to a permission request.
+// PermissionResponse answers a permission request. Set `kind` to a protocol 4
+// decision (permission_approve_once, permission_approve_for_session,
+// permission_approve_for_location, permission_reject,
+// permission_user_not_available, or permission_no_result to leave the request
+// unanswered). When `kind` is empty, `approved` decides: true approves once,
+// false rejects. Legacy kinds ('approved', 'denied-interactively-by-user',
+// 'denied-by-rules', ...) are mapped on the wire.
 pub struct PermissionResponse {
 pub:
 	approved         bool              @[json: 'approved']
 	reason           string            @[json: 'reason']
-	decision_context map[string]string @[json: 'decisionContext'] // opaque decision context
+	decision_context map[string]string @[json: 'decisionContext'] // opaque decision context, sent next to the result
+	kind             string            @[json: 'kind'] // protocol 4 decision kind; overrides `approved` when set
+	feedback         string            @[json: 'feedback'] // optional rejection feedback (sent only with 'reject')
+	extra            string            @[json: 'extra'] // optional raw JSON object merged into the decision, for example {"approval":...} or {"locationKey":...}
 }
+
+// Protocol 4 permission decision kinds for `PermissionResponse.kind`.
+pub const permission_approve_once = 'approve-once'
+pub const permission_approve_for_session = 'approve-for-session'
+pub const permission_approve_for_location = 'approve-for-location'
+pub const permission_reject = 'reject'
+pub const permission_user_not_available = 'user-not-available'
+pub const permission_no_result = 'no-result'
 
 // ModelInfo describes a model the server can use.
 pub struct ModelInfo {
@@ -263,13 +303,33 @@ pub:
 	url         string            @[json: 'url']
 	env         map[string]string @[json: 'env']
 	headers     map[string]string @[json: 'headers']
+	defer_tools string            @[json: 'deferTools'] // mcp_defer_tools_never or mcp_defer_tools_auto; '' uses the runtime default
 }
+
+// MCP tool deferral values for `McpServerConfig.defer_tools`: 'never' keeps the
+// server's tools in the model's initial tool list even when tool search is
+// enabled; 'auto' lets the runtime defer them behind tool search.
+pub const mcp_defer_tools_auto = 'auto'
+pub const mcp_defer_tools_never = 'never'
+
+// CommandContext describes a slash command the user ran (`command.execute`).
+pub struct CommandContext {
+pub:
+	session_id   string
+	command      string // full command text, for example '/deploy production'
+	command_name string // command name without the leading slash
+	args         string // raw argument string after the command name
+}
+
+// CommandHandler runs a slash command; an error is reported to the runtime.
+pub type CommandHandler = fn (CommandContext) !
 
 // CommandDefinition describes a command that can be invoked.
 pub struct CommandDefinition {
 pub:
-	name        string @[json: 'name']
-	description string @[json: 'description']
+	name        string         @[json: 'name']
+	description string         @[json: 'description']
+	handler     CommandHandler = unsafe { nil } @[json: '-'] // runs on command.execute; never sent
 }
 
 // approve_all is a convenience permission handler that approves everything.
@@ -403,17 +463,23 @@ pub type UserPromptTransformedHandler = fn (UserPromptTransformedPayload)
 // CopilotRequestHandler intercepts outbound Copilot HTTP requests.
 pub type CopilotRequestHandler = fn (CopilotHttpRequest) CopilotHttpResponse
 
-// ExitPlanModeRequest asks the client to approve leaving plan mode.
+// ExitPlanModeRequest asks the client to approve leaving plan mode
+// (`exitPlanMode.request`).
 pub struct ExitPlanModeRequest {
 pub:
-	session_id string @[json: 'sessionId']
+	session_id         string   @[json: 'sessionId']
+	summary            string   @[json: 'summary']
+	plan_content       string   @[json: 'planContent']
+	actions            []string @[json: 'actions']
+	recommended_action string   @[json: 'recommendedAction']
 }
 
 // ExitPlanModeResponse answers an ExitPlanModeRequest.
 pub struct ExitPlanModeResponse {
 pub:
-	approved bool   @[json: 'approved']
-	feedback string @[json: 'feedback']
+	approved        bool   @[json: 'approved']
+	feedback        string @[json: 'feedback']
+	selected_action string @[json: 'selectedAction']
 }
 
 // ExitPlanModeHandler decides whether to leave plan mode.
@@ -826,4 +892,154 @@ pub:
 pub struct PermissionsExtensionApprovalsRevokeResult {
 pub:
 	revoked bool // whether a matching approval was revoked
+}
+
+// ---------------------------------------------------------------------------
+// v3.2.0 feature types (parity with the Microsoft Copilot SDK 2.0.3-preview.1
+// to preview.5)
+// ---------------------------------------------------------------------------
+
+// ElicitationRequest is an `elicitation.requested` event: the runtime asks the
+// user for structured input (form mode) or to open a URL (url mode).
+pub struct ElicitationRequest {
+pub:
+	session_id         string
+	request_id         string
+	message            string
+	mode               string // 'form' or 'url' ('' when absent)
+	requested_schema   string // raw JSON schema of the form ('' when absent)
+	elicitation_source string // MCP server name, '' for agent-initiated requests
+	url                string // url mode only
+	meta               string // raw JSON of `_meta` ('' when absent)
+}
+
+// ElicitationResult answers an ElicitationRequest.
+pub struct ElicitationResult {
+pub mut:
+	action  string = 'accept' // 'accept', 'decline', or 'cancel'
+	content string // raw JSON object of form values ('' sends none)
+	meta    string // raw JSON object for `_meta` ('' sends none)
+}
+
+// ElicitationHandler answers elicitation requests; an error answers 'cancel'.
+pub type ElicitationHandler = fn (ElicitationRequest) !ElicitationResult
+
+// ExtensionSources selects extension discovery sources
+// (`SessionConfig.extension_sources`). Only the keys that are set are sent;
+// none of them enables extensions or grants trust.
+pub struct ExtensionSources {
+pub mut:
+	user    ?bool // discover personal extensions (true) or exclude them (false)
+	project ?bool // discover project extensions (true) or exclude them (false)
+	plugins ?bool // false excludes plugin extension processes
+}
+
+// Host policy pre-check decisions for `HostPolicyPreCheckResult.decision`.
+pub const host_policy_approve = 'approve'
+pub const host_policy_defer = 'defer'
+
+// HostPolicyPreCheckRequest is one `hostPolicy.preCheck` request (experimental).
+pub struct HostPolicyPreCheckRequest {
+pub:
+	session_id         string
+	request_id         string
+	permission_request string // raw JSON, the `permission.requested` permissionRequest shape
+	prompt_request     string // raw JSON of the user-facing gate
+	agent_mode         string // '' when absent
+	policy_revision    i64    // the revision whose decision the runtime accepts
+}
+
+// HostPolicyPreCheckResult is a host policy decision: host_policy_approve lets
+// the request proceed; host_policy_defer hands it to the normal Assisted
+// Permissions flow.
+pub struct HostPolicyPreCheckResult {
+pub:
+	decision        string = host_policy_defer
+	policy_revision i64
+}
+
+// HostPolicyPreCheckHandler decides without prompting or side effects.
+pub type HostPolicyPreCheckHandler = fn (HostPolicyPreCheckRequest) !HostPolicyPreCheckResult
+
+// HostPolicyPreCheckOptions configures the experimental host policy pre-check
+// (`SessionConfig.host_policy_pre_check`). Client-side only: after create or
+// resume the SDK reads `session.permissions.getCapabilities` and enables the
+// pre-check with `session.permissions.configure` only when the runtime reports
+// `hostPolicyPreCheck: true`. Re-supply it on resume.
+pub struct HostPolicyPreCheckOptions {
+pub mut:
+	policy_revision i64 // 0 through 2^53 - 1
+	on_request      HostPolicyPreCheckHandler = unsafe { nil }
+}
+
+// PermissionsCapabilities is the result of
+// `CopilotSession.get_permission_capabilities`.
+pub struct PermissionsCapabilities {
+pub:
+	assisted_approval     bool
+	bypass_permissions    bool
+	host_policy_pre_check ?bool // none when the runtime does not report it
+}
+
+// PermissionsConfigureHostPolicyPreCheck is the `hostPolicyPreCheck` member of
+// PermissionsConfigureParams.
+pub struct PermissionsConfigureHostPolicyPreCheck {
+pub mut:
+	enabled         bool
+	policy_revision i64
+}
+
+// PermissionsConfigureParams patches the session permission policy
+// (`CopilotSession.configure_permissions`). Only the fields that are set are sent.
+pub struct PermissionsConfigureParams {
+pub mut:
+	host_policy_pre_check                ?PermissionsConfigureHostPolicyPreCheck
+	approve_all_tool_permission_requests ?bool
+	approve_all_read_permission_requests ?bool
+	assisted_approval_instructions       ?string
+	host_policy_permission_handler       ?bool
+}
+
+// RuntimeCommandCatalogRequest holds the optional `commands.list` parameters
+// (`CopilotClient.list_commands`). Only the fields that are set are sent.
+pub struct RuntimeCommandCatalogRequest {
+pub mut:
+	include_unavailable ?bool // include commands unavailable before session creation
+	forge_agent_enabled ?bool // show Forge chronicle choices (metadata only)
+}
+
+// SlashCommandInput is the input hint of a runtime slash command.
+pub struct SlashCommandInput {
+pub:
+	hint                     string
+	choices                  string // raw JSON array of {name, description} ('' when absent)
+	required                 ?bool
+	completion               string
+	preserve_multiline_input ?bool
+}
+
+// SlashCommandInfo is one entry of the runtime command catalog (`commands.list`).
+pub struct SlashCommandInfo {
+pub:
+	name                         string // canonical name without a leading slash
+	description                  string
+	kind                         string // 'builtin', 'skill', or 'client'
+	allow_during_agent_execution bool
+	display_name                 string
+	source                       string
+	aliases                      []string
+	input                        ?SlashCommandInput
+	stops_queue_processing       ?bool
+	available_at_session_start   ?bool
+	cli_args_json                string
+	skill_name                   string
+	plugin_name                  string
+	experimental                 ?bool
+	schedulable                  ?bool
+}
+
+// CommandList is the result of `CopilotClient.list_commands`.
+pub struct CommandList {
+pub:
+	commands []SlashCommandInfo
 }

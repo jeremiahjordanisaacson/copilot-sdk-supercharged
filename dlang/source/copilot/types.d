@@ -133,6 +133,12 @@ struct McpServerConfig
     string[string] env;
     string[string] headers;
 
+    /// Tool search deferral (wire: deferTools). `ToolDefer.never` keeps the
+    /// server's tools in the model's initial tool list even when tool search
+    /// is enabled; `ToolDefer.auto_` lets the runtime defer them behind tool
+    /// search. Unset uses the runtime default.
+    Nullable!ToolDefer deferTools;
+
     JSONValue toJson() const @safe
     {
         auto obj = JSONValue(string[string].init);
@@ -145,6 +151,19 @@ struct McpServerConfig
             obj["args"] = JSONValue(arr);
         }
         if (url.isNull == false) obj["url"] = url.get;
+        if (env.length > 0)
+        {
+            auto envObj = JSONValue(string[string].init);
+            foreach (key, value; env) envObj[key] = value;
+            obj["env"] = envObj;
+        }
+        if (headers.length > 0)
+        {
+            auto headerObj = JSONValue(string[string].init);
+            foreach (key, value; headers) headerObj[key] = value;
+            obj["headers"] = headerObj;
+        }
+        if (!deferTools.isNull) obj["deferTools"] = cast(string) deferTools.get;
         return obj;
     }
 }
@@ -153,11 +172,36 @@ struct McpServerConfig
 // Command definition
 // ---------------------------------------------------------------------------
 
+/// Context passed to a `CommandHandler` when the user runs a registered
+/// slash command (`command.execute`).
+struct CommandContext
+{
+    /// Session the command was run in.
+    string sessionId;
+
+    /// The full command text, for example "/deploy production".
+    string command;
+
+    /// Command name without the leading slash.
+    string commandName;
+
+    /// Raw argument string after the command name.
+    string args;
+}
+
+/// Runs a registered slash command. A thrown exception reports the failure
+/// to the runtime (`session.commands.handlePendingCommand` with `error`).
+alias CommandHandler = void delegate(CommandContext context);
+
 /// A named command exposed to the model.
 struct CommandDefinition
 {
     string name;
     string description;
+
+    /// Runs the command when the user invokes it (`command.execute`).
+    /// Never sent on the wire.
+    CommandHandler handler;
 
     JSONValue toJson() const @safe
     {
@@ -230,7 +274,8 @@ alias BearerTokenProvider = string delegate(ProviderTokenArgs);
 /// Handler invoked to satisfy an MCP OAuth authorization request.
 alias McpAuthHandler = string delegate(ProviderTokenArgs);
 
-/// Controls when a tool definition is materialised for the model.
+/// Controls when a tool definition is materialised for the model. Used for
+/// `McpServerConfig.deferTools` (wire values "auto" and "never").
 enum ToolDefer : string
 {
     auto_ = "auto",
@@ -720,6 +765,24 @@ private long jsonLong(const ref JSONValue v, string key) @safe
     return 0;
 }
 
+/// A member of a JSON object (JSON null when absent).
+private JSONValue jsonMember(const ref JSONValue v, string key) @trusted
+{
+    if (v.type != JSONType.object) return JSONValue(null);
+    auto p = key in v;
+    return p is null ? JSONValue(null) : cast(JSONValue) *p;
+}
+
+/// Read an optional boolean member of a JSON object.
+private Nullable!bool jsonOptBool(const ref JSONValue v, string key) @safe
+{
+    if (v.type != JSONType.object) return Nullable!bool.init;
+    auto p = key in v;
+    if (p !is null && (*p).type == JSONType.true_) return Nullable!bool(true);
+    if (p !is null && (*p).type == JSONType.false_) return Nullable!bool(false);
+    return Nullable!bool.init;
+}
+
 /// Read the string items of an array member of a JSON object (empty when absent).
 private string[] jsonStrList(const ref JSONValue v, string key) @trusted
 {
@@ -816,6 +879,24 @@ private void putSharedSessionOptions(T)(ref JSONValue obj, ref const T cfg) @saf
         obj["hasMemoryStore"] = true;
     if (cfg.onUserInputRequest !is null)
         obj["requestUserInput"] = true;
+
+    // v3.2.0: protocol 4 event-path handlers and extension options.
+    if (cfg.commands.length > 0)
+    {
+        JSONValue[] arr;
+        foreach (ref c; cfg.commands) arr ~= c.toJson();
+        obj["commands"] = JSONValue(arr);
+    }
+    if (cfg.onPermissionRequest !is null)
+        obj["requestPermission"] = true;
+    if (cfg.onElicitationRequest !is null)
+        obj["requestElicitation"] = true;
+    if (cfg.onExitPlanModeRequest !is null)
+        obj["requestExitPlanMode"] = true;
+    if (!cfg.extensionSources.isNull)
+        obj["extensionSources"] = cfg.extensionSources.get.toJson();
+    if (!cfg.extensionPaths.isNull)
+        obj["extensionPaths"] = stringListJson(cfg.extensionPaths.get);
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,6 +1507,34 @@ struct SessionConfig
     /// (`userInput.request`; sends `requestUserInput`).
     UserInputHandler onUserInputRequest;
 
+    // --- v3.2.0 / protocol 4 event-path handlers and options ---
+
+    /// Answers permission prompts (`permission.requested` events; sends
+    /// `permissions.request: true`). Without it the runtime denies custom
+    /// tools and other requests that need approval.
+    PermissionHandler onPermissionRequest;
+
+    /// Answers elicitation requests (`elicitation.requested` events; sends
+    /// `requestElicitation`).
+    ElicitationHandler onElicitationRequest;
+
+    /// Answers exit-plan-mode requests (`exitPlanMode.request`; sends
+    /// `requestExitPlanMode`).
+    ExitPlanModeHandler onExitPlanModeRequest;
+
+    /// Experimental client-side host policy pre-check (`hostPolicy.preCheck`).
+    /// Never sent in the session payload; see `HostPolicyPreCheckOptions`.
+    Nullable!HostPolicyPreCheckOptions hostPolicyPreCheck;
+
+    /// Extension discovery sources (root-level `extensionSources`); only the
+    /// keys that are set are sent.
+    Nullable!ExtensionSources extensionSources;
+
+    /// Standalone `extension.mjs` / `extension.cjs` / `extension.js` modules
+    /// trusted by the host (root-level `extensionPaths`). Sent whenever set,
+    /// including an empty list; call `nullify()` to omit it.
+    Nullable!(string[]) extensionPaths;
+
     JSONValue toJson() const @safe
     {
         auto obj = JSONValue(string[string].init);
@@ -1485,13 +1594,6 @@ struct SessionConfig
 
         if (includeSubAgentStreamingEvents)
             obj["includeSubAgentStreamingEvents"] = true;
-
-        if (commands.length > 0)
-        {
-            JSONValue[] arr;
-            foreach (ref c; commands) arr ~= c.toJson();
-            obj["commands"] = JSONValue(arr);
-        }
 
         if (skillDirectories.length > 0)
         {
@@ -1714,6 +1816,39 @@ struct ResumeSessionConfig
     /// (`userInput.request`; sends `requestUserInput`).
     UserInputHandler onUserInputRequest;
 
+    // --- v3.2.0 / protocol 4 event-path handlers and options ---
+
+    /// Slash commands to re-register; each `handler` runs on `command.execute`.
+    CommandDefinition[] commands;
+
+    /// Answers permission prompts (`permission.requested` events; sends
+    /// `permissions.request: true`). Re-supply it on every resume.
+    PermissionHandler onPermissionRequest;
+
+    /// Answers elicitation requests (`elicitation.requested` events; sends
+    /// `requestElicitation`).
+    ElicitationHandler onElicitationRequest;
+
+    /// Answers exit-plan-mode requests (`exitPlanMode.request`; sends
+    /// `requestExitPlanMode`).
+    ExitPlanModeHandler onExitPlanModeRequest;
+
+    /// Answers MCP OAuth requests (`mcp.oauth_required` events) with a token.
+    McpAuthHandler onMcpAuthRequest;
+
+    /// Experimental client-side host policy pre-check (`hostPolicy.preCheck`).
+    /// Never sent in the payload; re-supply it on every resume.
+    Nullable!HostPolicyPreCheckOptions hostPolicyPreCheck;
+
+    /// Extension discovery sources (root-level `extensionSources`). Warm
+    /// resumes cannot change source overrides.
+    Nullable!ExtensionSources extensionSources;
+
+    /// Standalone extension modules trusted by the host (root-level
+    /// `extensionPaths`). An empty list removes previously supplied entries;
+    /// call `nullify()` to omit it.
+    Nullable!(string[]) extensionPaths;
+
     JSONValue toJson() const @safe
     {
         auto obj = JSONValue(string[string].init);
@@ -1808,6 +1943,22 @@ struct ToolResult
             obj["isError"] = true;
         return obj;
     }
+
+    /// The `result` of `session.tools.handlePendingToolCall`: the plain
+    /// result string on success, or a failure `ToolResultObject`
+    /// (`textResultForLlm`, `resultType: "failure"`, `error`) when `isError`.
+    JSONValue toWire() const @safe
+    {
+        if (!isError)
+            return JSONValue(result);
+        // An empty error would read as no error.
+        auto message = result.length > 0 ? result : "Tool execution failed";
+        auto obj = JSONValue(string[string].init);
+        obj["textResultForLlm"] = message;
+        obj["resultType"] = "failure";
+        obj["error"] = message;
+        return obj;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1849,40 +2000,109 @@ struct MessageOptions
 // Elicitation
 // ---------------------------------------------------------------------------
 
-/// Context for an elicitation request from the server.
+/// Context for an elicitation request from the server (`elicitation.requested`).
 struct ElicitationRequest
 {
     string sessionId;
     string message;
     Nullable!string mode;
     JSONValue requestedSchema;
+
+    /// Runtime id of the pending request.
+    string requestId;
+
+    /// The source that initiated the request (an MCP server name, or null
+    /// for agent-initiated requests).
+    Nullable!string elicitationSource;
+
+    /// URL to open in the user's browser (url mode only).
+    Nullable!string url;
+
+    /// The opaque request metadata (`_meta`), JSON null when absent.
+    JSONValue meta;
+
+    /// Parse the data of an `elicitation.requested` event.
+    static ElicitationRequest fromJson(JSONValue v, string sessionId) @safe
+    {
+        ElicitationRequest req;
+        req.sessionId = sessionId;
+        req.message = jsonStr(v, "message");
+        req.mode = jsonOptStr(v, "mode");
+        req.requestId = jsonStr(v, "requestId");
+        req.elicitationSource = jsonOptStr(v, "elicitationSource");
+        req.url = jsonOptStr(v, "url");
+        req.requestedSchema = jsonMember(v, "requestedSchema");
+        req.meta = jsonMember(v, "_meta");
+        return req;
+    }
 }
 
-/// Result from an elicitation handler.
+/// Result from an elicitation handler. `action` is "accept", "decline", or
+/// "cancel"; `content` (an object of form values) is sent only for objects.
 struct ElicitationResult
 {
     string action = "accept";
     JSONValue content;
+
+    /// Optional response metadata (`_meta`), sent only for objects.
+    JSONValue meta;
+
+    /// The `result` of `session.ui.handlePendingElicitation`.
+    JSONValue toJson() const @safe
+    {
+        auto obj = JSONValue(string[string].init);
+        obj["action"] = action;
+        if (content.type == JSONType.object)
+            obj["content"] = content;
+        if (meta.type == JSONType.object)
+            obj["_meta"] = meta;
+        return obj;
+    }
 }
+
+/// Answers an elicitation request; a thrown exception answers "cancel".
+alias ElicitationHandler = ElicitationResult delegate(ElicitationRequest request);
 
 // ---------------------------------------------------------------------------
 // Session events
 // ---------------------------------------------------------------------------
 
-/// Discriminated tag for session events.
+/// Discriminated tag for session events. Event types without a member parse
+/// as `unknown`; the raw type stays in `SessionEvent.payload["type"]`.
 enum SessionEventType : string
 {
     assistantMessage      = "assistant.message",
     assistantMessageDelta = "assistant.message_delta",
     assistantReasoning      = "assistant.reasoning",
     assistantReasoningDelta = "assistant.reasoning_delta",
-    toolCall              = "tool.call",
     sessionIdle           = "session.idle",
     sessionError          = "session.error",
     sessionEnd            = "session.end",
     compactionStart       = "session.compaction_start",
     compactionComplete    = "session.compaction_complete",
     toolShellOutput       = "tool.shell_output",
+    /// A custom tool call the SDK answers with the registered handler.
+    externalToolRequested = "external_tool.requested",
+    /// A custom tool call was settled (answered or abandoned).
+    externalToolCompleted = "external_tool.completed",
+    /// A permission prompt the SDK answers with `onPermissionRequest`.
+    permissionRequested   = "permission.requested",
+    /// A permission prompt was settled.
+    permissionCompleted   = "permission.completed",
+    /// An elicitation the SDK answers with `onElicitationRequest`.
+    elicitationRequested  = "elicitation.requested",
+    /// A registered slash command was run.
+    commandExecute        = "command.execute",
+    /// An MCP server needs OAuth credentials (`onMcpAuthRequest`).
+    mcpOauthRequired      = "mcp.oauth_required",
+    /// Tool progress; `data.toolCallId` and `data.progressMessage`.
+    toolExecutionProgress = "tool.execution_progress",
+    toolExecutionStart    = "tool.execution_start",
+    toolExecutionComplete = "tool.execution_complete",
+    /// Deprecated alias of `externalToolRequested`. Protocol 4 never sends
+    /// the legacy tool call event; custom tools arrive as
+    /// `externalToolRequested` and the SDK answers them itself.
+    toolCall              = externalToolRequested,
     unknown               = "",
 }
 
@@ -1910,6 +2130,12 @@ struct SessionEvent
     /// When true, the event is transient and not persisted.
     Nullable!bool ephemeral;
 
+    /// ISO 8601 time the event originally happened. For copies recorded
+    /// later (for example a sub-agent event forwarded to its parent),
+    /// `timestamp` is when the copy was recorded and `occurredAt` when the
+    /// event happened. Null when the runtime does not send it.
+    Nullable!string occurredAt;
+
     /// Convenience: extract a string field from payload.
     Nullable!string stringField(string key) const @safe
     {
@@ -1919,6 +2145,14 @@ struct SessionEvent
         if ((*p).type == JSONType.string)
             return Nullable!string((*p).str);
         return Nullable!string.init;
+    }
+
+    /// The event's `data` object (JSON null when absent).
+    JSONValue data() const @trusted
+    {
+        if (payload.type != JSONType.object) return JSONValue(null);
+        auto p = "data" in payload;
+        return p is null ? JSONValue(null) : cast(JSONValue) *p;
     }
 }
 
@@ -2318,5 +2552,523 @@ struct PermissionsExtensionApprovalsRevokeResult
         auto p = "revoked" in v;
         r.revoked = p !is null && (*p).type == JSONType.true_;
         return r;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v3.2.0: protocol 4 permissions, host policy pre-check, extension sources,
+// and the runtime command catalog (parity with the Microsoft Copilot SDK
+// 2.0.3-preview.1 to preview.5)
+// ---------------------------------------------------------------------------
+
+/// Answers an exit-plan-mode request (`exitPlanMode.request`).
+alias ExitPlanModeHandler = ExitPlanModeResponse delegate(ExitPlanModeRequest req) @safe;
+
+/// Protocol 4 permission decision kinds (`PermissionResult.kind`).
+enum PermissionResultKind : string
+{
+    /// Approve this request only.
+    approveOnce        = "approve-once",
+    /// Approve and remember for the rest of the session (optional
+    /// `approval` or `domain` in `PermissionResult.extra`).
+    approveForSession  = "approve-for-session",
+    /// Approve and persist for a location (`approval` and `locationKey` in
+    /// `PermissionResult.extra`).
+    approveForLocation = "approve-for-location",
+    /// Reject the request, with optional `PermissionResult.feedback`.
+    reject             = "reject",
+    /// No user is available to decide.
+    userNotAvailable   = "user-not-available",
+    /// Leave the request unanswered (another client may answer it).
+    noResult           = "no-result",
+}
+
+/// A permission prompt (`permission.requested` event `permissionRequest`).
+struct PermissionRequest
+{
+    /// The request kind, for example "custom-tool", "read", "write",
+    /// "shell", "url", or "mcp".
+    string kind;
+
+    /// The tool call that raised the request, when known.
+    Nullable!string toolCallId;
+
+    /// The tool name of "custom-tool" and "mcp" requests.
+    Nullable!string toolName;
+
+    /// The complete request object, including the kind-specific fields.
+    JSONValue raw;
+
+    static PermissionRequest fromJson(JSONValue v) @safe
+    {
+        PermissionRequest r;
+        r.kind = jsonStr(v, "kind");
+        r.toolCallId = jsonOptStr(v, "toolCallId");
+        r.toolName = jsonOptStr(v, "toolName");
+        r.raw = v;
+        return r;
+    }
+
+    /// A string field of the request, for example "path" or "url".
+    Nullable!string stringField(string key) const @safe
+    {
+        return jsonOptStr(raw, key);
+    }
+}
+
+/// Context passed to a `PermissionHandler`: the session, the request id, and
+/// the optional fields of the `permission.requested` event.
+struct PermissionInvocation
+{
+    string sessionId;
+    string requestId;
+
+    /// Derived user-facing prompt details (`promptRequest`), JSON null when absent.
+    JSONValue promptRequest;
+
+    /// Agent mode captured when the request was raised.
+    Nullable!string agentMode;
+
+    /// Permission mode captured when the request was raised.
+    Nullable!string permissionMode;
+
+    /// Execution session that owns the request.
+    Nullable!string ownerSessionId;
+
+    /// Runtime Assisted Permissions assessment, JSON null when absent.
+    JSONValue assistedApprovalAssessment;
+
+    /// Program invocation that owns the request.
+    Nullable!string programToolCallId;
+
+    /// Read the optional fields of a `permission.requested` event's data.
+    static PermissionInvocation fromEventData(JSONValue data, string sessionId) @safe
+    {
+        PermissionInvocation inv;
+        inv.sessionId = sessionId;
+        inv.requestId = jsonStr(data, "requestId");
+        inv.promptRequest = jsonMember(data, "promptRequest");
+        inv.agentMode = jsonOptStr(data, "agentMode");
+        inv.permissionMode = jsonOptStr(data, "permissionMode");
+        inv.ownerSessionId = jsonOptStr(data, "ownerSessionId");
+        inv.assistedApprovalAssessment = jsonMember(data, "assistedApprovalAssessment");
+        inv.programToolCallId = jsonOptStr(data, "programToolCallId");
+        return inv;
+    }
+}
+
+/// A permission decision returned by a `PermissionHandler`.
+struct PermissionResult
+{
+    /// A `PermissionResultKind` value; defaults to "reject". Legacy values are
+    /// mapped on the wire: "approved", "approve", and "allow" become
+    /// "approve-once"; "denied-interactively-by-user", "denied-by-rules",
+    /// "denied-no-approval-rule-and-could-not-request-from-user", "denied",
+    /// and "deny" become "reject".
+    string kind = PermissionResultKind.reject;
+
+    /// Optional feedback explaining a rejection (sent only with "reject").
+    Nullable!string feedback;
+
+    /// Extra decision members merged into the result object, for example
+    /// `approval`, `domain`, `locationKey`, or `selectedOptionId`.
+    JSONValue extra;
+
+    /// Optional attribution sent next to the result (`decisionContext`).
+    JSONValue decisionContext;
+
+    /// Approve this request only.
+    static PermissionResult approveOnce() @safe
+    {
+        PermissionResult r;
+        r.kind = PermissionResultKind.approveOnce;
+        return r;
+    }
+
+    /// Approve for the rest of the session; `approval` (optional) is the
+    /// session-scoped approval to remember.
+    static PermissionResult approveForSession(JSONValue approval = JSONValue.init) @safe
+    {
+        PermissionResult r;
+        r.kind = PermissionResultKind.approveForSession;
+        if (approval.type == JSONType.object)
+        {
+            r.extra = JSONValue(string[string].init);
+            r.extra["approval"] = approval;
+        }
+        return r;
+    }
+
+    /// Reject the request, optionally explaining why.
+    static PermissionResult reject(string feedback = null) @safe
+    {
+        PermissionResult r;
+        r.kind = PermissionResultKind.reject;
+        if (feedback.length > 0)
+            r.feedback = feedback;
+        return r;
+    }
+
+    /// Report that no user is available to decide.
+    static PermissionResult userNotAvailable() @safe
+    {
+        PermissionResult r;
+        r.kind = PermissionResultKind.userNotAvailable;
+        return r;
+    }
+
+    /// Leave the request unanswered.
+    static PermissionResult noResult() @safe
+    {
+        PermissionResult r;
+        r.kind = PermissionResultKind.noResult;
+        return r;
+    }
+
+    /// Convert a legacy `PermissionResponse`: allowed becomes "approve-once",
+    /// otherwise "reject". The decision context is kept.
+    static PermissionResult fromResponse(PermissionResponse response) @safe
+    {
+        auto r = response.allowed ? approveOnce() : reject();
+        r.decisionContext = response.decisionContext;
+        return r;
+    }
+
+    /// The protocol 4 wire kind, with legacy values mapped.
+    string wireKind() const @safe pure nothrow
+    {
+        switch (kind)
+        {
+            case "approved", "approve", "allow":
+                return PermissionResultKind.approveOnce;
+            case "approved-for-session":
+                return PermissionResultKind.approveForSession;
+            case "approved-for-location":
+                return PermissionResultKind.approveForLocation;
+            case "denied-interactively-by-user", "denied-by-rules",
+                 "denied-no-approval-rule-and-could-not-request-from-user",
+                 "denied-by-content-exclusion-policy", "denied-by-permission-request-hook",
+                 "denied", "deny":
+                return PermissionResultKind.reject;
+            case "":
+                return PermissionResultKind.userNotAvailable;
+            default:
+                return kind;
+        }
+    }
+
+    /// The `result` object of `session.permissions.handlePendingPermissionRequest`.
+    JSONValue toWire() const @trusted
+    {
+        auto obj = JSONValue(string[string].init);
+        if (extra.type == JSONType.object)
+        {
+            auto members = cast(JSONValue) extra;
+            foreach (string key, value; members.object)
+                obj[key] = value;
+        }
+        auto wire = wireKind();
+        obj["kind"] = wire;
+        if (wire == PermissionResultKind.reject && !feedback.isNull && feedback.get.length > 0)
+            obj["feedback"] = feedback.get;
+        return obj;
+    }
+}
+
+/// Answers a permission prompt (`permission.requested`). Return
+/// `PermissionResult.noResult()` to leave it unanswered; a thrown exception
+/// answers "user-not-available".
+alias PermissionHandler = PermissionResult delegate(PermissionRequest request,
+    PermissionInvocation invocation);
+
+/// Host policy pre-check decisions (`HostPolicyPreCheckResult.decision`).
+enum HostPolicyPreCheckDecision : string
+{
+    /// The request may proceed.
+    approve = "approve",
+    /// Hand the request to the normal Assisted Permissions flow.
+    defer   = "defer",
+}
+
+/// One `hostPolicy.preCheck` request (experimental).
+struct HostPolicyPreCheckRequest
+{
+    string sessionId;
+    string requestId;
+
+    /// The exact permission request (`permission.requested` shape).
+    JSONValue permissionRequest;
+
+    /// The user-facing gate the host may settle without prompting.
+    JSONValue promptRequest;
+
+    /// Agent mode captured for the request, when available.
+    Nullable!string agentMode;
+
+    /// The live host policy revision whose decision the runtime accepts.
+    long policyRevision;
+
+    static HostPolicyPreCheckRequest fromJson(JSONValue v) @safe
+    {
+        HostPolicyPreCheckRequest r;
+        r.sessionId = jsonStr(v, "sessionId");
+        r.requestId = jsonStr(v, "requestId");
+        r.permissionRequest = jsonMember(v, "permissionRequest");
+        r.promptRequest = jsonMember(v, "promptRequest");
+        r.agentMode = jsonOptStr(v, "agentMode");
+        r.policyRevision = jsonLong(v, "policyRevision");
+        return r;
+    }
+}
+
+/// A host policy decision and the policy revision used to make it.
+struct HostPolicyPreCheckResult
+{
+    /// "approve" or "defer" (see `HostPolicyPreCheckDecision`).
+    string decision = HostPolicyPreCheckDecision.defer;
+
+    /// The policy revision the decision was made for.
+    long policyRevision;
+
+    /// Let the request proceed.
+    static HostPolicyPreCheckResult approve(long policyRevision) @safe
+    {
+        return HostPolicyPreCheckResult(HostPolicyPreCheckDecision.approve, policyRevision);
+    }
+
+    /// Hand the request to the normal Assisted Permissions flow.
+    static HostPolicyPreCheckResult defer(long policyRevision) @safe
+    {
+        return HostPolicyPreCheckResult(HostPolicyPreCheckDecision.defer, policyRevision);
+    }
+
+    JSONValue toJson() const @safe
+    {
+        auto obj = JSONValue(string[string].init);
+        obj["decision"] = decision;
+        obj["policyRevision"] = policyRevision;
+        return obj;
+    }
+}
+
+/// Decides a host policy pre-check without prompting or side effects.
+alias HostPolicyPreCheckHandler = HostPolicyPreCheckResult delegate(HostPolicyPreCheckRequest request);
+
+/// Experimental host policy pre-check (`SessionConfig.hostPolicyPreCheck`).
+/// Client-side only: after create or resume the SDK reads
+/// `session.permissions.getCapabilities` and, only when the runtime reports
+/// `hostPolicyPreCheck: true`, enables it with `session.permissions.configure`.
+/// Unsupported and remote runtimes ignore it; re-supply it on resume.
+struct HostPolicyPreCheckOptions
+{
+    /// Host policy revision, 0 through 2^53 - 1.
+    long policyRevision;
+
+    /// Answers `hostPolicy.preCheck` requests.
+    HostPolicyPreCheckHandler onRequest;
+}
+
+/// Result of `CopilotSession.getPermissionCapabilities`
+/// (`session.permissions.getCapabilities`).
+struct PermissionsCapabilities
+{
+    /// Whether LLM-assisted approval is enabled for this session.
+    bool assistedApproval;
+
+    /// Whether managed policy currently permits unconditional approval.
+    bool bypassPermissions;
+
+    /// Whether this local session supports `hostPolicy.preCheck`.
+    Nullable!bool hostPolicyPreCheck;
+
+    static PermissionsCapabilities fromJson(JSONValue v) @safe
+    {
+        PermissionsCapabilities c;
+        c.assistedApproval = !jsonOptBool(v, "assistedApproval").isNull
+            && jsonOptBool(v, "assistedApproval").get;
+        c.bypassPermissions = !jsonOptBool(v, "bypassPermissions").isNull
+            && jsonOptBool(v, "bypassPermissions").get;
+        c.hostPolicyPreCheck = jsonOptBool(v, "hostPolicyPreCheck");
+        return c;
+    }
+}
+
+/// The `hostPolicyPreCheck` member of `PermissionsConfigureParams`.
+struct PermissionsConfigureHostPolicyPreCheck
+{
+    /// Whether this connection declares the host policy pre-check.
+    bool enabled;
+
+    /// Host policy revision, 0 through 2^53 - 1.
+    long policyRevision;
+
+    JSONValue toJson() const @safe
+    {
+        auto obj = JSONValue(string[string].init);
+        obj["enabled"] = enabled;
+        obj["policyRevision"] = policyRevision;
+        return obj;
+    }
+}
+
+/// Parameters of `CopilotSession.configurePermissions`
+/// (`session.permissions.configure`). Only the fields that are set are sent.
+struct PermissionsConfigureParams
+{
+    Nullable!PermissionsConfigureHostPolicyPreCheck hostPolicyPreCheck;
+    Nullable!bool approveAllToolPermissionRequests;
+    Nullable!bool approveAllReadPermissionRequests;
+    Nullable!string assistedApprovalInstructions;
+    Nullable!bool hostPolicyPermissionHandler;
+
+    JSONValue toJson() const @safe
+    {
+        auto obj = JSONValue(string[string].init);
+        if (!hostPolicyPreCheck.isNull)
+            obj["hostPolicyPreCheck"] = hostPolicyPreCheck.get.toJson();
+        if (!approveAllToolPermissionRequests.isNull)
+            obj["approveAllToolPermissionRequests"] = approveAllToolPermissionRequests.get;
+        if (!approveAllReadPermissionRequests.isNull)
+            obj["approveAllReadPermissionRequests"] = approveAllReadPermissionRequests.get;
+        if (!assistedApprovalInstructions.isNull)
+            obj["assistedApprovalInstructions"] = assistedApprovalInstructions.get;
+        if (!hostPolicyPermissionHandler.isNull)
+            obj["hostPolicyPermissionHandler"] = hostPolicyPermissionHandler.get;
+        return obj;
+    }
+}
+
+/// Extension discovery sources (`SessionConfig.extensionSources`). Only the
+/// keys that are set are sent; none of them enables extensions or grants trust.
+struct ExtensionSources
+{
+    /// Discover personal extensions (true) or exclude them (false).
+    Nullable!bool user;
+
+    /// Discover project extensions (true) or exclude them (false).
+    Nullable!bool project;
+
+    /// Permit extensions from otherwise-active plugins; false excludes
+    /// plugin extension processes.
+    Nullable!bool plugins;
+
+    JSONValue toJson() const @safe
+    {
+        auto obj = JSONValue(string[string].init);
+        if (!user.isNull) obj["user"] = user.get;
+        if (!project.isNull) obj["project"] = project.get;
+        if (!plugins.isNull) obj["plugins"] = plugins.get;
+        return obj;
+    }
+}
+
+/// Parameters of `CopilotClient.listCommands` (`commands.list`,
+/// experimental). Only the fields that are set are sent.
+struct RuntimeCommandCatalogRequest
+{
+    /// Include commands unavailable before session creation (runtime default false).
+    Nullable!bool includeUnavailable;
+
+    /// Show Forge chronicle choices (metadata only).
+    Nullable!bool forgeAgentEnabled;
+
+    JSONValue toJson() const @safe
+    {
+        auto obj = JSONValue(string[string].init);
+        if (!includeUnavailable.isNull) obj["includeUnavailable"] = includeUnavailable.get;
+        if (!forgeAgentEnabled.isNull) obj["forgeAgentEnabled"] = forgeAgentEnabled.get;
+        return obj;
+    }
+}
+
+/// Input hint of a runtime slash command.
+struct SlashCommandInput
+{
+    string hint;
+
+    /// Literal choices (`[{name, description}]`), JSON null when absent.
+    JSONValue choices;
+
+    Nullable!bool required;
+    Nullable!string completion;
+    Nullable!bool preserveMultilineInput;
+
+    static SlashCommandInput fromJson(JSONValue v) @safe
+    {
+        SlashCommandInput input;
+        input.hint = jsonStr(v, "hint");
+        input.choices = jsonMember(v, "choices");
+        input.required = jsonOptBool(v, "required");
+        input.completion = jsonOptStr(v, "completion");
+        input.preserveMultilineInput = jsonOptBool(v, "preserveMultilineInput");
+        return input;
+    }
+}
+
+/// One entry of the runtime command catalog (`commands.list`).
+struct SlashCommandInfo
+{
+    /// Canonical command name without a leading slash.
+    string name;
+    string description;
+
+    /// "builtin" (runtime), "skill" (skill-backed), or "client" (client-owned).
+    string kind;
+
+    /// Whether the command may run while an agent turn is active.
+    bool allowDuringAgentExecution;
+
+    Nullable!string displayName;
+    Nullable!string source;
+    string[] aliases;
+    Nullable!SlashCommandInput input;
+    Nullable!bool stopsQueueProcessing;
+    Nullable!bool availableAtSessionStart;
+    Nullable!string cliArgsJson;
+    Nullable!string skillName;
+    Nullable!string pluginName;
+    Nullable!bool experimental;
+    Nullable!bool schedulable;
+
+    static SlashCommandInfo fromJson(JSONValue v) @safe
+    {
+        SlashCommandInfo c;
+        c.name = jsonStr(v, "name");
+        c.description = jsonStr(v, "description");
+        c.kind = jsonStr(v, "kind");
+        auto allow = jsonOptBool(v, "allowDuringAgentExecution");
+        c.allowDuringAgentExecution = !allow.isNull && allow.get;
+        c.displayName = jsonOptStr(v, "displayName");
+        c.source = jsonOptStr(v, "source");
+        c.aliases = jsonStrList(v, "aliases");
+        auto input = jsonMember(v, "input");
+        if (input.type == JSONType.object)
+            c.input = SlashCommandInput.fromJson(input);
+        c.stopsQueueProcessing = jsonOptBool(v, "stopsQueueProcessing");
+        c.availableAtSessionStart = jsonOptBool(v, "availableAtSessionStart");
+        c.cliArgsJson = jsonOptStr(v, "cliArgsJson");
+        c.skillName = jsonOptStr(v, "skillName");
+        c.pluginName = jsonOptStr(v, "pluginName");
+        c.experimental = jsonOptBool(v, "experimental");
+        c.schedulable = jsonOptBool(v, "schedulable");
+        return c;
+    }
+}
+
+/// Result of `CopilotClient.listCommands` (`commands.list`).
+struct CommandList
+{
+    SlashCommandInfo[] commands;
+
+    static CommandList fromJson(JSONValue v) @trusted
+    {
+        CommandList list;
+        if (v.type != JSONType.object) return list;
+        auto p = "commands" in v;
+        if (p !is null && (*p).type == JSONType.array)
+            foreach (item; (*p).array)
+                if (item.type == JSONType.object)
+                    list.commands ~= SlashCommandInfo.fromJson(item);
+        return list;
     }
 }

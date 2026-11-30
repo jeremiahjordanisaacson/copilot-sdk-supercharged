@@ -9,7 +9,8 @@ import x.json2
 const session_root_keys = ['sessionId', 'model', 'name', 'clientName', 'workingDirectory',
 	'configDirectory', 'enableConfigDiscovery', 'systemMessage', 'diagnostics',
 	'lifecycleDiagnostics', 'cloud', 'traceparent', 'tracestate', 'suppressResumeEvent',
-	'continuePendingWork', 'allowTranscriptRecovery', 'requestedEnvironmentVariables']
+	'continuePendingWork', 'allowTranscriptRecovery', 'requestedEnvironmentVariables',
+	'extensionSources', 'extensionPaths']
 
 // session_group_names lists the protocol 4 option groups.
 const session_group_names = ['inference', 'tools', 'permissions', 'interaction', 'events',
