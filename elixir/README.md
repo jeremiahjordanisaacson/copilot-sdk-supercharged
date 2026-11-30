@@ -5,7 +5,7 @@ Elixir SDK for the [GitHub Copilot CLI](https://github.com/jeremiahjordanisaacso
 ## Requirements
 
 - Elixir 1.15+
-- The `copilot` CLI installed and on your PATH (or specify the path via `:cli_path`)
+- The `copilot` CLI installed and on your PATH (or specify the path via `:cli_path`, or set the `COPILOT_CLI_PATH` environment variable; an explicit `:cli_path` wins)
 - Authenticated via `copilot auth login`
 
 ## Installation
@@ -55,6 +55,91 @@ IO.puts("Response: #{response["data"]["content"]}")
 Session.destroy(session)
 Client.stop(client)
 ```
+
+## What's New in v3.2.0
+
+**Fix: custom tools and permission prompts now work with Copilot CLI 1.0.113 and newer.** SDK protocol 4 runtimes never send the `tool.call` and `permission.request` JSON-RPC requests that earlier releases of this SDK waited for. They broadcast the `external_tool.requested` and `permission.requested` session events instead, so custom tools never ran: with an `on_permission_request` handler the turn hung, and without one the tool was denied. `Copilot.Session` now answers these events:
+
+* **Custom tools** (`external_tool.requested`): the tool's handler runs in its own process, and its result is sent with `session.tools.handlePendingToolCall` (a raised error is sent as the call's `error`). Tool definitions declare `hasHandler`. A request for a tool this client does not run (or with `hasHandler: false`) is left to the client that owns it, and a call that the runtime settles first (`external_tool.completed`) is not answered.
+* **Permissions** (`permission.requested`): `on_permission_request` runs in its own process and its decision is sent with `session.permissions.handlePendingPermissionRequest`. Requests already resolved by a permission hook are skipped, and a handler that raises answers `user-not-available`. Legacy result kinds are mapped to protocol 4 kinds (see [Permissions](#permissions)).
+* **Elicitation, commands and MCP OAuth**: `elicitation.requested` runs `on_elicitation_request` and answers with `session.ui.handlePendingElicitation`; `command.execute` runs the matching `commands` handler and answers with `session.commands.handlePendingCommand` (`"Unknown command: <name>"` for an unregistered name); `mcp.oauth_required` runs `on_mcp_auth_request` and answers with `session.mcp.oauth.handlePendingRequest`. `commands` and `on_elicitation_request` are now announced in the session payload, and a session created with `on_mcp_auth_request` registers interest in `mcp.oauth_required`.
+* **Exit plan mode**: the new `on_exit_plan_mode_request` session option (`fn %ExitPlanModeRequest{}, %{session_id: id} -> %ExitPlanModeResponse{} end`, or a boolean) sends `interaction.requestExitPlanMode` and answers `exitPlanMode.request` with the result itself. Before, that path referenced modules that did not exist and always approved.
+* **CLI path**: without a `cli_path` option the client starts the CLI named by the `COPILOT_CLI_PATH` environment variable, then `copilot` on PATH.
+
+Every handler runs in its own process, so a handler may call its session (for example `Session.send/2`) and a slow handler never blocks event delivery.
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+**Tool progress (experimental).** A tool handler can report progress while it runs with `Copilot.Types.ToolInvocation.report_progress/2`. The SDK sends `session.tools.reportProgress` (`sessionId`, the call's `requestId`, `message`), and the runtime emits a `tool.execution_progress` session event with the call's `toolCallId` and the message as `progressMessage`. Reporting is best-effort: errors are ignored (Copilot CLI 1.0.113 does not have the method yet and answers method-not-found), it never fails the tool call, and it does nothing once the handler has returned or raised, or after the session or client stopped.
+
+```elixir
+alias Copilot.Types.ToolInvocation
+
+tool =
+  Copilot.DefineTool.define("encrypt_string",
+    description: "Encrypts a string",
+    parameters: %{
+      "type" => "object",
+      "properties" => %{"input" => %{"type" => "string", "description" => "String to encrypt"}},
+      "required" => ["input"]
+    },
+    handler: fn %{"input" => input}, invocation ->
+      ToolInvocation.report_progress(invocation, "encrypting")
+      String.upcase(input)
+    end
+  )
+
+Session.on(session, "tool.execution_progress", fn event ->
+  IO.puts("#{event["data"]["toolCallId"]}: #{event["data"]["progressMessage"]}")
+end)
+```
+
+The invocation also carries `request_id` (the `external_tool.requested` request ID) and the call's W3C trace context (`traceparent`, `tracestate`) when the runtime sends them.
+
+**MCP tool deferral.** `%MCPLocalServerConfig{}` and `%MCPRemoteServerConfig{}` take `defer_tools` (`"auto"` or `"never"`, see `Copilot.Types.ToolDefer`), sent as `deferTools` only when set. `"never"` keeps the server's tools in the model's initial tool list even when tool search is enabled, `"auto"` lets the runtime defer them behind tool search, and leaving it unset uses the runtime default. The structs are serialized for `mcp_servers` (a plain map can set `"deferTools"` directly).
+
+```elixir
+alias Copilot.Types.{MCPLocalServerConfig, MCPRemoteServerConfig}
+
+config = %SessionConfig{
+  mcp_servers: %{
+    "files" => %MCPLocalServerConfig{command: "node", args: ["files-server.js"], tools: ["*"], defer_tools: "never"},
+    "docs" => %MCPRemoteServerConfig{type: "http", url: "https://mcp.example.com", tools: ["*"], defer_tools: "auto"}
+  }
+}
+```
+
+**Extension discovery sources and host extension paths.** `SessionConfig` and `ResumeSessionConfig` take `extension_sources` (`%ExtensionSources{user: bool, project: bool, plugins: bool}`, sent as the root-level `extensionSources` with only the fields you set) and `extension_paths` (a list of standalone `extension.mjs` / `extension.cjs` / `extension.js` modules the host trusts, sent as `extensionPaths` whenever you set it, including `[]`, which removes previously supplied paths on resume). `plugins: false`, for example, excludes plugin extension processes. Neither option enables extensions or grants trust, relative paths resolve against the session working directory, warm resumes cannot change the source overrides, and both require a runtime that supports them.
+
+```elixir
+config = %SessionConfig{
+  extension_sources: %Copilot.Types.ExtensionSources{plugins: false},
+  extension_paths: ["tools/extension.mjs"]
+}
+```
+
+**Host policy pre-check (experimental).** `host_policy_pre_check: %HostPolicyPreCheckOptions{policy_revision: n, on_request: fun}` on create or resume lets the host approve permission requests before the normal flow. It is never sent in the session payload: after the session is created or resumed, the SDK calls `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck: true`, `session.permissions.configure` with `hostPolicyPreCheck: %{enabled: true, policyRevision: n}`; errors from these calls fail the create or resume. The runtime then sends `hostPolicy.preCheck` requests; `on_request` receives a `%HostPolicyPreCheckRequest{}` and returns `%HostPolicyPreCheckResult{decision: "approve" | "defer", policy_revision: n}`. `"approve"` lets the request proceed and `"defer"` hands it to the normal Assisted Permissions flow. The callback must decide without prompting or side effects. Supply the option again on resume; unsupported and remote runtimes ignore it. `Session.get_permission_capabilities/1` and `Session.configure_permissions/2` wrap the two RPCs.
+
+```elixir
+alias Copilot.Types.{HostPolicyPreCheckOptions, HostPolicyPreCheckRequest, HostPolicyPreCheckResult}
+
+config = %SessionConfig{
+  on_permission_request: fn _request, _ctx -> %Copilot.Types.PermissionRequestResult{kind: :reject} end,
+  host_policy_pre_check: %HostPolicyPreCheckOptions{
+    policy_revision: 3,
+    on_request: fn %HostPolicyPreCheckRequest{permission_request: request, policy_revision: revision} ->
+      decision = if request["kind"] == "read", do: "approve", else: "defer"
+      %HostPolicyPreCheckResult{decision: decision, policy_revision: revision}
+    end
+  }
+}
+```
+
+**Runtime command catalog (experimental).** `Client.list_commands(client, include_unavailable: true)` sends the server-scoped `commands.list` (`includeUnavailable` and `forgeAgentEnabled` only when set) and returns `{:ok, %{"commands" => commands}}`, each with `"name"`, `"description"`, `"kind"` and `"allowDuringAgentExecution"`, plus optional fields such as `"aliases"` and `"input"`.
+
+**Context board consolidation prompt (experimental).** `Client.get_context_board_consolidation_prompt(client)` returns `{:ok, %{"prompt" => prompt}}`, the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+
+**Event `occurredAt`.** Session events keep their whole envelope. `Copilot.Types.SessionEvent.occurred_at(event)` returns `occurredAt`, when the event originally happened, or `nil`. For a copy recorded later (for example a sub-agent's event forwarded to its parent), `"timestamp"` is when the copy was recorded and `occurredAt` when the event happened.
 
 ## What's New in v3.1.0
 
@@ -305,7 +390,7 @@ end
 
 * The runtime-supervised AHP host (`startAhpHost` and the `ahp.*` / `host.*` RPC families) is not available. It is an experimental upstream surface that depends on the runtime's in-process hosting library.
 * In-process native runtime hosting is not the default connection: this SDK keeps spawning the CLI over stdio. The existing `in_process` option is unchanged.
-* Session callbacks (`tool.call`, `hooks.invoke`, shell authentication, memory store) look up the session through the client process. A callback that the runtime raises while `create_session/2` or `resume_session/3` is still in flight (for example a `sessionStart` hook) waits for that call to return, and is answered with no output if it cannot be routed within 5 seconds.
+* Server-to-client requests (`userInput.request`, `hooks.invoke`, `exitPlanMode.request`, shell authentication, memory store) look up the session through the client process. A request that the runtime raises while `create_session/2` or `resume_session/3` is still in flight (for example a `sessionStart` hook) waits for that call to return, and is answered with no output if it cannot be routed within 5 seconds. Session events (tool calls, permissions, elicitation, commands) raised meanwhile are delivered once the session is registered, and `hostPolicy.preCheck` is routed without the client process.
 * Option keys this SDK sent before v3.0.0 that have no protocol 4 equivalent (`rewindEnabled`, `otlpProtocol`, `contentExclusion`, `mcpAuthHandler`) are kept unchanged at the top level of the payload for forward compatibility.
 
 ## Architecture
@@ -315,7 +400,7 @@ The SDK consists of the following modules:
 | Module | Description |
 |---|---|
 | `Copilot.Client` | Main client GenServer. Spawns the CLI process, manages the JSON-RPC connection, and provides session lifecycle operations (create, resume, delete, list). |
-| `Copilot.Session` | Session GenServer. Sends messages, subscribes to events, handles tool calls, permissions, user input, and hooks. |
+| `Copilot.Session` | Session GenServer. Sends messages, subscribes to events, and answers the requests the runtime broadcasts as session events (custom tool calls, permissions, elicitation, commands, MCP OAuth), each handler in its own process. |
 | `Copilot.JsonRpcClient` | Low-level JSON-RPC 2.0 client. It opens and owns the CLI port (stdio) and frames messages with Content-Length headers (see [Connection](#connection)). |
 | `Copilot.Types` | All type definitions as Elixir structs with typespecs. |
 | `Copilot.DefineTool` | Helper for defining tools to expose to the CLI. |
@@ -346,12 +431,14 @@ tool = Copilot.DefineTool.define("get_weather",
 The handler function receives two arguments:
 
 1. The parsed arguments (a map matching your JSON schema)
-2. A `Copilot.Types.ToolInvocation` struct with session context
+2. A `Copilot.Types.ToolInvocation` struct with session context (`session_id`, `tool_call_id`, `tool_name`, `arguments`, `request_id`, and the trace context); pass it to `ToolInvocation.report_progress/2` to report progress
 
 It can return:
 - A plain string (wrapped as a success result)
 - A `Copilot.Types.ToolResult` struct (for full control)
 - Any other term (JSON-encoded as a success result)
+
+The runtime asks for a tool call with the `external_tool.requested` session event; the handler runs in its own process, and the SDK answers with `session.tools.handlePendingToolCall`. A handler that raises answers the call with its error message.
 
 ## Image Generation
 
@@ -397,18 +484,33 @@ Session.off(session, ref)
 
 ## Permissions
 
-Handle permission requests from the server:
+Handle permission requests from the server. The runtime sends them as `permission.requested` session events (only when a handler is registered, which sends `permissions.request: true`); the handler runs in its own process and its decision is sent with `session.permissions.handlePendingPermissionRequest`:
 
 ```elixir
 alias Copilot.Types.{PermissionRequest, PermissionRequestResult}
 
 config = %SessionConfig{
-  on_permission_request: fn %PermissionRequest{kind: kind}, _ctx ->
-    IO.puts("Permission requested: #{kind}")
-    %PermissionRequestResult{kind: :approved}
+  on_permission_request: fn %PermissionRequest{kind: kind}, ctx ->
+    IO.puts("Permission requested: #{kind} (request #{ctx.request_id})")
+    %PermissionRequestResult{kind: :approve_once}
   end
 }
 ```
+
+The second argument has `session_id` and `request_id`, plus `prompt_request`, `agent_mode`, `permission_mode`, `owner_session_id`, `assisted_approval_assessment` and `program_tool_call_id` when the runtime sends them. `PermissionRequestResult` kinds:
+
+| Kind | Sent as | Notes |
+|---|---|---|
+| `:approve_once` | `approve-once` | |
+| `:approve_for_session` | `approve-for-session` | optional `approval` |
+| `:approve_for_location` | `approve-for-location` | `approval` and `location_key` |
+| `:reject` | `reject` | optional `feedback` (shown to the agent) |
+| `:user_not_available` | `user-not-available` | |
+| `:no_result` | nothing | leaves the request to another client |
+| `:approved` (legacy) | `approve-once` | alias kept for existing code |
+| `:denied_interactively_by_user`, `:denied_by_rules`, `:denied_no_approval_rule_and_could_not_request_from_user` (legacy) | `reject` | aliases kept for existing code |
+
+`decision_context` is sent next to the result. A handler that raises answers `user-not-available`, and a request already resolved by a permission hook never reaches the handler.
 
 ## User Input (ask_user)
 
@@ -623,7 +725,7 @@ BYOK bearer-token provider and in-process transport (client options):
 * If the CLI exits, pending requests return `{:error, %{code: -1, message: "CLI process exited"}}` and the client state becomes `:disconnected`. With `auto_start: true` (the default) the next `Copilot.Client` call starts a new CLI; otherwise client requests return `{:error, %{code: -1, message: "JSON-RPC client is not running"}}` until `Client.start/1` is called again. Sessions of the CLI that exited are not resumed, and their requests return that same error.
 * `Copilot.JsonRpcClient.request/4` returns `{:error, :timeout}` when no response arrives within its timeout.
 
-`test/copilot/cli_e2e_test.exs` runs this connection against the real CLI and the shared replaying proxy in CI.
+`test/copilot/cli_e2e_test.exs` runs this connection against the real CLI and the shared replaying proxy in CI, and `conformance/` holds the protocol conformance client that exercises custom tools, permissions, tool progress and ask_user against the real CLI (see `conformance/README.md`).
 
 ## Protocol Version
 

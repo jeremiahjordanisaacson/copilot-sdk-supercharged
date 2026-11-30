@@ -353,7 +353,9 @@ response_key(Id)                     -> Id.
 %% Handlers run in their own process, so a slow handler (a prompt waiting for
 %% a person) never blocks reading; the encoded response is written by this
 %% process. A result that is not valid JSON is answered with an error, so the
-%% CLI never waits for a response that cannot be sent.
+%% CLI never waits for a response that cannot be sent. A handler that fails
+%% with `{jsonrpc_error, Code, Message}` is answered with that error code and
+%% message; any other failure is answered with -32603.
 handle_server_request(Id, Method, Params, #state{request_handlers = Handlers} = State) ->
     case maps:get(Method, Handlers, undefined) of
         undefined ->
@@ -367,6 +369,8 @@ handle_server_request(Id, Method, Params, #state{request_handlers = Handlers} = 
                     Result ->
                         #{<<"jsonrpc">> => ?JSONRPC_VERSION, <<"id">> => Id, <<"result">> => Result}
                 catch
+                    _:{jsonrpc_error, Code, Message} when is_integer(Code), is_binary(Message) ->
+                        error_response(Id, Code, Message);
                     _:Reason ->
                         error_response(Id, -32603, format_reason(Reason))
                 end,

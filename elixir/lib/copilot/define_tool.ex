@@ -65,7 +65,9 @@ defmodule Copilot.DefineTool do
     * `:description` - Description shown to the LLM (required).
     * `:parameters` - JSON schema map for tool parameters (optional).
     * `:idempotent` - `true` marks the tool as safe to retry (optional).
-    * `:handler` - A 2-arity function `(args, invocation) -> result`.
+    * `:handler` - A 2-arity function `(args, invocation) -> result`, where
+      `invocation` is a `Copilot.Types.ToolInvocation` (pass it to
+      `Copilot.Types.ToolInvocation.report_progress/2` to report progress).
       The result can be:
       - A string (wrapped as success)
       - A `Copilot.Types.ToolResult` struct

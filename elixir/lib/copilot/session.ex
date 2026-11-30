@@ -11,6 +11,18 @@ defmodule Copilot.Session do
   Use `on/2` (all events) or `on/3` (typed events) to subscribe. The returned
   reference can be passed to `off/2` to unsubscribe.
 
+  ## Tool calls, permissions, elicitation and commands
+
+  The runtime broadcasts these requests as session events
+  (`external_tool.requested`, `permission.requested`, `elicitation.requested`,
+  `command.execute`, `mcp.oauth_required`). The session runs the matching
+  handler in its own process and answers with the session RPC
+  (`session.tools.handlePendingToolCall`,
+  `session.permissions.handlePendingPermissionRequest`,
+  `session.ui.handlePendingElicitation`, `session.commands.handlePendingCommand`,
+  `session.mcp.oauth.handlePendingRequest`). Requests for tools this client does
+  not own are left to the client that owns them.
+
   ## Example
 
       {:ok, session} = Copilot.Client.create_session(client)
@@ -35,8 +47,9 @@ defmodule Copilot.Session do
     UserInputRequest,
     UserInputResponse,
     SessionHooks,
-    ExitPlanModeRequest,
-    ExitPlanModeResponse
+    CommandContext,
+    ElicitationContext,
+    ElicitationResult
   }
 
   # ---------------------------------------------------------------------------
@@ -61,7 +74,12 @@ defmodule Copilot.Session do
             shell_authentication_handler: fun() | nil,
             memory_store: fun() | nil,
             github_token_registration: String.t() | nil,
-            token_providers: :ets.tid() | nil
+            token_providers: :ets.tid() | nil,
+            pending_tools: %{String.t() => pid()},
+            command_handlers: %{String.t() => fun()},
+            elicitation_handler: fun() | nil,
+            mcp_auth_handler: fun() | nil,
+            host_policy_handlers: :ets.tid() | nil
           }
     defstruct session_id: "",
               rpc: nil,
@@ -78,7 +96,14 @@ defmodule Copilot.Session do
               shell_authentication_handler: nil,
               memory_store: nil,
               github_token_registration: nil,
-              token_providers: nil
+              token_providers: nil,
+              # external_tool.requested requests being answered: requestId => worker
+              pending_tools: %{},
+              command_handlers: %{},
+              elicitation_handler: nil,
+              mcp_auth_handler: nil,
+              # The client's host policy pre-check registry (cleared on destroy)
+              host_policy_handlers: nil
   end
 
   # ---------------------------------------------------------------------------
@@ -224,6 +249,32 @@ defmodule Copilot.Session do
     GenServer.call(session, {:set_permission_mode, mode}, 30_000)
   end
 
+  @doc """
+  Read the session's permission capabilities
+  (`session.permissions.getCapabilities`): `assisted_approval`,
+  `bypass_permissions`, and `host_policy_pre_check` (`nil` when the runtime
+  does not report it).
+  """
+  @spec get_permission_capabilities(GenServer.server()) ::
+          {:ok, Types.PermissionsCapabilities.t()} | {:error, any()}
+  def get_permission_capabilities(session) do
+    GenServer.call(session, :get_permission_capabilities, 30_000)
+  end
+
+  @doc """
+  Configure the session's permission behavior (`session.permissions.configure`).
+  `params` is the wire-shaped `PermissionsConfigureParams` map; every member is
+  optional and only the given members change, for example
+  `%{"hostPolicyPreCheck" => %{"enabled" => true, "policyRevision" => 3}}`,
+  `"approveAllToolPermissionRequests"`, `"approveAllReadPermissionRequests"`,
+  `"assistedApprovalInstructions"` or `"hostPolicyPermissionHandler"`.
+  Returns `{:ok, %{"success" => boolean}}`.
+  """
+  @spec configure_permissions(GenServer.server(), map()) :: {:ok, map()} | {:error, any()}
+  def configure_permissions(session, params) when is_map(params) do
+    GenServer.call(session, {:configure_permissions, params}, 30_000)
+  end
+
   @doc false
   @spec shell_authentication_handler(GenServer.server()) :: fun() | nil
   def shell_authentication_handler(session) do
@@ -247,20 +298,6 @@ defmodule Copilot.Session do
   end
 
   @doc false
-  @spec handle_tool_call(GenServer.server(), String.t(), any(), ToolInvocation.t()) ::
-          {:ok, map()} | {:error, String.t()}
-  def handle_tool_call(session, tool_name, arguments, invocation) do
-    GenServer.call(session, {:handle_tool_call, tool_name, arguments, invocation}, 120_000)
-  end
-
-  @doc false
-  @spec handle_permission_request(GenServer.server(), map()) ::
-          {:ok, map()} | {:error, String.t()}
-  def handle_permission_request(session, request) do
-    GenServer.call(session, {:handle_permission_request, request}, 60_000)
-  end
-
-  @doc false
   @spec handle_user_input_request(GenServer.server(), UserInputRequest.t()) ::
           {:ok, map()} | {:error, String.t()}
   def handle_user_input_request(session, request) do
@@ -274,16 +311,21 @@ defmodule Copilot.Session do
     GenServer.call(session, {:handle_hooks_invoke, hook_type, input}, 30_000)
   end
 
-  @doc "Register a handler for exit plan mode requests."
+  @doc """
+  Register a handler for exit plan mode requests (`exitPlanMode.request`),
+  replacing the `on_exit_plan_mode_request` session option. The runtime only
+  sends these requests to sessions created or resumed with
+  `on_exit_plan_mode_request` set (`interaction.requestExitPlanMode`).
+  """
   @spec register_exit_plan_mode_handler(GenServer.server(), fun()) :: :ok
   def register_exit_plan_mode_handler(session, handler) do
     GenServer.call(session, {:register_exit_plan_mode_handler, handler})
   end
 
   @doc false
-  @spec handle_exit_plan_mode(GenServer.server(), map()) :: {:ok, map()} | {:error, String.t()}
-  def handle_exit_plan_mode(session, request) do
-    GenServer.call(session, {:handle_exit_plan_mode, request}, 30_000)
+  @spec exit_plan_mode_handler(GenServer.server()) :: fun() | nil
+  def exit_plan_mode_handler(session) do
+    GenServer.call(session, :exit_plan_mode_handler)
   end
 
   # ---------------------------------------------------------------------------
@@ -304,11 +346,23 @@ defmodule Copilot.Session do
     tool_handlers =
       if tools do
         tools
+        |> Enum.filter(fn %Tool{handler: handler} -> is_function(handler) end)
         |> Enum.map(fn %Tool{name: name, handler: handler} -> {name, handler} end)
         |> Map.new()
       else
         %{}
       end
+
+    command_handlers =
+      (Keyword.get(opts, :commands) || [])
+      |> Enum.flat_map(fn
+        %{name: name, handler: handler} when is_binary(name) and is_function(handler) ->
+          [{name, handler}]
+
+        _ ->
+          []
+      end)
+      |> Map.new()
 
     {:ok,
      %State{
@@ -318,12 +372,17 @@ defmodule Copilot.Session do
        tool_handlers: tool_handlers,
        permission_handler: on_permission_request,
        user_input_handler: on_user_input_request,
+       exit_plan_mode_handler: Keyword.get(opts, :on_exit_plan_mode_request),
        hooks: hooks,
        trace_context_provider: trace_context_provider,
        shell_authentication_handler: Keyword.get(opts, :on_shell_authentication_request),
        memory_store: Keyword.get(opts, :store_memory),
        github_token_registration: Keyword.get(opts, :github_token_registration),
-       token_providers: Keyword.get(opts, :token_providers)
+       token_providers: Keyword.get(opts, :token_providers),
+       command_handlers: command_handlers,
+       elicitation_handler: Keyword.get(opts, :on_elicitation_request),
+       mcp_auth_handler: Keyword.get(opts, :on_mcp_auth_request),
+       host_policy_handlers: Keyword.get(opts, :host_policy_handlers)
      }}
   end
 
@@ -473,58 +532,41 @@ defmodule Copilot.Session do
     {:reply, state.memory_store, state}
   end
 
-  # ---------------------------------------------------------------------------
-  # Tool call handling
-  # ---------------------------------------------------------------------------
+  def handle_call(:get_permission_capabilities, _from, state) do
+    params = %{"sessionId" => state.session_id}
 
-  def handle_call({:handle_tool_call, tool_name, arguments, invocation}, _from, state) do
-    case Map.get(state.tool_handlers, tool_name) do
-      nil ->
-        result = %{
-          "textResultForLlm" => "Tool '#{tool_name}' is not supported by this client instance.",
-          "resultType" => "failure",
-          "error" => "tool '#{tool_name}' not supported",
-          "toolTelemetry" => %{}
-        }
+    case JsonRpcClient.request(state.rpc, "session.permissions.getCapabilities", params, 30_000) do
+      {:ok, result} when is_map(result) ->
+        {:reply, {:ok, Types.PermissionsCapabilities.from_map(result)}, state}
 
-        {:reply, {:ok, result}, state}
+      {:ok, other} ->
+        {:reply, {:error, {:unexpected_result, other}}, state}
 
-      handler ->
-        try do
-          raw_result = handler.(arguments, invocation)
-          result = normalize_tool_result(raw_result)
-          {:reply, {:ok, result}, state}
-        rescue
-          e ->
-            {:reply, {:error, Exception.message(e)}, state}
-        end
+      {:error, _} = err ->
+        {:reply, err, state}
     end
   end
 
+  def handle_call({:configure_permissions, params}, _from, state) do
+    params = Map.put(params, "sessionId", state.session_id)
+    {:reply, JsonRpcClient.request(state.rpc, "session.permissions.configure", params, 30_000), state}
+  end
+
   # ---------------------------------------------------------------------------
-  # Permission request handling
+  # External tool calls (external_tool.requested)
   # ---------------------------------------------------------------------------
 
-  def handle_call({:handle_permission_request, request_map}, _from, state) do
-    case state.permission_handler do
-      nil ->
-        {:reply,
-         {:ok, %{"kind" => "denied-no-approval-rule-and-could-not-request-from-user"}},
-         state}
+  # A worker that finished its handler claims the request before answering it.
+  # A request that external_tool.completed already settled (another client
+  # answered, or the call was cancelled) is no longer pending, so its answer is
+  # dropped; once claimed, a later external_tool.completed changes nothing.
+  def handle_call({:claim_tool_request, request_id, worker}, _from, state) do
+    case Map.get(state.pending_tools, request_id) do
+      ^worker ->
+        {:reply, true, %{state | pending_tools: Map.delete(state.pending_tools, request_id)}}
 
-      handler ->
-        try do
-          perm_req = PermissionRequest.from_map(request_map)
-          result = handler.(perm_req, %{session_id: state.session_id})
-          {:reply, {:ok, PermissionRequestResult.to_map(result)}, state}
-        rescue
-          e ->
-            Logger.warning("Permission handler error: #{inspect(e)}")
-
-            {:reply,
-             {:ok, %{"kind" => "denied-no-approval-rule-and-could-not-request-from-user"}},
-             state}
-        end
+      _ ->
+        {:reply, false, state}
     end
   end
 
@@ -576,29 +618,15 @@ defmodule Copilot.Session do
   end
 
   # ---------------------------------------------------------------------------
-  # Exit plan mode handling
+  # Exit plan mode handling (the handler runs in the request's process)
   # ---------------------------------------------------------------------------
 
   def handle_call({:register_exit_plan_mode_handler, handler}, _from, state) do
     {:reply, :ok, %{state | exit_plan_mode_handler: handler}}
   end
 
-  def handle_call({:handle_exit_plan_mode, request_map}, _from, state) do
-    case state.exit_plan_mode_handler do
-      nil ->
-        {:reply, {:ok, %{"approved" => true}}, state}
-
-      handler ->
-        try do
-          req = ExitPlanModeRequest.from_map(request_map)
-          result = handler.(req)
-          {:reply, {:ok, ExitPlanModeResponse.to_map(result)}, state}
-        rescue
-          e ->
-            Logger.warning("ExitPlanMode handler error: #{inspect(e)}")
-            {:reply, {:ok, %{"approved" => true}}, state}
-        end
-    end
+  def handle_call(:exit_plan_mode_handler, _from, state) do
+    {:reply, state.exit_plan_mode_handler, state}
   end
 
   # ---------------------------------------------------------------------------
@@ -607,6 +635,9 @@ defmodule Copilot.Session do
 
   @impl true
   def handle_cast({:dispatch_event, event}, state) do
+    # Requests that arrive as broadcast events (tool calls, permissions,
+    # elicitation, commands, MCP OAuth) start their handler in a worker.
+    state = handle_broadcast_event(event, state)
     event_type = event["type"]
 
     # Dispatch to typed handlers
@@ -735,7 +766,7 @@ defmodule Copilot.Session do
   end
 
   # Cancels waiter timers, drops handlers, and removes this session's GitHub
-  # token provider registration.
+  # token provider and host policy pre-check registrations.
   defp release_resources(state) do
     for waiter <- state.waiters do
       if waiter.timer_ref, do: Process.cancel_timer(waiter.timer_ref)
@@ -750,6 +781,18 @@ defmodule Copilot.Session do
       end
     end
 
+    case state.host_policy_handlers do
+      {table, token} ->
+        try do
+          :ets.match_delete(table, {state.session_id, :_, token})
+        rescue
+          ArgumentError -> :ok
+        end
+
+      _ ->
+        :ok
+    end
+
     %{
       state
       | event_handlers: [],
@@ -757,9 +800,395 @@ defmodule Copilot.Session do
         tool_handlers: %{},
         waiters: [],
         shell_authentication_handler: nil,
-        memory_store: nil
+        memory_store: nil,
+        pending_tools: %{},
+        permission_handler: nil,
+        command_handlers: %{},
+        elicitation_handler: nil,
+        mcp_auth_handler: nil,
+        exit_plan_mode_handler: nil,
+        host_policy_handlers: nil
     }
   end
+
+  # ---------------------------------------------------------------------------
+  # Broadcast request events (SDK protocol 4)
+  #
+  # The runtime never sends tool calls, permission prompts, elicitations,
+  # commands or MCP OAuth requests as JSON-RPC requests: it broadcasts a
+  # session event to every attached client, and the client that owns the
+  # handler answers it with a session RPC. Each handler runs in its own process,
+  # so a slow handler never blocks this session, and a handler may call this
+  # session. A `success: false` answer (another client answered first, or the
+  # request is gone) is not an error.
+  # ---------------------------------------------------------------------------
+
+  defp handle_broadcast_event(%{"type" => "external_tool.requested", "data" => data}, state)
+       when is_map(data) do
+    request_id = data["requestId"]
+    handler = Map.get(state.tool_handlers, data["toolName"])
+
+    cond do
+      # Another client owns the tool, or no handler runs it here.
+      data["hasHandler"] == false or not is_function(handler) or not is_binary(request_id) ->
+        state
+
+      Map.has_key?(state.pending_tools, request_id) ->
+        state
+
+      true ->
+        worker = start_tool_call(state, handler, data)
+        %{state | pending_tools: Map.put(state.pending_tools, request_id, worker)}
+    end
+  end
+
+  defp handle_broadcast_event(%{"type" => "external_tool.completed", "data" => data}, state)
+       when is_map(data) do
+    # The request was settled elsewhere before this client answered it: stop
+    # tracking it, so the handler's result is never sent.
+    %{state | pending_tools: Map.delete(state.pending_tools, data["requestId"])}
+  end
+
+  defp handle_broadcast_event(%{"type" => "permission.requested", "data" => data}, state)
+       when is_map(data) do
+    if data["resolvedByHook"] != true and is_function(state.permission_handler) and
+         is_binary(data["requestId"]) do
+      start_worker(fn -> answer_permission(state, data) end)
+    end
+
+    state
+  end
+
+  defp handle_broadcast_event(%{"type" => "elicitation.requested", "data" => data}, state)
+       when is_map(data) do
+    if is_function(state.elicitation_handler) and is_binary(data["requestId"]) do
+      start_worker(fn -> answer_elicitation(state, data) end)
+    end
+
+    state
+  end
+
+  defp handle_broadcast_event(%{"type" => "command.execute", "data" => data}, state)
+       when is_map(data) do
+    if is_binary(data["requestId"]) do
+      start_worker(fn -> answer_command(state, data) end)
+    end
+
+    state
+  end
+
+  defp handle_broadcast_event(%{"type" => "mcp.oauth_required", "data" => data}, state)
+       when is_map(data) do
+    if is_function(state.mcp_auth_handler) and is_binary(data["requestId"]) do
+      start_worker(fn -> answer_mcp_auth(state, data) end)
+    end
+
+    state
+  end
+
+  defp handle_broadcast_event(_event, state), do: state
+
+  defp start_worker(fun) do
+    {:ok, pid} = Task.start(fun)
+    pid
+  end
+
+  defp start_tool_call(state, handler, data) do
+    session = self()
+    %State{rpc: rpc, session_id: session_id} = state
+    request_id = data["requestId"]
+    # Set once the handler returns or raises, which disables its reporter.
+    finished = :atomics.new(1, [])
+
+    invocation = %ToolInvocation{
+      session_id: session_id,
+      tool_call_id: data["toolCallId"],
+      tool_name: data["toolName"],
+      arguments: data["arguments"],
+      request_id: request_id,
+      traceparent: data["traceparent"],
+      tracestate: data["tracestate"],
+      report_progress: fn message ->
+        if :atomics.get(finished, 1) == 0 and Process.alive?(session) do
+          # Best-effort: errors, including runtimes without the method, are ignored.
+          _ =
+            JsonRpcClient.request(rpc, "session.tools.reportProgress", %{
+              "sessionId" => session_id,
+              "requestId" => request_id,
+              "message" => message
+            })
+        end
+
+        :ok
+      end
+    }
+
+    start_worker(fn ->
+      outcome =
+        try do
+          result = normalize_tool_result(handler.(data["arguments"], invocation))
+
+          case Jason.encode(result) do
+            {:ok, _json} -> {:ok, result}
+            {:error, error} -> {:error, "failed to serialize the tool result: " <> Exception.message(error)}
+          end
+        rescue
+          error -> {:error, error_message(error)}
+        catch
+          kind, reason -> {:error, Exception.format_banner(kind, reason)}
+        after
+          :atomics.put(finished, 1, 1)
+        end
+
+      if claim_tool_request(session, request_id) do
+        answer_tool_call(rpc, session_id, request_id, outcome)
+      end
+    end)
+  end
+
+  defp claim_tool_request(session, request_id) do
+    GenServer.call(session, {:claim_tool_request, request_id, self()}, 30_000)
+  catch
+    # The session stopped: the request is not answered.
+    :exit, _ -> false
+  end
+
+  # session.tools.handlePendingToolCall {sessionId, requestId, result | error}.
+  # A delivery that fails is answered once more with the error, so the runtime
+  # never waits on a call this client owns.
+  defp answer_tool_call(rpc, session_id, request_id, outcome) do
+    base = %{"sessionId" => session_id, "requestId" => request_id}
+
+    params =
+      case outcome do
+        {:ok, result} -> Map.put(base, "result", result)
+        {:error, message} -> Map.put(base, "error", message)
+      end
+
+    case JsonRpcClient.request(rpc, "session.tools.handlePendingToolCall", params) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("External tool answer delivery failed: #{inspect(reason)}")
+        retry = Map.put(base, "error", rpc_error_message(reason))
+        _ = JsonRpcClient.request(rpc, "session.tools.handlePendingToolCall", retry)
+        :ok
+    end
+  end
+
+  # session.permissions.handlePendingPermissionRequest {sessionId, requestId,
+  # result, decisionContext?}. A failing handler, or an answer the runtime
+  # rejects, is answered with user-not-available; no-result sends nothing.
+  defp answer_permission(%State{} = state, data) do
+    base = %{"sessionId" => state.session_id, "requestId" => data["requestId"]}
+
+    try do
+      request = PermissionRequest.from_map(data["permissionRequest"] || %{})
+      result = call_handler(state.permission_handler, [request, permission_invocation(state, data)])
+
+      case PermissionRequestResult.to_wire(result) do
+        :no_result ->
+          :ok
+
+        {wire_result, decision_context} ->
+          params =
+            base
+            |> Map.put("result", wire_result)
+            |> put_present("decisionContext", decision_context)
+
+          case JsonRpcClient.request(state.rpc, "session.permissions.handlePendingPermissionRequest", params) do
+            {:ok, _} -> :ok
+            {:error, _} -> permission_user_not_available(state.rpc, base)
+          end
+      end
+    rescue
+      error ->
+        Logger.warning("Permission handler failed: #{error_message(error)}")
+        permission_user_not_available(state.rpc, base)
+    catch
+      _kind, _reason -> permission_user_not_available(state.rpc, base)
+    end
+  end
+
+  defp permission_invocation(state, data) do
+    %{session_id: state.session_id, request_id: data["requestId"]}
+    |> put_present(:prompt_request, data["promptRequest"])
+    |> put_present(:agent_mode, data["agentMode"])
+    |> put_present(:permission_mode, data["permissionMode"])
+    |> put_present(:owner_session_id, data["ownerSessionId"])
+    |> put_present(:assisted_approval_assessment, data["assistedApprovalAssessment"])
+    |> put_present(:program_tool_call_id, data["programToolCallId"])
+  end
+
+  defp permission_user_not_available(rpc, base) do
+    params = Map.put(base, "result", %{"kind" => "user-not-available"})
+    _ = JsonRpcClient.request(rpc, "session.permissions.handlePendingPermissionRequest", params)
+    :ok
+  end
+
+  # session.ui.handlePendingElicitation {sessionId, requestId, result:
+  # {action, content?, _meta?}}; a failing handler answers `cancel`.
+  defp answer_elicitation(%State{} = state, data) do
+    base = %{"sessionId" => state.session_id, "requestId" => data["requestId"]}
+
+    context = %ElicitationContext{
+      session_id: state.session_id,
+      message: data["message"],
+      requested_schema: data["requestedSchema"],
+      mode: data["mode"],
+      elicitation_source: data["elicitationSource"],
+      url: data["url"],
+      request_id: data["requestId"],
+      meta: data["_meta"]
+    }
+
+    cancel = %{"action" => "cancel"}
+
+    result =
+      try do
+        case state.elicitation_handler.(context) do
+          {:error, _reason} -> cancel
+          other -> ElicitationResult.to_wire(other)
+        end
+      rescue
+        _error -> cancel
+      catch
+        _kind, _reason -> cancel
+      end
+
+    {decision_context, result} = Map.pop(result, "decisionContext")
+    params = base |> Map.put("result", result) |> put_present("decisionContext", decision_context)
+
+    case JsonRpcClient.request(state.rpc, "session.ui.handlePendingElicitation", params) do
+      {:error, _} when result != cancel ->
+        _ = JsonRpcClient.request(state.rpc, "session.ui.handlePendingElicitation", Map.put(base, "result", cancel))
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  # session.commands.handlePendingCommand {sessionId, requestId, error?}: no
+  # error on success, the failure message, or "Unknown command: <name>".
+  defp answer_command(%State{} = state, data) do
+    base = %{"sessionId" => state.session_id, "requestId" => data["requestId"]}
+    command_name = data["commandName"]
+
+    params =
+      case Map.get(state.command_handlers, command_name) do
+        nil ->
+          Map.put(base, "error", "Unknown command: #{command_name}")
+
+        handler ->
+          context = %CommandContext{
+            session_id: state.session_id,
+            command: data["command"],
+            command_name: command_name,
+            args: data["args"] || ""
+          }
+
+          try do
+            case handler.(context) do
+              {:error, reason} -> Map.put(base, "error", reason_message(reason))
+              _ -> base
+            end
+          rescue
+            error -> Map.put(base, "error", error_message(error))
+          catch
+            kind, reason -> Map.put(base, "error", Exception.format_banner(kind, reason))
+          end
+      end
+
+    _ = JsonRpcClient.request(state.rpc, "session.commands.handlePendingCommand", params)
+    :ok
+  end
+
+  # session.mcp.oauth.handlePendingRequest {sessionId, requestId, result:
+  # token | cancelled | runtimeRefresh}; a failing handler answers cancelled.
+  defp answer_mcp_auth(%State{} = state, data) do
+    base = %{"sessionId" => state.session_id, "requestId" => data["requestId"]}
+    cancelled = %{"kind" => "cancelled"}
+
+    result =
+      try do
+        state.mcp_auth_handler
+        |> call_handler([data, %{session_id: state.session_id}])
+        |> mcp_auth_result(data)
+      rescue
+        _error -> cancelled
+      catch
+        _kind, _reason -> cancelled
+      end
+
+    case JsonRpcClient.request(state.rpc, "session.mcp.oauth.handlePendingRequest", Map.put(base, "result", result)) do
+      {:error, _} when result != cancelled ->
+        _ = JsonRpcClient.request(state.rpc, "session.mcp.oauth.handlePendingRequest", Map.put(base, "result", cancelled))
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp mcp_auth_result(token, _request) when is_binary(token) and token != "",
+    do: %{"kind" => "token", "accessToken" => token}
+
+  defp mcp_auth_result(:runtime_refresh, %{"runtimeRefreshSupported" => true}),
+    do: %{"kind" => "runtimeRefresh"}
+
+  defp mcp_auth_result(%{} = answer, request) do
+    kind = answer["kind"] || answer[:kind]
+    token = answer["accessToken"] || answer[:access_token]
+
+    cond do
+      kind in ["cancelled", :cancelled] ->
+        %{"kind" => "cancelled"}
+
+      is_binary(token) and token != "" ->
+        Types.compact(%{
+          "kind" => "token",
+          "accessToken" => token,
+          "tokenType" => answer["tokenType"] || answer[:token_type],
+          "expiresIn" => answer["expiresIn"] || answer[:expires_in]
+        })
+
+      kind in ["runtimeRefresh", :runtime_refresh] and request["runtimeRefreshSupported"] == true ->
+        %{"kind" => "runtimeRefresh"}
+
+      true ->
+        %{"kind" => "cancelled"}
+    end
+  end
+
+  defp mcp_auth_result(_other, _request), do: %{"kind" => "cancelled"}
+
+  # Handlers may take the request only, or the request and a context map.
+  defp call_handler(handler, [first, _second]) when is_function(handler, 1), do: handler.(first)
+  defp call_handler(handler, args), do: apply(handler, args)
+
+  defp put_present(map, _key, nil), do: map
+  defp put_present(map, key, value), do: Map.put(map, key, value)
+
+  # A non-empty message: an empty error would read as no error.
+  defp error_message(error) do
+    case Exception.message(error) do
+      "" -> inspect(error.__struct__)
+      message -> message
+    end
+  end
+
+  defp reason_message(reason) when is_binary(reason) and reason != "", do: reason
+  defp reason_message(reason), do: inspect(reason)
+
+  defp rpc_error_message(%{"message" => message}) when is_binary(message) and message != "",
+    do: message
+
+  defp rpc_error_message(%{message: message}) when is_binary(message) and message != "",
+    do: message
+
+  defp rpc_error_message(reason), do: inspect(reason)
 
   defp normalize_tool_result(%ToolResult{} = r) do
     ToolResult.to_map(r)

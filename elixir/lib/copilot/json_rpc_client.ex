@@ -22,13 +22,22 @@ defmodule Copilot.JsonRpcClient do
   The client supports:
   - Outgoing requests (with responses matched by id)
   - Outgoing notifications (no response expected)
-  - Incoming notifications from the server
-  - Incoming requests from the server (tool.call, hooks.invoke, etc.), each
-    handled in its own process; this client writes the response
+  - Incoming notifications from the server (session events arrive as
+    `session.event` notifications)
+  - Incoming requests from the server (userInput.request, hooks.invoke, etc.),
+    each handled in its own process; this client writes the response
   """
 
   use GenServer
   require Logger
+
+  defmodule Error do
+    @moduledoc """
+    Raised by a request handler to answer with a specific JSON-RPC error
+    `code` and `message` (any other failure is answered with -32603).
+    """
+    defexception [:code, :message]
+  end
 
   @type request_id :: String.t()
 
@@ -134,10 +143,11 @@ defmodule Copilot.JsonRpcClient do
   end
 
   @doc """
-  Register a handler for an incoming request method (e.g. `"tool.call"`).
+  Register a handler for an incoming request method (e.g. `"hooks.invoke"`).
 
   The handler receives `params` and must return a result map. It runs in its
-  own process.
+  own process. Raise `Copilot.JsonRpcClient.Error` to answer with a specific
+  JSON-RPC error code.
   """
   @spec set_request_handler(GenServer.server(), String.t(), (map() -> map()) | nil) :: :ok
   def set_request_handler(client, method, handler) do
@@ -478,6 +488,7 @@ defmodule Copilot.JsonRpcClient do
 
         %{"jsonrpc" => "2.0", "id" => id, "result" => result}
       rescue
+        e in Error -> error_response(id, e.code, e.message)
         e -> error_response(id, -32603, Exception.message(e))
       catch
         kind, reason -> error_response(id, -32603, Exception.format_banner(kind, reason))

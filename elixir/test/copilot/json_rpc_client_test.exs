@@ -96,6 +96,19 @@ defmodule Copilot.JsonRpcClientPortTest do
     assert JsonRpcClient.stop(rpc) == :ok
   end
 
+  test "a handler raising JsonRpcClient.Error answers with that error code" do
+    {:ok, rpc} = start_rpc("cat", [])
+
+    JsonRpcClient.set_request_handler(rpc, "hostPolicy.preCheck", fn _params ->
+      raise JsonRpcClient.Error, code: -32600, message: "Host policy pre-check owner is unavailable"
+    end)
+
+    assert JsonRpcClient.request(rpc, "hostPolicy.preCheck", %{"sessionId" => "s1"}) ==
+             {:error, %{"code" => -32600, "message" => "Host policy pre-check owner is unavailable"}}
+
+    assert JsonRpcClient.stop(rpc) == :ok
+  end
+
   test "a CLI exit fails pending requests and stops the client normally" do
     # sh exits once the first line of a request arrives.
     {:ok, rpc} = start_rpc("sh", ["-c", "read line; exit 4"])

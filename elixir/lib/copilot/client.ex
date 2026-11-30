@@ -32,15 +32,13 @@ defmodule Copilot.Client do
     ResumeSessionConfig,
     SessionMetadata,
     Tool,
-    ToolResult,
-    ToolInvocation,
-    PermissionRequest,
-    PermissionRequestResult,
     UserInputRequest,
-    UserInputResponse,
     SessionHooks,
     ExitPlanModeRequest,
-    ExitPlanModeResponse
+    ExitPlanModeResponse,
+    HostPolicyPreCheckOptions,
+    HostPolicyPreCheckRequest,
+    HostPolicyPreCheckResult
   }
 
   # ---------------------------------------------------------------------------
@@ -59,7 +57,8 @@ defmodule Copilot.Client do
             lifecycle_handlers: [fun()],
             mode: :coding_agent | :empty,
             token_providers: :ets.tid() | nil,
-            shell_auth_requests: :ets.tid() | nil
+            shell_auth_requests: :ets.tid() | nil,
+            host_policy_handlers: :ets.tid() | nil
           }
     defstruct options: %CopilotClientOptions{},
               # JSON-RPC client; it owns the CLI port
@@ -74,7 +73,9 @@ defmodule Copilot.Client do
               # GitHub token providers: {registration_id, provider, session_id | nil}
               token_providers: nil,
               # Pending shell authentication prompts: {{session_id, request_id}, waiter, ref}
-              shell_auth_requests: nil
+              shell_auth_requests: nil,
+              # Host policy pre-check handlers: {session_id, on_request, registration}
+              host_policy_handlers: nil
   end
 
   # ---------------------------------------------------------------------------
@@ -318,6 +319,36 @@ defmodule Copilot.Client do
     )
   end
 
+  @doc """
+  List the runtime's slash command catalog (`commands.list`, experimental;
+  server scoped, unlike the session's own commands).
+
+  Options: `include_unavailable: true` also lists commands that are
+  unavailable before a session is created, and `forge_agent_enabled: true`
+  shows Forge chronicle choices (metadata only). Unset options are not sent.
+
+  Returns `{:ok, %{"commands" => [command]}}`, where each command
+  (`SlashCommandInfo`) has `"name"`, `"description"`, `"kind"` (`"runtime"`,
+  skill backed, or client owned) and `"allowDuringAgentExecution"`, plus
+  optional `"aliases"`, `"input"`, `"source"`, `"experimental"` and more.
+  """
+  @spec list_commands(GenServer.server(), keyword()) :: {:ok, map()} | {:error, any()}
+  def list_commands(client, opts \\ []) do
+    GenServer.call(client, {:list_commands, opts}, 30_000)
+  end
+
+  @doc """
+  Get the runtime-owned instructions for an agent that consolidates a session
+  context board (`contextBoard.getConsolidationPrompt`, experimental).
+
+  Returns `{:ok, %{"prompt" => prompt}}`.
+  """
+  @spec get_context_board_consolidation_prompt(GenServer.server()) ::
+          {:ok, map()} | {:error, any()}
+  def get_context_board_consolidation_prompt(client) do
+    GenServer.call(client, :get_context_board_consolidation_prompt, 30_000)
+  end
+
   # ---------------------------------------------------------------------------
   # GenServer Callbacks
   # ---------------------------------------------------------------------------
@@ -331,7 +362,10 @@ defmodule Copilot.Client do
            options: options,
            mode: mode,
            token_providers: :ets.new(:copilot_github_token_providers, [:set, :public]),
-           shell_auth_requests: :ets.new(:copilot_shell_auth_requests, [:set, :public])
+           shell_auth_requests: :ets.new(:copilot_shell_auth_requests, [:set, :public]),
+           # A bag: a resume can register a session ID again before the
+           # previous session process releases its own entry.
+           host_policy_handlers: :ets.new(:copilot_host_policy_handlers, [:bag, :public])
          }}
 
       {:error, reason} ->
@@ -409,6 +443,10 @@ defmodule Copilot.Client do
         registration_id =
           register_github_token_provider(state, config.github_token_provider, config.session_id)
 
+        # Registered before the request so a pre-check raised while the
+        # session is created can be routed (server-assigned IDs register below).
+        host_policy = register_host_policy(state, config.host_policy_pre_check, config.session_id)
+
         params =
           config
           |> build_create_params()
@@ -418,33 +456,28 @@ defmodule Copilot.Client do
 
         case JsonRpcClient.request(state.rpc, "session.create", params, 30_000) do
           {:ok, %{"sessionId" => session_id} = resp} ->
-            workspace_path = resp["workspacePath"]
-            assign_github_token_provider(state, registration_id, session_id)
+            host_policy =
+              host_policy || register_host_policy(state, config.host_policy_pre_check, session_id)
 
-            {:ok, session_pid} =
-              Session.start_link(
-                session_id: session_id,
-                rpc: state.rpc,
-                workspace_path: workspace_path,
-                tools: config.tools,
-                on_permission_request: config.on_permission_request,
-                on_user_input_request: config.on_user_input_request,
-                hooks: config.hooks,
-                trace_context_provider: state.options.on_get_trace_context,
-                on_shell_authentication_request: config.on_shell_authentication_request,
-                store_memory: config.store_memory,
-                github_token_registration: registration_id,
-                token_providers: state.token_providers
-              )
+            case configure_host_policy(state.rpc, session_id, config.host_policy_pre_check) do
+              :ok ->
+                register_mcp_auth_interest(state.rpc, session_id, config.on_mcp_auth_request)
 
-            sessions = Map.put(state.sessions, session_id, session_pid)
-            {:reply, {:ok, session_pid}, %{state | sessions: sessions}}
+                start_session(state, session_id, resp, config, registration_id, host_policy,
+                  on_mcp_auth_request: config.on_mcp_auth_request
+                )
+
+              {:error, _} = err ->
+                abandon_session(state, registration_id, host_policy, err)
+            end
+
+          {:ok, other} ->
+            abandon_session(state, registration_id, host_policy, {:error, {:unexpected_result, other}})
 
           {:error, _} = err ->
             # A refusing managed-settings policy helper is available through
             # Copilot.Types.PolicyHelperFailure.from_error(err).
-            unregister_github_token_provider(state, registration_id)
-            {:reply, err, state}
+            abandon_session(state, registration_id, host_policy, err)
         end
 
       {:error, _} = invalid ->
@@ -460,6 +493,8 @@ defmodule Copilot.Client do
         registration_id =
           register_github_token_provider(state, config.github_token_provider, session_id)
 
+        host_policy = register_host_policy(state, config.host_policy_pre_check, session_id)
+
         params =
           session_id
           |> build_resume_params(config)
@@ -469,31 +504,16 @@ defmodule Copilot.Client do
 
         case JsonRpcClient.request(state.rpc, "session.resume", params, 30_000) do
           {:ok, %{"sessionId" => sid} = resp} ->
-            workspace_path = resp["workspacePath"]
-            assign_github_token_provider(state, registration_id, sid)
+            case configure_host_policy(state.rpc, sid, config.host_policy_pre_check) do
+              :ok -> start_session(state, sid, resp, config, registration_id, host_policy, [])
+              {:error, _} = err -> abandon_session(state, registration_id, host_policy, err)
+            end
 
-            {:ok, session_pid} =
-              Session.start_link(
-                session_id: sid,
-                rpc: state.rpc,
-                workspace_path: workspace_path,
-                tools: config.tools,
-                on_permission_request: config.on_permission_request,
-                on_user_input_request: config.on_user_input_request,
-                hooks: config.hooks,
-                trace_context_provider: state.options.on_get_trace_context,
-                on_shell_authentication_request: config.on_shell_authentication_request,
-                store_memory: config.store_memory,
-                github_token_registration: registration_id,
-                token_providers: state.token_providers
-              )
-
-            sessions = Map.put(state.sessions, sid, session_pid)
-            {:reply, {:ok, session_pid}, %{state | sessions: sessions}}
+          {:ok, other} ->
+            abandon_session(state, registration_id, host_policy, {:error, {:unexpected_result, other}})
 
           {:error, _} = err ->
-            unregister_github_token_provider(state, registration_id)
-            {:reply, err, state}
+            abandon_session(state, registration_id, host_policy, err)
         end
 
       {:error, _} = invalid ->
@@ -702,6 +722,23 @@ defmodule Copilot.Client do
     {:reply, state.sessions, state}
   end
 
+  def handle_call({:list_commands, opts}, _from, state) do
+    state = maybe_auto_start(state)
+
+    params =
+      Types.compact(%{
+        "includeUnavailable" => Keyword.get(opts, :include_unavailable),
+        "forgeAgentEnabled" => Keyword.get(opts, :forge_agent_enabled)
+      })
+
+    {:reply, JsonRpcClient.request(state.rpc, "commands.list", params), state}
+  end
+
+  def handle_call(:get_context_board_consolidation_prompt, _from, state) do
+    state = maybe_auto_start(state)
+    {:reply, JsonRpcClient.request(state.rpc, "contextBoard.getConsolidationPrompt", %{}), state}
+  end
+
   @impl true
   def handle_info({:copilot_notification, method, params}, state) do
     handle_notification(method, params, state)
@@ -792,9 +829,10 @@ defmodule Copilot.Client do
 
   # How the CLI is started: {:spawn_executable, executable, port_settings} for
   # JsonRpcClient.start_link/2. Arguments are passed one by one, so paths with
-  # spaces work.
+  # spaces work. The CLI is the `cli_path` option, then the COPILOT_CLI_PATH
+  # environment variable, then `copilot` on PATH.
   defp cli_launch(opts) do
-    cli_path = opts.cli_path || find_cli_path()
+    cli_path = opts.cli_path || env_cli_path() || find_cli_path()
     cwd = opts.cwd || File.cwd!()
     log_level = opts.log_level || "info"
 
@@ -866,8 +904,10 @@ defmodule Copilot.Client do
     # Stopping the JSON-RPC client closes the CLI port.
     if state.rpc, do: JsonRpcClient.stop(state.rpc)
 
-    # Drop GitHub token provider registrations and pending shell prompts
-    for table <- [state.token_providers, state.shell_auth_requests], table != nil do
+    # Drop GitHub token provider registrations, pending shell prompts and
+    # host policy pre-check handlers
+    for table <- [state.token_providers, state.shell_auth_requests, state.host_policy_handlers],
+        table != nil do
       :ets.delete_all_objects(table)
     end
 
@@ -967,20 +1007,13 @@ defmodule Copilot.Client do
 
   defp register_rpc_handlers(rpc, state) do
     # We use a closure over `self()` so the handler can ask the GenServer
-    # for the current sessions map (which changes over time).
+    # for the current sessions map (which changes over time). Tool calls,
+    # permission prompts, elicitations and commands are not requests in SDK
+    # protocol 4: they arrive as session events (see Copilot.Session).
     client_pid = self()
     token_providers = state.token_providers
     shell_auth_requests = state.shell_auth_requests
-
-    JsonRpcClient.set_request_handler(rpc, "tool.call", fn params ->
-      sessions = get_sessions(client_pid)
-      handle_tool_call(sessions, params)
-    end)
-
-    JsonRpcClient.set_request_handler(rpc, "permission.request", fn params ->
-      sessions = get_sessions(client_pid)
-      handle_permission_request(sessions, params)
-    end)
+    host_policy_handlers = state.host_policy_handlers
 
     JsonRpcClient.set_request_handler(rpc, "userInput.request", fn params ->
       sessions = get_sessions(client_pid)
@@ -993,8 +1026,13 @@ defmodule Copilot.Client do
     end)
 
     JsonRpcClient.set_request_handler(rpc, "exitPlanMode.request", fn params ->
-      sessions = get_sessions(client_pid)
-      handle_exit_plan_mode_request(sessions, params)
+      handle_exit_plan_mode_request(client_pid, params)
+    end)
+
+    # The registry is read directly (no GenServer round-trip), so a pre-check
+    # raised while session.create / session.resume is in flight is answered.
+    JsonRpcClient.set_request_handler(rpc, "hostPolicy.preCheck", fn params ->
+      handle_host_policy_pre_check(host_policy_handlers, params)
     end)
 
     # The token registry is read directly (no GenServer round-trip), so a
@@ -1025,71 +1063,6 @@ defmodule Copilot.Client do
       GenServer.call(client_pid, :get_sessions, 5_000)
     catch
       _, _ -> %{}
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Internal: Tool call handling
-  # ---------------------------------------------------------------------------
-
-  defp handle_tool_call(sessions, params) do
-    session_id = params["sessionId"]
-    tool_name = params["toolName"]
-    tool_call_id = params["toolCallId"]
-    arguments = params["arguments"]
-
-    case Map.get(sessions, session_id) do
-      nil ->
-        %{
-          "result" => %{
-            "textResultForLlm" => "Unknown session #{session_id}",
-            "resultType" => "failure",
-            "error" => "unknown session"
-          }
-        }
-
-      session_pid ->
-        invocation = %ToolInvocation{
-          session_id: session_id,
-          tool_call_id: tool_call_id,
-          tool_name: tool_name,
-          arguments: arguments
-        }
-
-        case Session.handle_tool_call(session_pid, tool_name, arguments, invocation) do
-          {:ok, result} -> %{"result" => result}
-          {:error, msg} ->
-            %{
-              "result" => %{
-                "textResultForLlm" =>
-                  "Invoking this tool produced an error. Detailed information is not available.",
-                "resultType" => "failure",
-                "error" => msg,
-                "toolTelemetry" => %{}
-              }
-            }
-        end
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Internal: Permission request handling
-  # ---------------------------------------------------------------------------
-
-  defp handle_permission_request(sessions, params) do
-    session_id = params["sessionId"]
-    perm_request = params["permissionRequest"]
-
-    case Map.get(sessions, session_id) do
-      nil ->
-        %{"result" => %{"kind" => "denied-no-approval-rule-and-could-not-request-from-user"}}
-
-      session_pid ->
-        case Session.handle_permission_request(session_pid, perm_request) do
-          {:ok, result} -> %{"result" => result}
-          {:error, _} ->
-            %{"result" => %{"kind" => "denied-no-approval-rule-and-could-not-request-from-user"}}
-        end
     end
   end
 
@@ -1139,18 +1112,170 @@ defmodule Copilot.Client do
   # Internal: Exit plan mode request handling
   # ---------------------------------------------------------------------------
 
-  defp handle_exit_plan_mode_request(sessions, params) do
+  @doc false
+  # exitPlanMode.request {sessionId, summary, planContent?, actions,
+  # recommendedAction, requestId?} => {approved, selectedAction?, feedback?,
+  # decisionContext?}, the result itself (not wrapped). As in the Node SDK, an
+  # invalid payload or an unknown session is a JSON-RPC error, and a session
+  # without a handler approves. The handler runs in this request's process.
+  @spec handle_exit_plan_mode_request(GenServer.server(), map()) :: map()
+  def handle_exit_plan_mode_request(client_pid, params) do
     session_id = params["sessionId"]
 
-    case Map.get(sessions, session_id) do
+    unless is_binary(session_id) and is_binary(params["summary"]) and
+             is_list(params["actions"]) and is_binary(params["recommendedAction"]) do
+      raise "Invalid exit plan mode request payload"
+    end
+
+    case Map.get(get_sessions(client_pid), session_id) do
       nil ->
-        %{"result" => %{"approved" => true}}
+        raise "Session not found: #{session_id}"
 
       session_pid ->
-        case Session.handle_exit_plan_mode(session_pid, params) do
-          {:ok, result} -> %{"result" => result}
-          {:error, _} -> %{"result" => %{"approved" => true}}
+        case Session.exit_plan_mode_handler(session_pid) do
+          handler when is_function(handler, 1) ->
+            ExitPlanModeResponse.to_map(handler.(ExitPlanModeRequest.from_map(params)))
+
+          handler when is_function(handler, 2) ->
+            request = ExitPlanModeRequest.from_map(params)
+            ExitPlanModeResponse.to_map(handler.(request, %{session_id: session_id}))
+
+          _ ->
+            %{"approved" => true}
         end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Internal: Host policy pre-check (hostPolicy.preCheck)
+  # ---------------------------------------------------------------------------
+
+  @host_policy_unavailable "Host policy pre-check owner is unavailable"
+
+  # Registers the session's pre-check handler; returns the registration passed
+  # to the session (which removes it when destroyed), or nil.
+  defp register_host_policy(_state, nil, _session_id), do: nil
+  defp register_host_policy(_state, _options, nil), do: nil
+
+  defp register_host_policy(state, %HostPolicyPreCheckOptions{on_request: handler}, session_id)
+       when is_function(handler, 1) do
+    token = System.unique_integer([:positive, :monotonic])
+    :ets.insert(state.host_policy_handlers, {session_id, handler, token})
+    {state.host_policy_handlers, token}
+  end
+
+  # Invalid options are rejected by validate_session_config/2.
+  defp register_host_policy(_state, _options, _session_id), do: nil
+
+  defp unregister_host_policy({table, token}) do
+    :ets.match_delete(table, {:_, :_, token})
+    :ok
+  end
+
+  defp unregister_host_policy(nil), do: :ok
+
+  # After session.create / session.resume: enable the pre-check only when the
+  # runtime reports the capability. Errors fail the create / resume.
+  defp configure_host_policy(_rpc, _session_id, nil), do: :ok
+
+  defp configure_host_policy(rpc, session_id, %HostPolicyPreCheckOptions{policy_revision: revision}) do
+    params = %{"sessionId" => session_id}
+
+    case JsonRpcClient.request(rpc, "session.permissions.getCapabilities", params) do
+      {:ok, %{"hostPolicyPreCheck" => true}} ->
+        configure = %{
+          "sessionId" => session_id,
+          "hostPolicyPreCheck" => %{"enabled" => true, "policyRevision" => revision}
+        }
+
+        case JsonRpcClient.request(rpc, "session.permissions.configure", configure) do
+          {:ok, _} -> :ok
+          {:error, _} = err -> err
+        end
+
+      {:ok, _} ->
+        :ok
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  @doc false
+  # hostPolicy.preCheck {sessionId, requestId, permissionRequest, promptRequest,
+  # agentMode?, policyRevision} => {decision, policyRevision}. The newest
+  # registration of the session answers; without one the request fails with
+  # InvalidRequest (-32600).
+  @spec handle_host_policy_pre_check(:ets.tid(), map()) :: map()
+  def handle_host_policy_pre_check(table, params) do
+    session_id = params["sessionId"]
+
+    registered =
+      if is_binary(session_id), do: :ets.lookup(table, session_id), else: []
+
+    case Enum.max_by(registered, fn {_sid, _handler, token} -> token end, fn -> nil end) do
+      {_sid, handler, _token} ->
+        HostPolicyPreCheckResult.to_map(handler.(HostPolicyPreCheckRequest.from_map(params)))
+
+      nil ->
+        raise JsonRpcClient.Error, code: -32600, message: @host_policy_unavailable
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Internal: Session start helpers
+  # ---------------------------------------------------------------------------
+
+  defp start_session(state, session_id, resp, config, registration_id, host_policy, extra) do
+    assign_github_token_provider(state, registration_id, session_id)
+
+    {:ok, session_pid} =
+      Session.start_link(
+        [
+          session_id: session_id,
+          rpc: state.rpc,
+          workspace_path: resp["workspacePath"],
+          tools: config.tools,
+          on_permission_request: config.on_permission_request,
+          on_user_input_request: config.on_user_input_request,
+          on_exit_plan_mode_request: config.on_exit_plan_mode_request,
+          on_elicitation_request: config.on_elicitation_request,
+          commands: config.commands,
+          hooks: config.hooks,
+          trace_context_provider: state.options.on_get_trace_context,
+          on_shell_authentication_request: config.on_shell_authentication_request,
+          store_memory: config.store_memory,
+          github_token_registration: registration_id,
+          token_providers: state.token_providers,
+          host_policy_handlers: host_policy
+        ] ++ extra
+      )
+
+    sessions = Map.put(state.sessions, session_id, session_pid)
+    {:reply, {:ok, session_pid}, %{state | sessions: sessions}}
+  end
+
+  defp abandon_session(state, registration_id, host_policy, error) do
+    unregister_github_token_provider(state, registration_id)
+    unregister_host_policy(host_policy)
+    {:reply, error, state}
+  end
+
+  # The runtime delegates interactive MCP OAuth to a client only when one
+  # registered interest in mcp.oauth_required (best-effort, as older runtimes
+  # may not know the method).
+  defp register_mcp_auth_interest(_rpc, _session_id, nil), do: :ok
+
+  defp register_mcp_auth_interest(rpc, session_id, _handler) do
+    params = %{"sessionId" => session_id, "eventType" => "mcp.oauth_required"}
+
+    case JsonRpcClient.request(rpc, "session.eventLog.registerInterest", params) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Could not register interest in mcp.oauth_required: #{inspect(reason)}")
+        :ok
     end
   end
 
@@ -1377,6 +1502,13 @@ defmodule Copilot.Client do
     end
   end
 
+  defp env_cli_path do
+    case System.get_env("COPILOT_CLI_PATH") do
+      path when is_binary(path) and path != "" -> path
+      _ -> nil
+    end
+  end
+
   defp build_create_params(%SessionConfig{} = c) do
     params = %{}
     params = put_if(params, "sessionId", c.session_id)
@@ -1387,7 +1519,7 @@ defmodule Copilot.Client do
     params = put_if(params, "streaming", c.streaming)
     params = put_if(params, "availableTools", c.available_tools)
     params = put_if(params, "excludedTools", c.excluded_tools)
-    params = put_if(params, "mcpServers", c.mcp_servers)
+    params = put_if(params, "mcpServers", Types.mcp_servers_to_wire(c.mcp_servers))
     params = put_if(params, "skillDirectories", c.skill_directories)
     params = put_if(params, "disabledSkills", c.disabled_skills)
 
@@ -1490,7 +1622,7 @@ defmodule Copilot.Client do
     params = put_if(params, "streaming", c.streaming)
     params = put_if(params, "availableTools", c.available_tools)
     params = put_if(params, "excludedTools", c.excluded_tools)
-    params = put_if(params, "mcpServers", c.mcp_servers)
+    params = put_if(params, "mcpServers", Types.mcp_servers_to_wire(c.mcp_servers))
     params = put_if(params, "skillDirectories", c.skill_directories)
     params = put_if(params, "disabledSkills", c.disabled_skills)
     params = put_if(params, "disableResume", c.disable_resume)
@@ -1553,7 +1685,7 @@ defmodule Copilot.Client do
     put_shared_options(params, c)
   end
 
-  # Flat options shared by SessionConfig and ResumeSessionConfig (v2.6.0 / v3.0.0).
+  # Flat options shared by SessionConfig and ResumeSessionConfig (v2.6.0 / v3.0.0 / v3.2.0).
   defp put_shared_options(params, c) do
     params
     |> put_if("modelCapabilities", c.model_capabilities)
@@ -1578,6 +1710,34 @@ defmodule Copilot.Client do
     |> put_if("capi", capi_to_map(c))
     |> put_if("requestShellAuthentication", if(c.on_shell_authentication_request, do: true))
     |> put_if("hasMemoryStore", if(c.store_memory, do: true))
+    # Client-side callbacks announced to the runtime: slash commands
+    # (interaction.commands, answered from command.execute events),
+    # elicitation (elicitation.requested events) and plan approval
+    # (exitPlanMode.request).
+    |> put_if("commands", commands_to_wire(c.commands))
+    |> Map.put("requestElicitation", c.on_elicitation_request != nil)
+    |> Map.put("requestExitPlanMode", c.on_exit_plan_mode_request != nil)
+    # Root-level extension discovery options; extensionPaths is sent even when
+    # empty (on resume [] removes previously supplied paths).
+    |> put_if("extensionSources", extension_sources_to_wire(c.extension_sources))
+    |> put_if("extensionPaths", c.extension_paths)
+  end
+
+  defp commands_to_wire(nil), do: nil
+
+  defp commands_to_wire(commands) when is_list(commands) do
+    Enum.map(commands, fn command ->
+      %{"name" => command.name, "description" => Map.get(command, :description) || ""}
+    end)
+  end
+
+  defp extension_sources_to_wire(nil), do: nil
+
+  defp extension_sources_to_wire(sources) do
+    case Types.ExtensionSources.to_map(sources) do
+      wire when map_size(wire) == 0 -> nil
+      wire -> wire
+    end
   end
 
   defp to_wire_map(nil), do: nil
@@ -1619,6 +1779,11 @@ defmodule Copilot.Client do
       config.github_token_provider != nil and not is_function(config.github_token_provider, 1) ->
         {:error, "github_token_provider must be a function of arity 1"}
 
+      not valid_host_policy_pre_check?(config.host_policy_pre_check) ->
+        {:error,
+         "host_policy_pre_check must be a %Copilot.Types.HostPolicyPreCheckOptions{} with an " <>
+           "integer policy_revision from 0 to 2^53 - 1 and an on_request function of arity 1"}
+
       state.mode == :empty and config.available_tools == nil ->
         {:error,
          "CopilotClient is in mode \"empty\" but the session config did not specify " <>
@@ -1629,6 +1794,20 @@ defmodule Copilot.Client do
         :ok
     end
   end
+
+  @max_policy_revision 9_007_199_254_740_991
+
+  defp valid_host_policy_pre_check?(nil), do: true
+
+  defp valid_host_policy_pre_check?(%HostPolicyPreCheckOptions{
+         policy_revision: revision,
+         on_request: handler
+       })
+       when is_integer(revision) and revision >= 0 and revision <= @max_policy_revision and
+              is_function(handler, 1),
+       do: true
+
+  defp valid_host_policy_pre_check?(_options), do: false
 
   # ---------------------------------------------------------------------------
   # SDK protocol 4: grouped session payloads
