@@ -46,6 +46,18 @@ proc newTool*(name, description: string; params: seq[ToolParameter];
     idempotent: idempotent,
   )
 
+proc newTool*(name, description: string; params: seq[ToolParameter];
+              handler: ToolInvocationHandler; idempotent = false): Tool =
+  ## Create a Tool whose handler also receives the `ToolInvocation`, for example to
+  ## call `invocation.reportProgress("...")` while it runs.
+  Tool(
+    name: name,
+    description: description,
+    parameters: params,
+    invocationHandler: handler,
+    idempotent: idempotent,
+  )
+
 proc newToolParameter*(name, `type`, description: string;
                        required = true): ToolParameter =
   ## Create a single ToolParameter descriptor.
@@ -75,12 +87,13 @@ template defineTool*(toolName, toolDesc: string;
 # ---------------------------------------------------------------------------
 
 proc toRegistrationJson*(tool: Tool): JsonNode =
-  ## Serialize a Tool to the JSON format expected by the CLI
-  ## `tools.register` RPC method.
+  ## Serialize a Tool to its tool definition (`tools.definitions` entry), with
+  ## `hasHandler` telling the runtime whether this client runs the tool.
   result = %*{
     "name": tool.name,
     "description": tool.description,
     "parameters": toJsonSchema(tool.parameters),
+    "hasHandler": tool.hasHandler,
   }
   if tool.idempotent:
     result["idempotent"] = %true

@@ -117,12 +117,12 @@ enum WriteCommand {
 ///
 /// This client supports:
 /// - Sending requests and waiting for responses
-/// - Receiving notifications from the server
-/// - Handling incoming requests from the server (e.g., tool.call)
+/// - Receiving notifications from the server (such as `session.event`)
+/// - Handling incoming requests from the server (such as `userInput.request`)
 pub struct JsonRpcClient {
     /// Pending request futures awaiting responses, keyed by request ID.
     pending_requests: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, JsonRpcError>>>>>,
-    /// Registered handlers for incoming server requests (e.g., "tool.call").
+    /// Registered handlers for incoming server requests (such as `userInput.request`).
     request_handlers: Arc<Mutex<HashMap<String, RequestHandler>>>,
     /// Handler for incoming notifications.
     notification_handler: Arc<Mutex<Option<NotificationHandler>>>,
@@ -278,8 +278,10 @@ impl JsonRpcClient {
 
     /// Registers a handler for a specific incoming request method.
     ///
-    /// When the server sends a request (e.g., "tool.call", "permission.request"),
-    /// the registered handler is invoked and its return value is sent back.
+    /// When the server sends a request (such as `userInput.request` or `hooks.invoke`),
+    /// the registered handler is invoked on its own task and its return value is sent back.
+    /// A handler error is sent as a JSON-RPC error: [`CopilotError::JsonRpc`] keeps its code,
+    /// message, and data, and any other error is sent with code -32603.
     pub async fn set_request_handler(&self, method: &str, handler: RequestHandler) {
         let mut handlers = self.request_handlers.lock().await;
         handlers.insert(method.to_string(), handler);
@@ -404,7 +406,7 @@ impl JsonRpcClient {
                     }
                 }
             } else if has_id && has_method {
-                // Incoming request from the server (e.g., tool.call)
+                // Incoming request from the server (e.g., userInput.request)
                 let method = raw.method.unwrap();
                 let params = raw.params.unwrap_or(Value::Object(Default::default()));
                 // Echo the request ID exactly as received (number or string): JSON-RPC
@@ -428,14 +430,32 @@ impl JsonRpcClient {
                                 "id": id_value,
                                 "result": value
                             }),
-                            Err(e) => serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": id_value,
-                                "error": {
-                                    "code": -32603,
-                                    "message": e.to_string()
+                            Err(e) => {
+                                let mut error = match e {
+                                    CopilotError::JsonRpc { code, message, data } => {
+                                        let mut error = serde_json::json!({
+                                            "code": code,
+                                            "message": message
+                                        });
+                                        if let Some(data) = data {
+                                            error["data"] = data;
+                                        }
+                                        error
+                                    }
+                                    other => serde_json::json!({
+                                        "code": -32603,
+                                        "message": other.to_string()
+                                    }),
+                                };
+                                if error["message"].as_str().is_some_and(str::is_empty) {
+                                    error["message"] = Value::String("Error".to_string());
                                 }
-                            }),
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_value,
+                                    "error": error
+                                })
+                            }
                         };
 
                         let content = serde_json::to_string(&response).unwrap();
@@ -475,6 +495,10 @@ impl JsonRpcClient {
                 }
             }
         }
+
+        // The connection is gone: fail the requests still waiting for a response
+        // (dropping their senders) instead of letting them run into the request timeout.
+        pending_requests.lock().await.clear();
     }
 
     /// Reads the Content-Length header and the blank line separator.

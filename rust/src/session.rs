@@ -9,10 +9,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 use crate::jsonrpc::JsonRpcClient;
 use crate::types::*;
@@ -123,6 +124,177 @@ where
     }
 }
 
+/// Locks a std mutex, recovering the data if a panicking thread poisoned it.
+fn lock_std<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The JSON-RPC error for a `hostPolicy.preCheck` request that no session handler owns.
+pub(crate) fn host_policy_owner_unavailable() -> CopilotError {
+    CopilotError::JsonRpc {
+        code: -32600,
+        message: "Host policy pre-check owner is unavailable".to_string(),
+        data: None,
+    }
+}
+
+/// Error text for a failed handler, never empty (an empty error reads as a success).
+fn error_text(message: String) -> String {
+    if message.trim().is_empty() {
+        "Error".to_string()
+    } else {
+        message
+    }
+}
+
+fn str_field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
+    data.get(key).and_then(Value::as_str)
+}
+
+// ============================================================================
+// Custom tool calls (protocol 4 event path)
+// ============================================================================
+
+/// A custom tool call this session is running, keyed by its `requestId`.
+struct PendingExternalTool {
+    /// Identifies the run that owns the request.
+    token: u64,
+    /// Sending or dropping it cancels the handler.
+    _cancel: oneshot::Sender<()>,
+}
+
+/// Reports progress (`session.tools.reportProgress`) for one running custom tool call.
+struct ToolProgressReporter {
+    rpc_client: Arc<JsonRpcClient>,
+    session_id: String,
+    request_id: String,
+    active: AtomicBool,
+    session_disconnected: Arc<AtomicBool>,
+}
+
+impl ToolProgressReporter {
+    /// Best effort: failures (including method-not-found on older runtimes) are ignored.
+    async fn report(&self, message: String) {
+        if !self.active.load(Ordering::SeqCst) || self.session_disconnected.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let params = serde_json::json!({
+            "sessionId": self.session_id,
+            "requestId": self.request_id,
+            "message": message,
+        });
+        if let Err(e) = self
+            .rpc_client
+            .request("session.tools.reportProgress", params, None)
+            .await
+        {
+            tracing::debug!("Tool progress report was not delivered: {}", e);
+        }
+    }
+}
+
+/// Running custom tool calls by `(session ID, tool call ID)`, so a [`ToolInvocation`]
+/// (which carries both) can report progress while its handler runs.
+type ActiveToolCalls = std::sync::Mutex<HashMap<(String, String), Arc<ToolProgressReporter>>>;
+
+fn active_tool_calls() -> &'static ActiveToolCalls {
+    static ACTIVE: OnceLock<ActiveToolCalls> = OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+fn active_reporter(invocation: &ToolInvocation) -> Option<Arc<ToolProgressReporter>> {
+    let key = (invocation.session_id.clone(), invocation.tool_call_id.clone());
+    lock_std(active_tool_calls()).get(&key).cloned()
+}
+
+/// Keeps a tool call's progress reporter registered while its handler runs, and disables it
+/// when dropped.
+struct ActiveToolCall {
+    key: (String, String),
+    reporter: Arc<ToolProgressReporter>,
+}
+
+impl ActiveToolCall {
+    fn register(key: (String, String), reporter: Arc<ToolProgressReporter>) -> Self {
+        lock_std(active_tool_calls()).insert(key.clone(), Arc::clone(&reporter));
+        Self { key, reporter }
+    }
+}
+
+impl Drop for ActiveToolCall {
+    fn drop(&mut self) {
+        self.reporter.active.store(false, Ordering::SeqCst);
+        let mut active = lock_std(active_tool_calls());
+        if active
+            .get(&self.key)
+            .is_some_and(|reporter| Arc::ptr_eq(reporter, &self.reporter))
+        {
+            active.remove(&self.key);
+        }
+    }
+}
+
+impl ToolInvocation {
+    /// Reports progress for this tool call (experimental): sends
+    /// `session.tools.reportProgress`, which the runtime turns into a
+    /// `tool.execution_progress` session event carrying the message verbatim.
+    ///
+    /// Best effort: delivery failures (including runtimes without the method) are ignored
+    /// and never fail the tool call. Calls do nothing once the handler has returned, after
+    /// the session disconnects, or for an invocation that did not come from the runtime.
+    pub async fn report_progress(&self, message: impl Into<String>) {
+        if let Some(reporter) = active_reporter(self) {
+            reporter.report(message.into()).await;
+        }
+    }
+
+    /// The runtime's pending request ID for this call (`requestId` of the
+    /// `external_tool.requested` event), while the handler runs.
+    pub fn request_id(&self) -> Option<String> {
+        active_reporter(self)
+            .filter(|reporter| reporter.active.load(Ordering::SeqCst))
+            .map(|reporter| reporter.request_id.clone())
+    }
+}
+
+/// Normalizes an arbitrary tool handler return value into a ToolResultObject.
+pub(crate) fn normalize_tool_result(value: Value) -> ToolResultObject {
+    if value.is_null() {
+        return ToolResultObject {
+            text_result_for_llm: "Tool returned no result".to_string(),
+            binary_results_for_llm: None,
+            result_type: ToolResultType::Failure,
+            error: Some("tool returned no result".to_string()),
+            session_log: None,
+            tool_telemetry: Some(HashMap::new()),
+        };
+    }
+
+    // Check if it's already a ToolResultObject (duck-type check)
+    if value.get("textResultForLlm").is_some() && value.get("resultType").is_some() {
+        if let Ok(result) = serde_json::from_value::<ToolResultObject>(value.clone()) {
+            return result;
+        }
+    }
+
+    // Wrap as success
+    let text_result = if let Some(s) = value.as_str() {
+        s.to_string()
+    } else {
+        serde_json::to_string(&value).unwrap_or_else(|_| "".to_string())
+    };
+
+    ToolResultObject {
+        text_result_for_llm: text_result,
+        binary_results_for_llm: None,
+        result_type: ToolResultType::Success,
+        error: None,
+        session_log: None,
+        tool_telemetry: Some(HashMap::new()),
+    }
+}
+
 // ============================================================================
 // Unsubscribe Guard
 // ============================================================================
@@ -196,7 +368,7 @@ pub struct CopilotSession {
     /// The unique session ID.
     session_id: String,
     /// Path to the session workspace directory (when infinite sessions are enabled).
-    workspace_path: Option<String>,
+    workspace_path: OnceLock<String>,
     /// Reference to the JSON-RPC client.
     rpc_client: Arc<JsonRpcClient>,
     /// Registered tool handlers, keyed by tool name.
@@ -224,6 +396,22 @@ pub struct CopilotSession {
     pending_shell_authentications: Mutex<HashMap<String, oneshot::Sender<()>>>,
     /// Application memory store (`memoryStore.store`).
     memory_store: Mutex<Option<MemoryStoreHandlerFn>>,
+    /// Elicitation handler (`elicitation.requested` events).
+    elicitation_handler: std::sync::Mutex<Option<ElicitationHandlerFn>>,
+    /// Slash command handlers by command name (`command.execute` events).
+    command_handlers: std::sync::Mutex<HashMap<String, CommandHandlerFn>>,
+    /// MCP OAuth host-token handler (`mcp.oauth_required` events).
+    mcp_auth_handler: std::sync::Mutex<Option<McpAuthHandlerFn>>,
+    /// Host policy pre-check callback (`hostPolicy.preCheck`).
+    host_policy_pre_check: std::sync::Mutex<Option<HostPolicyPreCheckHandlerFn>>,
+    /// Custom tool calls this session is running, keyed by request ID.
+    pending_external_tools: std::sync::Mutex<HashMap<String, PendingExternalTool>>,
+    /// Source of [`PendingExternalTool::token`] values.
+    next_external_tool_token: AtomicU64,
+    /// Set once the session is destroyed or its client stops.
+    disconnected: Arc<AtomicBool>,
+    /// Wakes callbacks waiting for the session to disconnect.
+    disconnect_notify: Notify,
 }
 
 impl CopilotSession {
@@ -233,9 +421,13 @@ impl CopilotSession {
         rpc_client: Arc<JsonRpcClient>,
         workspace_path: Option<String>,
     ) -> Self {
+        let workspace = OnceLock::new();
+        if let Some(path) = workspace_path {
+            let _ = workspace.set(path);
+        }
         Self {
             session_id,
-            workspace_path,
+            workspace_path: workspace,
             rpc_client,
             tool_handlers: Arc::new(Mutex::new(HashMap::new())),
             permission_handler: Arc::new(Mutex::new(None)),
@@ -249,6 +441,14 @@ impl CopilotSession {
             shell_authentication_handler: Mutex::new(None),
             pending_shell_authentications: Mutex::new(HashMap::new()),
             memory_store: Mutex::new(None),
+            elicitation_handler: std::sync::Mutex::new(None),
+            command_handlers: std::sync::Mutex::new(HashMap::new()),
+            mcp_auth_handler: std::sync::Mutex::new(None),
+            host_policy_pre_check: std::sync::Mutex::new(None),
+            pending_external_tools: std::sync::Mutex::new(HashMap::new()),
+            next_external_tool_token: AtomicU64::new(0),
+            disconnected: Arc::new(AtomicBool::new(false)),
+            disconnect_notify: Notify::new(),
         }
     }
 
@@ -259,7 +459,41 @@ impl CopilotSession {
 
     /// Returns the workspace path (when infinite sessions are enabled).
     pub fn workspace_path(&self) -> Option<&str> {
-        self.workspace_path.as_deref()
+        self.workspace_path.get().map(String::as_str)
+    }
+
+    /// Records the workspace path reported by `session.create` / `session.resume`.
+    pub(crate) fn set_workspace_path(&self, path: Option<String>) {
+        if let Some(path) = path {
+            let _ = self.workspace_path.set(path);
+        }
+    }
+
+    /// Whether the session was destroyed or its client stopped.
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::SeqCst)
+    }
+
+    /// Stops the session's callbacks: later events are ignored, running custom tool
+    /// handlers are cancelled, and pending host policy pre-checks end.
+    pub(crate) fn mark_disconnected(&self) {
+        self.disconnected.store(true, Ordering::SeqCst);
+        self.disconnect_notify.notify_waiters();
+        lock_std(&self.pending_external_tools).clear();
+        *lock_std(&self.host_policy_pre_check) = None;
+    }
+
+    /// Resolves once the session disconnects.
+    async fn wait_disconnected(&self) {
+        loop {
+            let notified = self.disconnect_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_disconnected() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     // ========================================================================
@@ -293,6 +527,11 @@ impl CopilotSession {
         // Structured output takes precedence over the legacy string response format.
         if let Some(schema) = options.response_schema.as_ref() {
             params["responseFormat"] = structured_response_format(schema);
+        }
+        // Unset options are omitted: protocol 4 runtimes reject `null` for them (for example
+        // `responseFormat: null`).
+        if let Some(params) = params.as_object_mut() {
+            params.retain(|_, value| !value.is_null());
         }
 
         let response = self.rpc_client.request("session.send", params, None).await?;
@@ -481,8 +720,12 @@ impl CopilotSession {
     // Event Dispatch (internal, called by CopilotClient)
     // ========================================================================
 
-    /// Dispatches a session event to all registered handlers.
-    pub(crate) async fn dispatch_event(&self, event: SessionEvent) {
+    /// Dispatches a session event: answers the runtime's broadcast requests (custom tool
+    /// calls, permission prompts, elicitations, commands, MCP OAuth) with the registered
+    /// handlers, then delivers the event to all subscribed handlers.
+    pub(crate) async fn dispatch_event(self: &Arc<Self>, event: SessionEvent) {
+        self.handle_broadcast_event(&event).await;
+
         // Dispatch to typed handlers
         {
             let handlers = self.typed_event_handlers.lock().await;
@@ -502,11 +745,464 @@ impl CopilotSession {
         }
     }
 
+    /// Starts the work for a broadcast request event. Handlers run on their own tasks, never
+    /// on the transport reader or the event dispatcher, because answering them takes RPCs.
+    async fn handle_broadcast_event(self: &Arc<Self>, event: &SessionEvent) {
+        if self.is_disconnected() {
+            return;
+        }
+        let data = &event.data;
+        match event.event_type.as_str() {
+            event_types::EXTERNAL_TOOL_REQUESTED => self.on_external_tool_requested(data).await,
+            event_types::EXTERNAL_TOOL_COMPLETED => self.on_external_tool_completed(data),
+            event_types::PERMISSION_REQUESTED => self.on_permission_requested(data).await,
+            event_types::ELICITATION_REQUESTED => self.on_elicitation_requested(data),
+            event_types::COMMAND_EXECUTE => self.on_command_execute(data),
+            event_types::MCP_OAUTH_REQUIRED => self.on_mcp_oauth_required(data),
+            _ => {}
+        }
+    }
+
+    /// `external_tool.requested`: runs the tool's handler and answers with
+    /// `session.tools.handlePendingToolCall`. Requests for tools this session has no
+    /// handler for (another client may own them), declaration-only tools
+    /// (`hasHandler: false`), and duplicate request IDs are ignored.
+    async fn on_external_tool_requested(self: &Arc<Self>, data: &Value) {
+        if data.get("hasHandler").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        let (Some(request_id), Some(tool_name)) =
+            (str_field(data, "requestId"), str_field(data, "toolName"))
+        else {
+            return;
+        };
+        let Some(handler) = self.get_tool_handler(tool_name).await else {
+            return;
+        };
+        let token = self.next_external_tool_token.fetch_add(1, Ordering::SeqCst);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        {
+            let mut pending = lock_std(&self.pending_external_tools);
+            if self.is_disconnected() || pending.contains_key(request_id) {
+                return;
+            }
+            pending.insert(
+                request_id.to_string(),
+                PendingExternalTool {
+                    token,
+                    _cancel: cancel_tx,
+                },
+            );
+        }
+        let invocation = ToolInvocation {
+            session_id: self.session_id.clone(),
+            tool_call_id: str_field(data, "toolCallId").unwrap_or_default().to_string(),
+            tool_name: tool_name.to_string(),
+            arguments: data.get("arguments").cloned().unwrap_or(Value::Null),
+        };
+        let session = Arc::clone(self);
+        let request_id = request_id.to_string();
+        tokio::spawn(async move {
+            session
+                .run_external_tool(request_id, token, invocation, handler, cancel_rx)
+                .await;
+        });
+    }
+
+    /// `external_tool.completed`: the call was answered (possibly by another client) or is
+    /// gone. A handler that is still running and has not claimed the request is cancelled.
+    fn on_external_tool_completed(&self, data: &Value) {
+        if let Some(request_id) = str_field(data, "requestId") {
+            // Dropping the entry cancels its handler.
+            lock_std(&self.pending_external_tools).remove(request_id);
+        }
+    }
+
+    /// Takes ownership of answering a pending custom tool call. Fails when the call was
+    /// cancelled, completed elsewhere, or the session disconnected. Claiming first means a
+    /// later `external_tool.completed` for our own answer is not mistaken for cancellation.
+    fn claim_external_tool(&self, request_id: &str, token: u64) -> bool {
+        let mut pending = lock_std(&self.pending_external_tools);
+        if self.is_disconnected() || pending.get(request_id).map(|p| p.token) != Some(token) {
+            return false;
+        }
+        pending.remove(request_id);
+        true
+    }
+
+    async fn run_external_tool(
+        self: Arc<Self>,
+        request_id: String,
+        token: u64,
+        invocation: ToolInvocation,
+        handler: ToolHandler,
+        cancel: oneshot::Receiver<()>,
+    ) {
+        let reporter = Arc::new(ToolProgressReporter {
+            rpc_client: Arc::clone(&self.rpc_client),
+            session_id: self.session_id.clone(),
+            request_id: request_id.clone(),
+            active: AtomicBool::new(true),
+            session_disconnected: Arc::clone(&self.disconnected),
+        });
+        let outcome = {
+            let _active = ActiveToolCall::register(
+                (self.session_id.clone(), invocation.tool_call_id.clone()),
+                reporter,
+            );
+            // The handler runs as its own task so a panic is reported as a tool error.
+            let arguments = invocation.arguments.clone();
+            let task = tokio::spawn(handler(arguments, invocation));
+            let abort = task.abort_handle();
+            tokio::select! {
+                joined = task => match joined {
+                    Ok(result) => Some(result),
+                    Err(e) if e.is_panic() => Some(Err(CopilotError::SessionError(
+                        "Tool handler panicked".to_string(),
+                    ))),
+                    Err(_) => None,
+                },
+                _ = cancel => {
+                    abort.abort();
+                    None
+                }
+            }
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        if !self.claim_external_tool(&request_id, token) {
+            return;
+        }
+        match outcome {
+            Ok(value) => {
+                let result = serde_json::to_value(normalize_tool_result(value))
+                    .unwrap_or_else(|_| Value::String(String::new()));
+                let params = serde_json::json!({
+                    "sessionId": self.session_id,
+                    "requestId": request_id,
+                    "result": result,
+                });
+                // A `{ "success": false }` answer (already answered or gone) is not an error.
+                if let Err(e) = self
+                    .rpc_client
+                    .request("session.tools.handlePendingToolCall", params, None)
+                    .await
+                {
+                    if self.is_disconnected() {
+                        return;
+                    }
+                    tracing::warn!("Tool result for request {} was not delivered: {}", request_id, e);
+                    // The runtime still waits on the call: answer it with the failure.
+                    self.answer_external_tool_error(&request_id, e.to_string(), 1)
+                        .await;
+                }
+            }
+            Err(e) => {
+                self.answer_external_tool_error(&request_id, e.to_string(), 2)
+                    .await;
+            }
+        }
+    }
+
+    /// Answers a custom tool call with an error, trying up to `attempts` times.
+    async fn answer_external_tool_error(&self, request_id: &str, message: String, attempts: u32) {
+        let mut message = error_text(message);
+        for attempt in 1..=attempts {
+            let params = serde_json::json!({
+                "sessionId": self.session_id,
+                "requestId": request_id,
+                "error": message,
+            });
+            match self
+                .rpc_client
+                .request("session.tools.handlePendingToolCall", params, None)
+                .await
+            {
+                Ok(_) => return,
+                Err(e) => {
+                    if attempt == attempts || self.is_disconnected() {
+                        tracing::warn!(
+                            "Tool error for request {} was not delivered: {}",
+                            request_id,
+                            e
+                        );
+                        return;
+                    }
+                    message = error_text(e.to_string());
+                }
+            }
+        }
+    }
+
+    /// `permission.requested`: asks the permission handler and answers with
+    /// `session.permissions.handlePendingPermissionRequest`. Requests a `permissionRequest`
+    /// hook already resolved, and all requests while no handler is registered, are ignored.
+    async fn on_permission_requested(self: &Arc<Self>, data: &Value) {
+        if data.get("resolvedByHook").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let Some(request_id) = str_field(data, "requestId") else {
+            return;
+        };
+        let Some(handler) = self.permission_handler.lock().await.clone() else {
+            return;
+        };
+        let request = data.get("permissionRequest").cloned().unwrap_or(Value::Null);
+        let session = Arc::clone(self);
+        let request_id = request_id.to_string();
+        tokio::spawn(async move {
+            session
+                .run_permission_request(request_id, request, handler)
+                .await;
+        });
+    }
+
+    async fn run_permission_request(
+        self: Arc<Self>,
+        request_id: String,
+        request: Value,
+        handler: PermissionHandlerFn,
+    ) {
+        let outcome = match serde_json::from_value::<PermissionRequest>(request) {
+            Ok(request) => match tokio::spawn(handler(request, self.session_id.clone())).await {
+                Ok(result) => result,
+                Err(e) => Err(CopilotError::SessionError(format!(
+                    "Permission handler failed: {}",
+                    e
+                ))),
+            },
+            Err(e) => Err(CopilotError::Serialization(e.to_string())),
+        };
+        if self.is_disconnected() {
+            return;
+        }
+        let unavailable = serde_json::json!({
+            "sessionId": self.session_id,
+            "requestId": request_id,
+            "result": { "kind": "user-not-available" },
+        });
+        let params = match outcome {
+            Ok(result) => {
+                let Some(kind) = result.kind.wire_kind() else {
+                    return;
+                };
+                let mut params = serde_json::json!({
+                    "sessionId": self.session_id,
+                    "requestId": request_id,
+                    "result": { "kind": kind },
+                });
+                if let Some(context) = result.decision_context {
+                    params["decisionContext"] = context;
+                }
+                params
+            }
+            Err(e) => {
+                tracing::warn!("Permission handler failed for request {}: {}", request_id, e);
+                let _ = self
+                    .rpc_client
+                    .request(
+                        "session.permissions.handlePendingPermissionRequest",
+                        unavailable,
+                        None,
+                    )
+                    .await;
+                return;
+            }
+        };
+        // A `{ "success": false }` answer (another client answered first) is not an error.
+        if let Err(e) = self
+            .rpc_client
+            .request(
+                "session.permissions.handlePendingPermissionRequest",
+                params,
+                None,
+            )
+            .await
+        {
+            if self.is_disconnected() {
+                return;
+            }
+            tracing::warn!(
+                "Permission decision for request {} was not delivered: {}",
+                request_id,
+                e
+            );
+            let _ = self
+                .rpc_client
+                .request(
+                    "session.permissions.handlePendingPermissionRequest",
+                    unavailable,
+                    None,
+                )
+                .await;
+        }
+    }
+
+    /// `elicitation.requested`: asks the elicitation handler and answers with
+    /// `session.ui.handlePendingElicitation` (`cancel` when the handler fails). Ignored while
+    /// no handler is registered.
+    fn on_elicitation_requested(self: &Arc<Self>, data: &Value) {
+        let Some(handler) = lock_std(&self.elicitation_handler).clone() else {
+            return;
+        };
+        let Some(request_id) = str_field(data, "requestId") else {
+            return;
+        };
+        let context = ElicitationContext {
+            session_id: self.session_id.clone(),
+            message: str_field(data, "message").unwrap_or_default().to_string(),
+            requested_schema: data
+                .get("requestedSchema")
+                .and_then(Value::as_object)
+                .map(|schema| schema.clone().into_iter().collect()),
+            mode: str_field(data, "mode").map(str::to_string),
+            elicitation_source: str_field(data, "elicitationSource").map(str::to_string),
+            url: str_field(data, "url").map(str::to_string),
+        };
+        let session = Arc::clone(self);
+        let request_id = request_id.to_string();
+        tokio::spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || (handler.0)(context)).await;
+            if session.is_disconnected() {
+                return;
+            }
+            let cancel = serde_json::json!({
+                "sessionId": session.session_id,
+                "requestId": request_id,
+                "result": { "action": "cancel" },
+            });
+            let params = match outcome {
+                Ok(Ok(result)) => {
+                    let mut answer = serde_json::json!({ "action": result.action });
+                    if let Some(content) = result.content {
+                        answer["content"] = Value::Object(content.into_iter().collect());
+                    }
+                    serde_json::json!({
+                        "sessionId": session.session_id,
+                        "requestId": request_id,
+                        "result": answer,
+                    })
+                }
+                _ => cancel.clone(),
+            };
+            if session
+                .rpc_client
+                .request("session.ui.handlePendingElicitation", params, None)
+                .await
+                .is_err()
+                && !session.is_disconnected()
+            {
+                let _ = session
+                    .rpc_client
+                    .request("session.ui.handlePendingElicitation", cancel, None)
+                    .await;
+            }
+        });
+    }
+
+    /// `command.execute`: runs the registered slash command handler and answers with
+    /// `session.commands.handlePendingCommand` (with `error` when it fails or when no
+    /// handler is registered for the command).
+    fn on_command_execute(self: &Arc<Self>, data: &Value) {
+        let Some(request_id) = str_field(data, "requestId") else {
+            return;
+        };
+        let command_name = str_field(data, "commandName").unwrap_or_default().to_string();
+        let handler = lock_std(&self.command_handlers).get(&command_name).cloned();
+        let context = CommandContext {
+            session_id: self.session_id.clone(),
+            command: str_field(data, "command").unwrap_or_default().to_string(),
+            command_name: command_name.clone(),
+            args: str_field(data, "args").unwrap_or_default().to_string(),
+        };
+        let session = Arc::clone(self);
+        let request_id = request_id.to_string();
+        tokio::spawn(async move {
+            let error = match handler {
+                None => Some(format!("Unknown command: {}", command_name)),
+                Some(handler) => {
+                    match tokio::task::spawn_blocking(move || (handler.0)(context)).await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(error_text(e.to_string())),
+                        Err(e) => Some(error_text(e.to_string())),
+                    }
+                }
+            };
+            if session.is_disconnected() {
+                return;
+            }
+            let mut params = serde_json::json!({
+                "sessionId": session.session_id,
+                "requestId": request_id,
+            });
+            if let Some(error) = error {
+                params["error"] = Value::String(error);
+            }
+            if let Err(e) = session
+                .rpc_client
+                .request("session.commands.handlePendingCommand", params, None)
+                .await
+            {
+                tracing::warn!("Command result for request {} was not delivered: {}", request_id, e);
+            }
+        });
+    }
+
+    /// `mcp.oauth_required`: asks the MCP auth handler for a token and answers with
+    /// `session.mcp.oauth.handlePendingRequest` (`cancelled` when it fails or returns an
+    /// empty token). Ignored while no handler is registered.
+    fn on_mcp_oauth_required(self: &Arc<Self>, data: &Value) {
+        let Some(handler) = lock_std(&self.mcp_auth_handler).clone() else {
+            return;
+        };
+        let Some(request_id) = str_field(data, "requestId") else {
+            return;
+        };
+        let args = ProviderTokenArgs {
+            session_id: self.session_id.clone(),
+        };
+        let session = Arc::clone(self);
+        let request_id = request_id.to_string();
+        tokio::spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || (handler.0)(args)).await;
+            if session.is_disconnected() {
+                return;
+            }
+            let cancelled = serde_json::json!({
+                "sessionId": session.session_id,
+                "requestId": request_id,
+                "result": { "kind": "cancelled" },
+            });
+            let params = match outcome {
+                Ok(Ok(token)) if !token.is_empty() => serde_json::json!({
+                    "sessionId": session.session_id,
+                    "requestId": request_id,
+                    "result": { "kind": "token", "accessToken": token },
+                }),
+                _ => cancelled.clone(),
+            };
+            if session
+                .rpc_client
+                .request("session.mcp.oauth.handlePendingRequest", params, None)
+                .await
+                .is_err()
+                && !session.is_disconnected()
+            {
+                let _ = session
+                    .rpc_client
+                    .request("session.mcp.oauth.handlePendingRequest", cancelled, None)
+                    .await;
+            }
+        });
+    }
+
     // ========================================================================
     // Tool Registration
     // ========================================================================
 
-    /// Registers a tool handler.
+    /// Registers a tool handler. It answers the runtime's `external_tool.requested` events
+    /// for this tool name.
     pub async fn register_tool(&self, name: &str, handler: ToolHandler) {
         let mut handlers = self.tool_handlers.lock().await;
         handlers.insert(name.to_string(), handler);
@@ -531,29 +1227,68 @@ impl CopilotSession {
     // Permission Handler
     // ========================================================================
 
-    /// Registers a permission request handler.
+    /// Registers a permission request handler. It answers the runtime's
+    /// `permission.requested` events.
+    ///
+    /// The runtime only sends permission prompts to a session created with
+    /// `permissions.request: true`: set `on_permission_request` (or `request_permission:
+    /// Some(true)`) on the session config when you register the handler after creation.
     pub async fn register_permission_handler(&self, handler: PermissionHandlerFn) {
         let mut h = self.permission_handler.lock().await;
         *h = Some(handler);
     }
 
-    /// Handles an incoming permission request from the server.
-    pub(crate) async fn handle_permission_request(
-        &self,
-        request: Value,
-    ) -> Result<PermissionRequestResult, CopilotError> {
-        let handler = self.permission_handler.lock().await;
-        if let Some(ref h) = *handler {
-            let perm_request: PermissionRequest = serde_json::from_value(request)
-                .map_err(|e| CopilotError::Serialization(e.to_string()))?;
-            h(perm_request, self.session_id.clone()).await
-        } else {
-            Ok(PermissionRequestResult {
-                kind: PermissionResultKind::DeniedNoApprovalRuleAndCouldNotRequestFromUser,
-                rules: None,
-                decision_context: None,
-            })
+    // ========================================================================
+    // Elicitation, Commands, MCP OAuth, Host Policy (installed from the config)
+    // ========================================================================
+
+    /// Installs the elicitation handler declared on the session config.
+    pub(crate) fn set_elicitation_handler(&self, handler: ElicitationHandlerFn) {
+        *lock_std(&self.elicitation_handler) = Some(handler);
+    }
+
+    /// Installs the slash command handlers declared on the session config.
+    pub(crate) fn set_command_handlers(&self, commands: &[CommandDefinition]) {
+        let mut handlers = lock_std(&self.command_handlers);
+        for command in commands {
+            handlers.insert(command.name.clone(), command.handler.clone());
         }
+    }
+
+    /// Installs the MCP OAuth handler declared on the session config.
+    pub(crate) fn set_mcp_auth_handler(&self, handler: McpAuthHandlerFn) {
+        *lock_std(&self.mcp_auth_handler) = Some(handler);
+    }
+
+    /// Installs the host policy pre-check callback declared on the session config.
+    pub(crate) fn set_host_policy_pre_check(&self, handler: HostPolicyPreCheckHandlerFn) {
+        *lock_std(&self.host_policy_pre_check) = Some(handler);
+    }
+
+    /// Answers a `hostPolicy.preCheck` request with the session's pre-check callback.
+    /// Without a callback the request fails with JSON-RPC error -32600; a disconnect ends
+    /// a pending callback.
+    pub(crate) async fn handle_host_policy_pre_check(
+        &self,
+        params: Value,
+    ) -> Result<Value, CopilotError> {
+        let handler = lock_std(&self.host_policy_pre_check).clone();
+        let Some(handler) = handler.filter(|_| !self.is_disconnected()) else {
+            return Err(host_policy_owner_unavailable());
+        };
+        let request: HostPolicyPreCheckRequest = serde_json::from_value(params)
+            .map_err(|e| CopilotError::Serialization(e.to_string()))?;
+        let result = tokio::select! {
+            result = (handler.0)(request) => result.map_err(|e| {
+                CopilotError::SessionError(format!("Host policy pre-check failed: {}", e))
+            })?,
+            _ = self.wait_disconnected() => {
+                return Err(CopilotError::SessionError(
+                    "Host policy pre-check ended: the session disconnected".to_string(),
+                ));
+            }
+        };
+        serde_json::to_value(result).map_err(|e| CopilotError::Serialization(e.to_string()))
     }
 
     // ========================================================================
@@ -770,10 +1505,7 @@ impl CopilotSession {
         }
 
         // Drop this session's GitHub token provider registration
-        if let Some((registration_id, registry)) = self.github_token_registration.lock().await.take()
-        {
-            registry.lock().await.remove(&registration_id);
-        }
+        self.release_github_token_registration().await;
 
         // Clear all handlers
         {
@@ -802,6 +1534,10 @@ impl CopilotSession {
             let _ = cancel.send(());
         }
         *self.memory_store.lock().await = None;
+        *lock_std(&self.elicitation_handler) = None;
+        lock_std(&self.command_handlers).clear();
+        *lock_std(&self.mcp_auth_handler) = None;
+        self.mark_disconnected();
 
         Ok(())
     }
@@ -869,6 +1605,40 @@ impl CopilotSession {
         serde_json::from_value(response).map_err(|e| CopilotError::Serialization(e.to_string()))
     }
 
+    /// Gets the session's permission capabilities (`session.permissions.getCapabilities`).
+    /// Experimental.
+    pub async fn get_permission_capabilities(
+        &self,
+    ) -> Result<PermissionsCapabilities, CopilotError> {
+        let params = serde_json::json!({ "sessionId": self.session_id });
+        let response = self
+            .rpc_client
+            .request("session.permissions.getCapabilities", params, None)
+            .await?;
+        serde_json::from_value(response).map_err(|e| CopilotError::Serialization(e.to_string()))
+    }
+
+    /// Applies a patch of permission policy fields (`session.permissions.configure`); only
+    /// the fields that are set are sent. Experimental.
+    pub async fn configure_permissions(
+        &self,
+        params: PermissionsConfigureParams,
+    ) -> Result<PermissionsConfigureResult, CopilotError> {
+        let mut params = serde_json::to_value(params)
+            .map_err(|e| CopilotError::Serialization(e.to_string()))?;
+        if let Some(params) = params.as_object_mut() {
+            params.insert(
+                "sessionId".to_string(),
+                Value::String(self.session_id.clone()),
+            );
+        }
+        let response = self
+            .rpc_client
+            .request("session.permissions.configure", params, None)
+            .await?;
+        serde_json::from_value(response).map_err(|e| CopilotError::Serialization(e.to_string()))
+    }
+
     /// Records the GitHub token provider registration owned by this session.
     pub(crate) async fn set_github_token_registration(
         &self,
@@ -877,5 +1647,13 @@ impl CopilotSession {
     ) {
         let mut registration = self.github_token_registration.lock().await;
         *registration = Some((registration_id, registry));
+    }
+
+    /// Removes this session's GitHub token provider registration, if any.
+    pub(crate) async fn release_github_token_registration(&self) {
+        let registration = self.github_token_registration.lock().await.take();
+        if let Some((registration_id, registry)) = registration {
+            registry.lock().await.remove(&registration_id);
+        }
     }
 }

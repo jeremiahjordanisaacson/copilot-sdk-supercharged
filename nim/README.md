@@ -96,7 +96,7 @@ let session = await client.createSession(newSessionConfig(
 ))
 ```
 
-Elicitation requests also pass `requestId` and the opaque `meta` (`_meta`) through to the `ElicitationRequest` your `elicitationHandler` receives.
+Elicitation requests pass `requestId` and the opaque `meta` (`_meta`) through to the `ElicitationContext` your `onElicitationRequest` handler receives (see [Permission and UI Handlers](#permission-and-ui-handlers)).
 
 ## What's New in v3.0.0
 
@@ -264,7 +264,7 @@ except CopilotRpcError as e:
 
 - The runtime-supervised AHP host (`startAhpHost`, the `ahp.*` / `host.*` RPC families) is not implemented: it is an experimental upstream surface that depends on the runtime's in-process hosting library.
 - In-process native runtime hosting is not the default connection. The SDK keeps spawning the Copilot CLI over stdio (`cliUrl` remains unsupported).
-- Server requests are answered synchronously on the reader thread, so `shellAuthentication.cancel` cannot interrupt a handler that is already running; the cancellation is acknowledged.
+- Server requests are answered synchronously on the thread that started the client, so `shellAuthentication.cancel` cannot interrupt a handler that is already running; the cancellation is acknowledged.
 - The `connect` handshake is only sent when `clientInfo` is set; otherwise the SDK uses `ping` as before.
 
 ## Architecture
@@ -351,21 +351,40 @@ let resumed = await client.resumeSession(newResumeSessionConfig(
 ### Session Lifecycle
 
 ```nim
-await session.disconnect()  # Graceful disconnect
+await session.disconnect()  # Graceful disconnect (session.detach); the session stays resumable
 await session.destroy()     # Release server resources
 await session.abort()       # Abort current turn
 ```
 
+`sendAndWait` waits for the `session.idle` event that ends the turn (60 seconds by default;
+`timeoutMs = 0` waits forever) and returns the last assistant message plus the turn's events in
+`rawEvents`. A `session.error` event raises `IOError`.
+
 ## Defining Tools
+
+Declare tools on the session (`tools` in `newSessionConfig`) or register them on the client
+before creating sessions. SDK protocol 4 declares the tools of each session in
+`session.create` / `session.resume` (`tools.definitions`, with `hasHandler: true` for tools
+with a handler). The runtime asks for a call with the session event `external_tool.requested`;
+the SDK runs the handler and answers with `session.tools.handlePendingToolCall` (the returned
+string, or an `error` when the handler raises). Calls for tools without a handler in this
+client are left for the client that owns them. The runtime only runs custom tools when a
+permission handler approves them, so also set `onPermissionRequest` (see
+[Permission and UI Handlers](#permission-and-ui-handlers)).
 
 ### Using `defineTool` Template
 
 ```nim
+import std/times
+
 let tool = defineTool("get_time", "Returns current time", @[]):
-  import std/times
   $now()
 
-await client.registerTool(tool)
+let session = await client.createSession(newSessionConfig(
+  tools = @[tool],
+  onPermissionRequest = proc(req: PermissionRequest): PermissionResult =
+    PermissionResult(kind: prkApproveOnce),
+))
 ```
 
 ### With Parameters
@@ -391,6 +410,11 @@ await client.defineTool(
       else: $(%*{"result": a / b})
     else: $(%*{"error": "Unknown operation"})
 )
+# Tools registered on the client are declared for the sessions created or resumed afterwards.
+let session = await client.createSession(newSessionConfig(
+  onPermissionRequest = proc(req: PermissionRequest): PermissionResult =
+    PermissionResult(kind: prkApproveOnce),
+))
 ```
 
 ### Tool with newTool Constructor
@@ -410,28 +434,201 @@ let tool = newTool(
 await client.registerTool(tool)
 ```
 
+A handler of type `ToolInvocationHandler` (`proc(params: JsonNode; invocation: ToolInvocation): string`,
+also accepted by `newTool`) receives the `ToolInvocation` too: `sessionId`, `toolCallId`,
+`requestId`, `toolName`, `arguments`, and `reportProgress` (see
+[Tool progress](#tool-progress-experimental)).
+
 ## Permission and UI Handlers
 
+Set `onPermissionRequest` on the session config. The SDK then sends `permissions.request: true`,
+receives each prompt as a `permission.requested` session event, and answers it with
+`session.permissions.handlePendingPermissionRequest`. Return a `PermissionResult` with an SDK
+protocol 4 decision: `prkApproveOnce`, `prkApproveForSession`, `prkReject` (optional
+`feedback`), `prkUserNotAvailable`, or `prkNoResult` (leave the request unanswered, for example
+for another client). A handler that raises is answered with `user-not-available`; requests
+already resolved by a `permissionRequest` hook are not passed to the handler. The
+`PermissionRequest` carries `kind` (for example `"custom-tool"`, `"read"`, `"write"`,
+`"shell"`), `requestId`, `toolCallId`, `toolName`, and the full request in `data`. Without a
+permission handler the runtime denies custom tools.
+
 ```nim
-# Auto-approve all tool calls
+let session = await client.createSession(newSessionConfig(
+  onPermissionRequest = proc(req: PermissionRequest): PermissionResult =
+    echo "Permission for ", req.kind, " ", req.toolName
+    if req.kind in ["custom-tool", "read"]: PermissionResult(kind: prkApproveOnce)
+    else: PermissionResult(kind: prkReject),
+))
+```
+
+The client-wide `client.permissionHandler` (`PermissionDecision`) still works for every
+session: the legacy `pdAllow` is sent as `approve-once` and `pdDeny` as `reject`. A session's
+`onPermissionRequest` takes precedence.
+
+```nim
 client.permissionHandler = proc(req: PermissionRequest): PermissionDecision =
   echo "Allowing: ", req.toolName
   pdAllow
 
-# Handle user input requests
+# ask_user questions, answered through the `userInput.request` callback.
+# Prefer SessionConfig.onUserInputRequest, which can also answer with images.
 client.userInputHandler = proc(req: UserInputRequest): string =
-  echo req.prompt
+  echo req.question
   stdout.write("> ")
   stdin.readLine()
-
-# Handle elicitation
-client.elicitationHandler = proc(req: ElicitationRequest): string =
-  echo req.message
-  for i, opt in req.options:
-    echo "  ", i + 1, ") ", opt
-  stdout.write("Choice: ")
-  stdin.readLine()
 ```
+
+Elicitations (`elicitation.requested` events) are answered by the session's
+`onElicitationRequest` (the SDK sends `interaction.requestElicitation` for you) with
+`session.ui.handlePendingElicitation`: return an `ElicitationResult` with `action` `"accept"`
+(and the form `content`), `"decline"`, or `"cancel"`; a handler that raises answers `cancel`.
+The `ElicitationContext` carries `message`, `requestedSchema`, `mode`, `url`, `requestId`, and
+`meta` (`_meta`). The client-wide `client.elicitationHandler` is not called by SDK protocol 4
+runtimes and is kept only so existing code compiles.
+
+Slash commands with handlers go in `commands` (a seq of `CommandDefinition`): they are
+declared as `interaction.commands`, and a `command.execute` event runs the handler and is
+answered with `session.commands.handlePendingCommand` (with `error` when the handler raises or
+the command is unknown).
+
+```nim
+let session = await client.createSession(newSessionConfig(
+  onElicitationRequest = proc(ctx: ElicitationContext): ElicitationResult =
+    echo ctx.message
+    ElicitationResult(action: "decline"),
+  commands = @[CommandDefinition(name: "deploy", description: "Deploy the current branch",
+    handler: proc(ctx: CommandContext) = echo "deploying ", ctx.args)],
+))
+```
+
+MCP servers that need OAuth credentials from the host are handled by `onMcpAuthRequest`
+(`McpAuthHandler`): after the session opens, the SDK registers interest in `mcp.oauth_required`
+events (`session.eventLog.registerInterest`), calls the handler with `ProviderTokenArgs`
+(`sessionId`, the server's `serverUrl`, and the requested `scopes`), and answers
+`session.mcp.oauth.handlePendingRequest` with the returned access token, or `cancelled` when
+the handler raises or returns an empty string.
+
+Messages from the CLI are processed by the async dispatcher of the thread that called
+`client.start` (`waitFor` / `await`), so handlers run on that thread; keep using the client
+from it.
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+These options track the Microsoft Copilot SDK 2.0.3-preview.1 through preview.5. Each is a new
+named argument of `newSessionConfig` (or a new procedure) with a default that sends nothing, so
+existing code is unaffected.
+
+### Tool progress (experimental)
+
+A tool handler that receives the `ToolInvocation` can report progress with
+`invocation.reportProgress(message)`. The SDK sends `session.tools.reportProgress
+{sessionId, requestId, message}` and the runtime turns it into a `tool.execution_progress`
+session event (`toolCallId`, `progressMessage`; decode it with
+`parseToolExecutionProgressData`). Reporting is best effort: failures, including runtimes
+without the method (Copilot CLI 1.0.113 answers method-not-found), are ignored and never fail
+the tool call. Calls do nothing after the handler returns (even if you kept the invocation)
+and after the session disconnects.
+
+```nim
+let build = newTool("build_project", "Builds the project", @[],
+  proc(params: JsonNode; invocation: ToolInvocation): string =
+    invocation.reportProgress("compiling")
+    # ... long-running work ...
+    invocation.reportProgress("linking")
+    "build succeeded")
+
+session.on("tool.execution_progress", proc(event: SessionEvent) =
+  let progress = parseToolExecutionProgressData(event.data)
+  echo progress.toolCallId, ": ", progress.progressMessage
+)
+```
+
+### MCP tool deferral
+
+`mcpServerOptions` maps a server name in `mcpServersJson` to `McpServerOptions`, whose
+`deferTools` is sent as that server's `deferTools`, for local (stdio) and remote (HTTP/SSE)
+servers alike. `mdtNever` keeps the server's tools in the model's initial tool list even when
+tool search is enabled; `mdtAuto` lets the runtime defer them behind tool search; `mdtDefault`
+(the default) sends nothing and uses the runtime default.
+
+```nim
+let session = await client.createSession(newSessionConfig(
+  mcpServersJson = """{"github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/", "tools": ["*"]}}""",
+  mcpServerOptions = {"github": McpServerOptions(deferTools: mdtNever)}.toTable,
+))
+```
+
+### Extension sources and host extension paths
+
+`extensionSources` (`some(ExtensionSources(...))`, sent as `extensionSources`) selects the
+extension discovery sources `user`, `project`, and `plugins`; only the sources you set are
+sent, so `plugins: some(false)` alone excludes plugin extension processes. `extensionPaths`
+(`some(@[...])`, sent as `extensionPaths`) supplies standalone `extension.mjs`,
+`extension.cjs`, or `extension.js` modules trusted by the host; it is sent whenever it is
+`some`, including an empty list, which on resume removes previously supplied entries. Relative
+paths resolve against the session working directory. Neither option enables extensions or
+grants trust, warm resumes cannot change source overrides, and both require a supporting
+runtime.
+
+```nim
+let session = await client.createSession(newSessionConfig(
+  extensionSources = some(ExtensionSources(plugins: some(false))),
+  extensionPaths = some(@["./tools/extension.mjs"]),
+))
+```
+
+### Host policy pre-check (experimental)
+
+`hostPolicyPreCheck = some(HostPolicyPreCheckOptions(policyRevision: ..., onRequest: ...))`
+lets your host policy approve eligible path, read, and custom-tool requests before the
+Assisted Permissions judge runs. It is never sent in the create or resume payload: after the
+session opens, the SDK calls `session.permissions.getCapabilities` and, only when the runtime
+reports `hostPolicyPreCheck: true`, declares the pre-check with
+`session.permissions.configure`. The runtime then calls `onRequest` (`hostPolicy.preCheck`)
+with a `HostPolicyPreCheckRequest`; return `hpdApprove` to let the request proceed or
+`hpdDefer` to hand it to the normal Assisted Permissions flow, with the revision you decided
+under. The callback must decide without prompting and without side effects. Re-supply the
+option on resume; unsupported and remote runtimes ignore it. `session.getPermissionCapabilities()`
+and `session.configurePermissions(%*{...})` are also available directly.
+
+```nim
+let session = await client.createSession(newSessionConfig(
+  hostPolicyPreCheck = some(HostPolicyPreCheckOptions(
+    policyRevision: 3,
+    onRequest: proc(req: HostPolicyPreCheckRequest): HostPolicyPreCheckResult =
+      let decision = if req.permissionRequest{"kind"}.getStr() == "read": hpdApprove
+                     else: hpdDefer
+      HostPolicyPreCheckResult(decision: decision, policyRevision: req.policyRevision),
+  )),
+))
+```
+
+### Runtime command catalog (experimental)
+
+`client.listCommands(includeUnavailable = some(true))` calls the server-scoped `commands.list`
+(`includeUnavailable` also lists commands that are not available right now;
+`forgeAgentEnabled` is the other optional filter) and returns `{"commands": [...]}`, each entry
+with `name`, `description`, `kind`, `allowDuringAgentExecution`, and optional metadata such as
+`aliases` and `input`. This is the runtime's catalog, not the commands a session registers.
+
+```nim
+let catalog = await client.listCommands(includeUnavailable = some(true))
+for command in catalog["commands"]:
+  echo "/", command["name"].getStr(), ": ", command["description"].getStr()
+```
+
+### Context board consolidation prompt (experimental)
+
+`client.getContextBoardConsolidationPrompt()` calls `contextBoard.getConsolidationPrompt` and
+returns the runtime-owned instructions for an agent that consolidates a session context board.
+
+### Event `occurredAt`
+
+`SessionEvent.occurredAt` (`occurredAt`, ISO 8601) is set on copies of events recorded later,
+such as a sub-agent's event forwarded to its parent: `timestamp` is when the copy was recorded
+and `occurredAt` is when the event originally happened. It is empty when the runtime does not
+send it. `SessionEvent.eventType` holds the event type string for every event, including types
+without a `SessionEventKind` (`sekUnknown`), and `session.on` subscribes by that type.
 
 ## Per-Session Authentication
 
@@ -609,8 +806,17 @@ See the [cookbook/](cookbook/) directory for practical recipes:
 | `Tool` | Tool definition with handler |
 | `ToolParameter` | Single tool parameter descriptor |
 | `SessionEvent` | Server event with kind and data |
-| `PermissionRequest` | Permission request from server |
-| `PermissionDecision` | Allow or deny permission |
+| `PermissionRequest` | Permission request from server (`kind`, `requestId`, `data`, ...) |
+| `PermissionResult` / `PermissionResultKind` | SDK protocol 4 permission decision for `onPermissionRequest` |
+| `PermissionDecision` | Legacy allow or deny for `client.permissionHandler` |
+| `ToolInvocation` | A tool call passed to a `ToolInvocationHandler`, with `reportProgress` |
+| `ElicitationContext` / `ElicitationResult` | Elicitation request and answer for `onElicitationRequest` |
+| `CommandDefinition` / `CommandContext` | Slash command with handler, and its invocation |
+| `ExtensionSources` | Extension discovery sources (`extensionSources`) |
+| `McpServerOptions` / `McpDeferTools` | Per-server MCP options such as `deferTools` |
+| `HostPolicyPreCheckOptions` | Host policy pre-check callback and revision (experimental) |
+| `PermissionsCapabilities` | Result of `getPermissionCapabilities` |
+| `ToolExecutionProgressData` | Data of a `tool.execution_progress` event |
 | `ConnectionState` | Client connection state enum |
 | `ClientMode` | `cmCodingAgent` (default) or `cmEmpty` |
 | `ClientInfo` | Integrating application identity for `connect` |
@@ -636,8 +842,11 @@ See the [cookbook/](cookbook/) directory for practical recipes:
 | `client.stop` | Stop CLI and clean up |
 | `client.createSession` | Create a new conversation |
 | `client.resumeSession` | Resume an existing conversation |
-| `client.registerTools` | Register tools for the model |
+| `client.registerTools` | Register tools declared for the sessions created afterwards |
 | `client.defineTool` | Define and register a tool |
+| `client.listCommands` | Runtime slash command catalog (`commands.list`, experimental) |
+| `client.getContextBoardConsolidationPrompt` | Context board consolidation instructions (experimental) |
+| `client.attachTransport` / `client.processMessage` | Drive the client over your own transport (advanced, tests) |
 | `client.clearManagedSettingsCache` | Clear cached managed settings |
 | `client.mcpSecretsSave` | Save an MCP credential in the runtime secret store |
 | `client.mcpSecretsDelete` | Delete an MCP credential |
@@ -653,6 +862,9 @@ See the [cookbook/](cookbook/) directory for practical recipes:
 | `session.switchAutoTier` | Switch the Auto routing tier |
 | `session.recheckPolicyHelper` | Re-run the Policy Helper |
 | `session.setPermissionMode` | Set the permission mode |
+| `session.getPermissionCapabilities` | Permission capabilities (`session.permissions.getCapabilities`, experimental) |
+| `session.configurePermissions` | Patch permission policy (`session.permissions.configure`, experimental) |
+| `invocation.reportProgress` | Report tool progress (`session.tools.reportProgress`, experimental) |
 | `session.getState` | Serialize session state |
 | `groupSessionParams` | Translate a flat session payload to protocol 4 groups |
 | `defineTool` (template) | Inline tool definition |

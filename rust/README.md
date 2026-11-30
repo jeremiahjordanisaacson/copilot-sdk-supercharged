@@ -288,14 +288,18 @@ let resumed = client.resume_session(ResumeSessionConfig {
 
 ## Custom Tools
 
-You can register custom tools that the Copilot agent can invoke during a session:
+Declare a tool with its handler on the session config. The SDK registers the handler before
+the session is returned and declares the tool with `hasHandler: true`. Under SDK protocol 4 the
+runtime asks for a tool call with the broadcast session event `external_tool.requested`; the SDK
+runs the handler on its own task and answers with `session.tools.handlePendingToolCall` (the
+result, or an `error` when the handler returns `Err`). The runtime only runs custom tools when a
+permission handler approves them, so also set `on_permission_request` (see
+[Permission Handling](#permission-handling)).
 
 ```rust
 use copilot_sdk::*;
-use std::sync::Arc;
 
-// Define a tool
-let tool_def = ToolDefinition {
+let get_weather = ToolDefinition {
     name: "get_weather".to_string(),
     description: Some("Get weather for a location".to_string()),
     parameters: Some(serde_json::json!({
@@ -308,12 +312,7 @@ let tool_def = ToolDefinition {
         },
         "required": ["location"]
     })),
-    ..Default::default()
-};
-
-// Create a handler
-let handler: ToolHandler = Arc::new(|args, _invocation| {
-    Box::pin(async move {
+    handler: Some(ToolHandlerFn::new(|args, _invocation| async move {
         let location = args.get("location")
             .and_then(|v| v.as_str())
             .unwrap_or("Unknown");
@@ -322,58 +321,89 @@ let handler: ToolHandler = Arc::new(|args, _invocation| {
             "temperature": 72,
             "condition": "sunny"
         }))
-    })
-});
-
-// Create session with the tool
-let config = SessionConfig {
-    tools: Some(vec![tool_def.clone()]),
+    })),
     ..Default::default()
 };
-let session = client.create_session(config).await?;
 
-// Register the handler
-session.register_tool("get_weather", handler).await;
+let session = client.create_session(SessionConfig {
+    tools: Some(vec![get_weather]),
+    on_permission_request: Some(PermissionRequestHandlerFn::approve_all()),
+    ..Default::default()
+}).await?;
 ```
+
+You can still declare the tool without a handler and register one after creation with
+`session.register_tool(name, handler)` (a `ToolHandler`); such tools are declared without
+`hasHandler`. A handler result can be a string, any JSON value, or a `ToolResultObject`.
+Requests for tools this session has no handler for are left for the client that owns them,
+and `external_tool.completed` cancels a handler that is still running (its future is dropped).
 
 ## Permission Handling
 
-Register a handler to approve or deny permission requests from the agent:
+Set `on_permission_request` on `SessionConfig` (or `ResumeSessionConfig`). The SDK then sends
+`permissions.request: true`, receives each prompt as a `permission.requested` session event,
+calls the handler, and answers with `session.permissions.handlePendingPermissionRequest`.
+Without a permission handler the runtime denies custom tools.
+
+Return one of the SDK protocol 4 decisions in `PermissionRequestResult::kind`:
+`PermissionResultKind::ApproveOnce`, `ApproveForSession`, `Reject`, `UserNotAvailable`, or
+`NoResult` (leave the request unanswered, for example for another client). The legacy values
+still compile and are mapped on the wire: `Approved` is sent as `approve-once`, and
+`DeniedByRules`, `DeniedNoApprovalRuleAndCouldNotRequestFromUser`, and
+`DeniedInteractivelyByUser` are sent as `reject`. A handler that returns `Err` is answered with
+`user-not-available`. Requests already resolved by a `permissionRequest` hook are not passed to
+the handler. `rules` has no protocol 4 equivalent and is not sent; `decision_context` is sent as
+`decisionContext`.
 
 ```rust
 use copilot_sdk::*;
-use std::sync::Arc;
 
-let perm_handler: PermissionHandlerFn = Arc::new(|request, session_id| {
-    Box::pin(async move {
-        println!("Permission request from session {}: {:?}", session_id, request.kind);
-        // Auto-approve read operations
-        if request.kind == PermissionKind::Read {
+let session = client.create_session(SessionConfig {
+    on_permission_request: Some(PermissionRequestHandlerFn::new(
+        |request: PermissionRequest, session_id: String| async move {
+            println!("Permission request from session {}: {:?}", session_id, request.kind);
+            // Approve reads and our own custom tools; reject everything else.
+            let kind = match request.kind {
+                PermissionKind::Read | PermissionKind::CustomTool => {
+                    PermissionResultKind::ApproveOnce
+                }
+                _ => PermissionResultKind::Reject,
+            };
             Ok(PermissionRequestResult {
-                kind: PermissionResultKind::Approved,
+                kind,
                 rules: None,
                 decision_context: None,
             })
-        } else {
-            Ok(PermissionRequestResult {
-                kind: PermissionResultKind::DeniedInteractivelyByUser,
-                rules: None,
-                decision_context: None,
-            })
-        }
-    })
-});
-
-session.register_permission_handler(perm_handler).await;
+        },
+    )),
+    ..Default::default()
+}).await?;
 ```
+
+`PermissionKind` covers every request kind the runtime sends (`Shell`, `Write`, `Read`, `Mcp`,
+`Url`, `CustomTool`, `Memory`, `Hook`, `ExtensionManagement`, `Workflow`,
+`ExtensionPermissionAccess`, `ExtensionEnvAccess`); kinds added by newer runtimes arrive as
+`Unknown`. The kind-specific fields are in `request.extra`.
+
+A handler registered after creation with `session.register_permission_handler(handler)` (a
+`PermissionHandlerFn`) works too, but the runtime only sends prompts to sessions created with
+`permissions.request: true`, so set `request_permission: Some(true)` on the config in that case.
 
 ## User Input Handling
 
-Enable the ask_user tool by registering a user input handler:
+Enable the ask_user tool by registering a user input handler. Set `request_user_input:
+Some(true)` on the session config (sent as `interaction.requestUserInput`) when you register
+the handler after creation, or use the `on_user_input_request_with_images` config option, which
+sets it for you.
 
 ```rust
 use copilot_sdk::*;
 use std::sync::Arc;
+
+let session = client.create_session(SessionConfig {
+    request_user_input: Some(true),
+    ..Default::default()
+}).await?;
 
 let input_handler: UserInputHandlerFn = Arc::new(|request, _session_id| {
     Box::pin(async move {
@@ -387,6 +417,197 @@ let input_handler: UserInputHandlerFn = Arc::new(|request, _session_id| {
 
 session.register_user_input_handler(input_handler).await;
 ```
+
+## Elicitation and Slash Commands
+
+`on_elicitation_request` (an `ElicitationHandlerFn`) answers `elicitation.requested` events
+with `session.ui.handlePendingElicitation` (`action` `accept`, `decline`, or `cancel`, plus the
+form `content`); the SDK sends `interaction.requestElicitation: true` for you, and a failing
+handler answers `cancel`. `commands` (a `Vec<CommandDefinition>`) declares slash commands as
+`interaction.commands`; when one runs, its handler receives a `CommandContext` and the SDK
+answers `command.execute` with `session.commands.handlePendingCommand` (with `error` when the
+handler fails). Both are available on `SessionConfig` and `ResumeSessionConfig`.
+
+```rust
+use copilot_sdk::*;
+use std::sync::Arc;
+
+let session = client.create_session(SessionConfig {
+    on_elicitation_request: Some(ElicitationHandlerFn(Arc::new(|context| {
+        println!("{}", context.message);
+        Ok(ElicitationResult { action: "decline".into(), content: None })
+    }))),
+    commands: Some(vec![CommandDefinition {
+        name: "deploy".into(),
+        description: Some("Deploy the current branch".into()),
+        handler: CommandHandlerFn(Arc::new(|context| {
+            println!("deploying with args {:?}", context.args);
+            Ok(())
+        })),
+    }]),
+    ..Default::default()
+}).await?;
+```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+These options track the Microsoft Copilot SDK 2.0.3-preview.1 through preview.5. Every new
+config field is an `Option` that defaults to `None` and is left off the wire.
+
+### Tool progress (experimental)
+
+A tool handler can report progress while it runs with `invocation.report_progress(message)`.
+The SDK sends `session.tools.reportProgress { sessionId, requestId, message }`, where
+`requestId` is the pending request of this call (`invocation.request_id()` returns it while the
+handler runs), and the runtime turns it into a `tool.execution_progress` event
+(`event_types::TOOL_EXECUTION_PROGRESS`; read it with `event.tool_execution_progress()`, which
+returns `ToolExecutionProgressData { tool_call_id, progress_message }`). Reporting is best
+effort: failures, including runtimes without the method (Copilot CLI 1.0.113 answers
+method-not-found), are ignored and never fail the tool call. Calls do nothing after the handler
+returns, even if you kept the invocation, and after the session is destroyed or the client
+stops.
+
+```rust
+let build = ToolDefinition {
+    name: "build_project".into(),
+    handler: Some(ToolHandlerFn::new(|_args, invocation| async move {
+        invocation.report_progress("compiling").await;
+        // ... long-running work ...
+        invocation.report_progress("linking").await;
+        Ok(serde_json::json!("build succeeded"))
+    })),
+    ..Default::default()
+};
+
+let _sub = session.on_event(event_types::TOOL_EXECUTION_PROGRESS, |event| {
+    if let Some(progress) = event.tool_execution_progress() {
+        println!("[{}] {}", progress.tool_call_id, progress.progress_message);
+    }
+}).await;
+```
+
+### MCP tool deferral
+
+`mcp_server_options` (on `SessionConfig` and `ResumeSessionConfig`) maps an `mcp_servers` name
+to `McpServerOptions`, whose `defer_tools: Option<McpDeferTools>` is sent as that server's
+`deferTools`, for local (stdio) and remote (HTTP/SSE) servers alike. `McpDeferTools::Never`
+keeps the server's tools in the model's initial tool list even when tool search is enabled;
+`McpDeferTools::Auto` lets the runtime defer them behind tool search; `None` uses the runtime
+default. Options for a name that is not in `mcp_servers` are ignored.
+
+```rust
+use std::collections::HashMap;
+
+let config = SessionConfig {
+    mcp_servers: Some(HashMap::from([(
+        "github".to_string(),
+        McpServerConfig::Remote(McpRemoteServerConfig {
+            tools: vec!["*".into()],
+            server_type: "http".into(),
+            timeout: None,
+            url: "https://api.githubcopilot.com/mcp/".into(),
+            headers: None,
+        }),
+    )])),
+    mcp_server_options: Some(HashMap::from([(
+        "github".to_string(),
+        McpServerOptions { defer_tools: Some(McpDeferTools::Never) },
+    )])),
+    ..Default::default()
+};
+```
+
+### Extension sources and host extension paths
+
+`extension_sources: Option<ExtensionSources>` (sent as `extensionSources`) selects the
+extension discovery sources: `user`, `project`, and `plugins`, each `Option<bool>`; only the
+sources you set are sent, so `plugins: Some(false)` alone excludes plugin extension processes.
+`extension_paths: Option<Vec<String>>` (sent as `extensionPaths`) supplies standalone
+`extension.mjs`, `extension.cjs`, or `extension.js` modules trusted by the host; it is sent
+whenever it is `Some`, including an empty list, which on resume removes previously supplied
+entries. Relative paths resolve against the session working directory. Neither option enables
+extensions or grants trust, warm resumes cannot change source overrides, and both require a
+supporting runtime.
+
+```rust
+let config = SessionConfig {
+    extension_sources: Some(ExtensionSources {
+        plugins: Some(false),
+        ..Default::default()
+    }),
+    extension_paths: Some(vec!["./tools/extension.mjs".into()]),
+    ..Default::default()
+};
+```
+
+### Host policy pre-check (experimental)
+
+`host_policy_pre_check: Option<HostPolicyPreCheckOptions>` (`policy_revision`, 0 through
+2^53 - 1, and an `on_request` `HostPolicyPreCheckHandlerFn`) lets your host policy approve
+eligible path, read, and custom-tool requests before the Assisted Permissions judge runs. It
+is never sent in the create or resume payload: after the session opens, the SDK calls
+`session.permissions.getCapabilities` and, only when the runtime reports
+`hostPolicyPreCheck: true`, declares the pre-check with `session.permissions.configure`. The
+runtime then calls the callback (`hostPolicy.preCheck`) with a `HostPolicyPreCheckRequest`.
+Return `HostPolicyPreCheckDecision::Approve` to let the request proceed or `Defer` to hand it to
+the normal Assisted Permissions flow, with the revision you decided under. The callback must
+decide without prompting and without side effects. Re-supply the option on resume;
+unsupported and remote runtimes ignore it. `session.get_permission_capabilities()` and
+`session.configure_permissions(PermissionsConfigureParams { .. })` are also available
+directly.
+
+```rust
+let config = SessionConfig {
+    on_permission_request: Some(PermissionRequestHandlerFn::approve_all()),
+    host_policy_pre_check: Some(HostPolicyPreCheckOptions {
+        policy_revision: 3,
+        on_request: HostPolicyPreCheckHandlerFn::new(|request: HostPolicyPreCheckRequest| async move {
+            let read_only = request.permission_request["kind"] == "read";
+            Ok(HostPolicyPreCheckResult {
+                decision: if read_only {
+                    HostPolicyPreCheckDecision::Approve
+                } else {
+                    HostPolicyPreCheckDecision::Defer
+                },
+                policy_revision: request.policy_revision,
+            })
+        }),
+    }),
+    ..Default::default()
+};
+```
+
+### Runtime command catalog (experimental)
+
+`client.list_commands(RuntimeCommandCatalogRequest { include_unavailable: Some(true), .. })`
+calls the server-scoped `commands.list` (`includeUnavailable` also lists commands that are not
+available right now; `forge_agent_enabled` is the other optional filter) and returns a
+`CommandList` of `SlashCommandInfo` (`name`, `description`, `kind`,
+`allow_during_agent_execution`, and optional `aliases`, `input`, `source`, and more). This is
+the runtime's catalog, not the commands you register on a session.
+
+```rust
+let catalog = client.list_commands(RuntimeCommandCatalogRequest {
+    include_unavailable: Some(true),
+    ..Default::default()
+}).await?;
+for command in &catalog.commands {
+    println!("/{} ({}): {}", command.name, command.kind, command.description);
+}
+```
+
+### Context board consolidation prompt (experimental)
+
+`client.get_context_board_consolidation_prompt()` calls `contextBoard.getConsolidationPrompt`
+and returns the runtime-owned instructions for an agent that consolidates a session context
+board.
+
+### Event `occurredAt`
+
+`SessionEvent::occurred_at` (`occurredAt`, ISO 8601) is set on copies of events recorded later,
+such as a sub-agent's event forwarded to its parent: `timestamp` is when the copy was recorded
+and `occurred_at` is when the event originally happened. It is `None` when the runtime does not
+send it.
 
 ## Event Subscription
 
@@ -512,6 +733,8 @@ let config = SessionConfig {
 | `client.extension_approvals_grant(session_id, request_id)` | Persist a pending plugin extension approval (`permissions.extensionApprovals.grant`) |
 | `client.extension_approvals_list(session_id)` | List plugin extension approvals (`permissions.extensionApprovals.list`) |
 | `client.extension_approvals_revoke(extension_name, installation_key, session_id)` | Revoke a plugin extension approval (`permissions.extensionApprovals.revoke`) |
+| `client.list_commands(request)` | Runtime slash command catalog (`commands.list`, experimental); returns `CommandList` |
+| `client.get_context_board_consolidation_prompt()` | Context board consolidation instructions (`contextBoard.getConsolidationPrompt`, experimental) |
 | `client.get_state()` | Get current connection state |
 | `client.mode()` | Get the client mode (`ClientMode`) |
 | `client.on_lifecycle(handler)` | Subscribe to lifecycle events |
@@ -525,8 +748,10 @@ let config = SessionConfig {
 | `session.send_and_wait_structured(options, schema, timeout)` | Send with a JSON Schema and return the parsed JSON reply |
 | `session.on(handler)` | Subscribe to all events |
 | `session.on_event(type, handler)` | Subscribe to specific event type |
-| `session.register_tool(name, handler)` | Register a tool handler |
-| `session.register_permission_handler(h)` | Register permission handler |
+| `session.register_tool(name, handler)` | Register a tool handler (answers `external_tool.requested`) |
+| `session.register_permission_handler(h)` | Register permission handler (answers `permission.requested`; needs `permissions.request`) |
+| `session.get_permission_capabilities()` | Get permission capabilities (`session.permissions.getCapabilities`, experimental) |
+| `session.configure_permissions(params)` | Patch permission policy (`session.permissions.configure`, experimental) |
 | `session.register_user_input_handler(h)` | Register user input handler |
 | `session.register_hooks_handler(h)` | Register hooks handler |
 | `session.get_messages()` | Get session history |
@@ -543,7 +768,7 @@ let config = SessionConfig {
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `cli_path` | `Option<String>` | `None` | Path to CLI executable |
+| `cli_path` | `Option<String>` | `None` | Path to CLI executable; when `None`, the `COPILOT_CLI_PATH` environment variable (from `env`, then the process) is used |
 | `cli_args` | `Vec<String>` | `[]` | Extra CLI arguments |
 | `cwd` | `Option<String>` | `None` | Working directory |
 | `port` | `u16` | `0` | TCP port (0 = random) |
@@ -817,7 +1042,7 @@ let config = SessionConfig {
 
 ### Parity notes
 
-- External-tool cancellation doesn't apply to this SDK because it receives tool calls on the `tool.call` request path.
+- Custom tool calls and permission prompts use the protocol 4 event path (`external_tool.requested` / `permission.requested` answered with session RPCs); `external_tool.completed` cancels a tool handler that is still running.
 - Experimental host-integration callbacks (skill provider, installation confirmation, extension launch provider, Entra/Kerberos auth callbacks) aren't available in this SDK yet.
 
 ## Recent Features (v2.4–v2.5)
