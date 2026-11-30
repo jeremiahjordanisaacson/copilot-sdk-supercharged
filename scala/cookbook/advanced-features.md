@@ -119,37 +119,35 @@ println(response.message)
 
 ## 4. Commands and UI Elicitation
 
-Register slash commands and handle elicitation requests from the agent.
+Register slash commands and handle elicitation requests from the agent. Slash commands arrive as
+`command.execute` events and elicitation prompts as `elicitation.requested` events; the SDK runs
+your handlers and answers the runtime (an unknown command is answered with
+`Unknown command: <name>`, a failed command Future with its message, and a failed elicitation
+Future with `cancel`).
 
 ```scala
-import com.github.copilot._
-import scala.concurrent.Future
+import com.github.copilot.*
+import io.circe.syntax.*
+import scala.concurrent.{Await, Future}
+import scala.concurrent.duration.*
 import scala.concurrent.ExecutionContext.Implicits.global
 
 val session = Await.result(
   client.createSession(SessionConfig(
     commands = Some(List(
-      Command(name = "/deploy", description = "Deploy the current project"),
-      Command(name = "/test", description = "Run the test suite"),
-      Command(name = "/status", description = "Show project status")
+      CommandDefinition("deploy", Some("Deploy the current project"), context => Future {
+        println(s"Deploying with args '${context.args}'")
+      }),
+      CommandDefinition("status", Some("Show project status"), _ => Future.unit)
     )),
-    elicitationHandler = Some((req: ElicitationRequest) => {
-      println(s"Agent asks: ${req.message}")
-      if (req.elicitationType == ElicitationType.Confirmation) {
-        Future.successful(ElicitationResponse(confirmed = Some(true)))
-      } else {
-        Future.successful(ElicitationResponse(text = Some("user-provided-value")))
-      }
-    })
+    onElicitationRequest = Some { context =>
+      println(s"Agent asks: ${context.message}")
+      Future.successful(ElicitationResult(action = "accept", content = Some(Map("environment" -> "staging".asJson))))
+    },
+    onPermissionRequest = Some((_, _) => Future.successful(PermissionRequestResult(PermissionRequestResult.ApproveOnce)))
   )),
   10.seconds
 )
-
-val response = Await.result(
-  session.sendAndWait(SendOptions(message = "/deploy to staging")),
-  30.seconds
-)
-println(response.message)
 ```
 
 ## 5. System Prompt Customization

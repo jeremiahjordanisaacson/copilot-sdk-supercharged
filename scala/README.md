@@ -5,7 +5,7 @@ Scala 3 SDK for the [GitHub Copilot CLI](https://github.com/github/copilot). Com
 ## Requirements
 
 - **Scala 3.4+** with **sbt 1.10+**
-- **GitHub Copilot CLI** installed and available on your PATH (or specify via `cliPath`)
+- **GitHub Copilot CLI** installed and available on your PATH (or specify via `cliPath` or the `COPILOT_CLI_PATH` environment variable)
 - **JDK 17+**
 
 ## Installation
@@ -150,6 +150,9 @@ This release moves the SDK to **SDK protocol 4** (the protocol of upstream SDK 2
 - **Protocol 4 tool and permission flow.** Custom tools and `onPermissionRequest` are served
   through the runtime's `external_tool.requested` and `permission.requested` events, answered
   with `session.tools.handlePendingToolCall` and `session.permissions.handlePendingPermissionRequest`.
+  Since v3.2.0 `onElicitationRequest`, `commands` and `onMcpAuthRequest` are served the same way
+  (`elicitation.requested`, `command.execute`, `mcp.oauth_required`), and `ResumeSessionConfig`
+  also accepts `onMcpAuthRequest` (re-supply it on every resume).
 
 ### New in v3.0.0
 
@@ -331,6 +334,8 @@ val client = CopilotClient(CopilotClientOptions(
 | `extensionApprovalsGrant(sessionId, requestId): Future[PermissionsExtensionApprovalsGrantResult]` | Persist a pending plugin extension approval |
 | `extensionApprovalsList(sessionId): Future[PermissionsExtensionApprovalsListResult]` | List plugin extension approvals |
 | `extensionApprovalsRevoke(extensionName, installationKey, sessionId): Future[PermissionsExtensionApprovalsRevokeResult]` | Revoke a plugin extension approval |
+| `listRuntimeCommands(includeUnavailable, forgeAgentEnabled): Future[List[SlashCommandInfo]]` | List the runtime command catalog (`commands.list`, experimental) |
+| `getContextBoardConsolidationPrompt(): Future[String]` | Get the context board consolidation prompt (experimental) |
 
 ### CopilotSession
 
@@ -345,6 +350,8 @@ Represents a single conversation. Created via `client.createSession()`.
 | `getMessages(): Future[List[SessionEvent]]` | Get message history |
 | `destroy(): Future[Unit]` | Destroy the session |
 | `abort(): Future[Unit]` | Abort current processing |
+| `getPermissionCapabilities(): Future[PermissionsCapabilities]` | Read `session.permissions.getCapabilities` (experimental) |
+| `configurePermissions(params): Future[Boolean]` | Send `session.permissions.configure` (experimental) |
 
 ### DefineTool
 
@@ -387,7 +394,7 @@ val config = SessionConfig(
   streaming = Some(true),
   workingDirectory = Some("/my/project"),
   onPermissionRequest = Some { (request, inv) =>
-    Future.successful(PermissionRequestResult(kind = PermissionRequestResult.Approved))
+    Future.successful(PermissionRequestResult(kind = PermissionRequestResult.ApproveOnce))
   },
   onUserInputRequest = Some { (request, inv) =>
     Future.successful(UserInputResponse(answer = "yes", wasFreeform = true))
@@ -400,6 +407,31 @@ val config = SessionConfig(
     }
   ))
 )
+```
+
+### Permission Decisions
+
+Permission prompts arrive as `permission.requested` session events; the SDK calls
+`onPermissionRequest` on the execution context and answers with
+`session.permissions.handlePendingPermissionRequest`. Return one of the protocol 4 decisions:
+`PermissionRequestResult.ApproveOnce`, `ApproveForSession`, `ApproveForLocation` (with `approval`
+and `locationKey`), `Reject` (optional `feedback`) or `UserNotAvailable`; `NoResult` leaves the
+request for another client. A failed handler Future is answered with `user-not-available`, and
+requests already settled by a permission hook (`resolvedByHook`) are not passed to the handler.
+`PermissionInvocation` carries the `requestId` plus `promptRequest`, `agentMode`,
+`permissionMode` and the other optional request fields; `PermissionRequest.extra` is the full
+request (for example `toolName` for `custom-tool`).
+
+The legacy values stay as aliases: `PermissionRequestResult.Approved` is sent as `approve-once`,
+and `DeniedInteractively`, `DeniedByRules` and `DeniedNoApprovalRule` are sent as `reject`.
+
+```scala
+onPermissionRequest = Some { (request, invocation) =>
+  val result =
+    if request.kind == "read" then PermissionRequestResult(PermissionRequestResult.ApproveOnce)
+    else PermissionRequestResult(PermissionRequestResult.Reject, feedback = Some("Only reads are allowed"))
+  Future.successful(result)
+}
 ```
 
 ### Session Events
@@ -431,7 +463,9 @@ val client = CopilotClient(CopilotClientOptions(
 
 ### Session Idle Timeout
 
-Configure automatic session cleanup after a period of inactivity:
+Configure automatic session cleanup after a period of inactivity. The SDK passes the value to the
+CLI it spawns as `--session-idle-timeout`; it applies to every session of that CLI (there is no
+per-session idle timeout, so `SessionConfig.idleTimeout` is not sent).
 
 ```scala
 val client = CopilotClient(CopilotClientOptions(
@@ -507,6 +541,122 @@ val config = SessionConfig(
 )
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.5. The experimental RPCs need a runtime that
+implements them; older CLIs answer with a JSON-RPC method-not-found error, which fails the Future
+with a `JsonRpcException` (except tool progress, which is best-effort).
+
+### Tool progress (experimental)
+
+A tool handler can report progress through its `ToolInvocation`. The SDK sends
+`session.tools.reportProgress` with the call's `requestId` (from `external_tool.requested`), and
+the runtime emits a `tool.execution_progress` event whose `progressMessage` is the message
+verbatim. Reporting is best-effort: the returned `Future[Unit]` always succeeds, also on CLI
+1.0.113, which lacks the method, so it never fails the tool call. Calls after the handler's Future
+completed, after the session or client disconnected, or on a `copy` of the invocation do nothing.
+
+```scala
+val encrypt = Tool(
+  name = "encrypt_string",
+  description = Some("Encrypts a string"),
+  handler = (args, invocation) =>
+    invocation.reportProgress("encrypting").map { _ =>
+      ToolResultObject(textResultForLlm = "HELLO", resultType = ToolResultType.Success)
+    }
+)
+
+session.on(SessionEventType.ToolExecutionProgress, event =>
+  println(event.data.hcursor.get[String]("progressMessage").getOrElse(""))
+)
+```
+
+`ToolInvocation` also carries `requestId`, `agentId` (set for sub-agent calls), `traceparent` and
+`tracestate`.
+
+### MCP tool deferral
+
+`MCPServerConfig.local(...)` and `MCPServerConfig.remote(...)` take `deferTools`, sent as
+`deferTools` only when set. `ToolDefer.Never` keeps the server's tools in the model's initial tool
+list even when tool search is enabled; `ToolDefer.Auto` lets the runtime defer them behind tool
+search; `None` uses the runtime default.
+
+```scala
+mcpServers = Some(Map(
+  "files" -> MCPServerConfig.local("node", List("server.js"), deferTools = Some(ToolDefer.Never)),
+  "docs" -> MCPServerConfig.remote("https://example.com/mcp", deferTools = Some(ToolDefer.Auto))
+))
+```
+
+### Extension sources and host extension paths
+
+`SessionConfig` and `ResumeSessionConfig` take two root-level options. `extensionSources`
+(`ExtensionSources(user, project, plugins)`) selects extension discovery sources and sends only the
+members you set; for example `plugins = Some(false)` excludes plugin extension processes.
+`extensionPaths` supplies standalone `extension.mjs`/`extension.cjs`/`extension.js` modules trusted
+by the host; it is sent whenever you set it, and on resume `Some(Nil)` removes the previously
+supplied entries. Neither option enables extensions or grants trust, relative paths resolve against
+the session working directory, warm resumes cannot change source overrides, and both need a
+supporting runtime.
+
+```scala
+client.createSession(SessionConfig(
+  extensionSources = Some(ExtensionSources(plugins = Some(false))),
+  extensionPaths = Some(List("./extensions/audit/extension.mjs"))
+))
+client.resumeSession(sessionId, ResumeSessionConfig(extensionPaths = Some(Nil)))
+```
+
+### Host policy pre-check (experimental)
+
+`hostPolicyPreCheck = Some(HostPolicyPreCheckOptions(policyRevision, onRequest))` (create and
+resume) registers a non-prompting callback that the runtime may call (`hostPolicy.preCheck`) before
+the Assisted Permissions judge for eligible path, read, and custom-tool requests. It is never sent
+in the session payload: after the session opens, the SDK calls `session.permissions.getCapabilities`
+and, only when the runtime reports `hostPolicyPreCheck`, declares the callback with
+`session.permissions.configure`. The callback must decide without prompting or side effects:
+`HostPolicyPreCheckDecision.Approve` lets the request proceed and `Defer` hands it to the normal
+Assisted Permissions flow. Re-supply the option on every resume; unsupported and remote runtimes
+ignore it. A pre-check for a session without a callback fails with JSON-RPC error -32600.
+
+```scala
+SessionConfig(hostPolicyPreCheck = Some(HostPolicyPreCheckOptions(3, { request =>
+  // myPolicy is your own non-interactive policy; request.permissionRequest is the raw request JSON
+  val decision =
+    if myPolicy.allows(request.permissionRequest) then HostPolicyPreCheckDecision.Approve
+    else HostPolicyPreCheckDecision.Defer
+  Future.successful(HostPolicyPreCheckResult(decision, request.policyRevision))
+})))
+```
+
+The two RPCs are also public: `session.getPermissionCapabilities()` returns
+`PermissionsCapabilities(assistedApproval, bypassPermissions, hostPolicyPreCheck)`, and
+`session.configurePermissions(PermissionsConfigureParams(...))` (or raw `Json`) sends only the
+fields you set and returns `success`.
+
+### Runtime command catalog (experimental)
+
+`client.listRuntimeCommands(includeUnavailable = Some(true))` calls the server-scoped
+`commands.list` and returns `SlashCommandInfo` entries (`name`, `description`, `kind`,
+`allowDuringAgentExecution`, `aliases`, `input`, `source`, and more). `includeUnavailable` adds
+commands that are unavailable before a session exists; `forgeAgentEnabled` is also accepted.
+
+```scala
+client.listRuntimeCommands(includeUnavailable = Some(true)).foreach(_.foreach(c => println(s"/${c.name}: ${c.description}")))
+```
+
+### Context board consolidation prompt (experimental)
+
+`client.getContextBoardConsolidationPrompt()` returns the runtime-owned instructions for an agent
+that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+
+### Event `occurredAt`
+
+`SessionEvent.occurredAt` (ISO 8601) is set when the runtime sends it. For copies of events
+recorded later, such as a sub-agent's event forwarded to its parent, `timestamp` is when the copy
+was recorded and `occurredAt` is when the event originally happened. `SessionEvent.agentId` is set
+on events that come from a sub-agent.
+
 ## Protocol Version
 
 The SDK verifies protocol version compatibility on connect. The current version is **4** (defined in `SdkProtocolVersion.scala`; requires Copilot CLI 1.0.113 or newer). If the server reports a different version, the client throws an error.
@@ -514,9 +664,12 @@ The SDK verifies protocol version compatibility on connect. The current version 
 ## Error Handling
 
 - JSON-RPC errors are raised as `JsonRpcException` containing the error code and message
-- Tool handler errors are caught and returned as `failure` results to the LLM
-- Permission handler errors default to denying the permission
+- A failed tool handler Future is answered with its message as the call's `error`, which the runtime reports to the model
+- A failed permission handler Future is answered with `user-not-available`
 - Hook handler errors are silently ignored (hooks are best-effort)
+- Server requests and broadcast events run their handlers on the execution context, never on the
+  transport's reader thread, so a handler may wait for other RPCs; `session.on` subscribers run on
+  the reader thread in event order and must not block on an RPC
 
 ## Running the Example
 

@@ -73,8 +73,31 @@ data class ToolInvocation(
     val sessionId: String,
     val toolCallId: String,
     val toolName: String,
-    val arguments: Any?
-)
+    val arguments: Any?,
+    /** ID of the runtime's pending external tool request (`external_tool.requested`). */
+    val requestId: String? = null,
+    /** ID of the sub-agent whose turn requested this call, when a sub-agent made it. */
+    val agentId: String? = null,
+    /** W3C `traceparent` of the runtime's tool call span, when the runtime sends one. */
+    val traceparent: String? = null,
+    /** W3C `tracestate` of the runtime's tool call span, when the runtime sends one. */
+    val tracestate: String? = null
+) {
+    @Volatile
+    internal var progressReporter: (suspend (String) -> Unit)? = null
+
+    /**
+     * Reports progress for this tool call (experimental). The runtime turns each report into a
+     * `tool.execution_progress` session event whose `progressMessage` is [message] verbatim.
+     *
+     * Best-effort: a failed report (for example a runtime without `session.tools.reportProgress`)
+     * is ignored and never fails the tool call. Calls after the handler returned or threw, after
+     * the session or client disconnected, and on a [copy] of this invocation do nothing.
+     */
+    suspend fun reportProgress(message: String) {
+        progressReporter?.invoke(message)
+    }
+}
 
 /**
  * Handler function for tool calls.
@@ -186,7 +209,8 @@ data class ProviderConfig(
 }
 
 /**
- * MCP server configuration.
+ * MCP server configuration, for local/stdio servers ([command], [args], [env], [cwd]) and remote
+ * http/sse servers ([url], [headers]).
  */
 @Serializable
 data class MCPServerConfig(
@@ -198,7 +222,13 @@ data class MCPServerConfig(
     val env: Map<String, String>? = null,
     val cwd: String? = null,
     val url: String? = null,
-    val headers: Map<String, String>? = null
+    val headers: Map<String, String>? = null,
+    /**
+     * Tool deferral for this server ([ToolDefer.AUTO] or [ToolDefer.NEVER]). "never" keeps the
+     * server's tools in the model's initial tool list even when tool search is enabled; "auto"
+     * lets the runtime defer them behind tool search; null uses the runtime default.
+     */
+    val deferTools: String? = null
 )
 
 /**
@@ -280,7 +310,8 @@ data class ElicitationContext(
 )
 
 /**
- * Result returned from an elicitation handler.
+ * Result returned from an elicitation handler. [action] is "accept" (with [content]), "decline"
+ * or "cancel".
  */
 data class ElicitationResult(
     val action: String,
@@ -349,7 +380,10 @@ data class SessionConfig(
     val requestHeaders: Map<String, String>? = null,
     /** Response format for image generation ("text", "image", "json_object"). */
     val responseFormat: String? = null,
-    /** Idle timeout in seconds before the session is automatically closed. */
+    /**
+     * Not sent: the runtime has no per-session idle timeout. Use
+     * [CopilotClientOptions.sessionIdleTimeoutSeconds], which applies to every session of the CLI.
+     */
     val idleTimeout: Int? = null,
     /** Custom instruction directory paths. */
     val instructionDirectories: List<String>? = null,
@@ -433,6 +467,23 @@ data class SessionConfig(
     val onShellAuthenticationRequest: ShellAuthenticationHandler? = null,
     /** Initial permission mode (see [PermissionMode]). */
     val permissionMode: String? = null,
+    /**
+     * Extension discovery sources (`extensionSources`); only the set members are sent, for example
+     * `ExtensionSources(plugins = false)` excludes plugin extension processes. Requires a supporting
+     * runtime.
+     */
+    val extensionSources: ExtensionSources? = null,
+    /**
+     * Standalone `extension.mjs`/`extension.cjs`/`extension.js` modules trusted by the host
+     * (`extensionPaths`); sent whenever set, including an empty list. Relative paths resolve against
+     * the session working directory. Requires a supporting runtime.
+     */
+    val extensionPaths: List<String>? = null,
+    /**
+     * Non-prompting host policy callback consulted before Assisted Permissions (experimental).
+     * Never sent in the create payload; see [HostPolicyPreCheckOptions].
+     */
+    val hostPolicyPreCheck: HostPolicyPreCheckOptions? = null,
 )
 
 /**
@@ -540,6 +591,23 @@ data class ResumeSessionConfig(
     val onShellAuthenticationRequest: ShellAuthenticationHandler? = null,
     /** Permission mode to apply (see [PermissionMode]). */
     val permissionMode: String? = null,
+    /**
+     * Extension discovery sources (`extensionSources`); only the set members are sent. Warm resumes
+     * cannot change source overrides. Requires a supporting runtime.
+     */
+    val extensionSources: ExtensionSources? = null,
+    /**
+     * Standalone extension modules trusted by the host (`extensionPaths`); sent whenever set. An
+     * empty list removes previously supplied entries. Requires a supporting runtime.
+     */
+    val extensionPaths: List<String>? = null,
+    /**
+     * Non-prompting host policy callback consulted before Assisted Permissions (experimental).
+     * Re-supply it on every resume; see [HostPolicyPreCheckOptions].
+     */
+    val hostPolicyPreCheck: HostPolicyPreCheckOptions? = null,
+    /** Handler invoked when an MCP server requests an OAuth host token; re-supply it on every resume. */
+    val onMcpAuthRequest: McpAuthHandler? = null,
 )
 
 // ============================================================================
@@ -548,6 +616,10 @@ data class ResumeSessionConfig(
 
 /**
  * Session event from the server.
+ *
+ * [timestamp] is when this copy of the event was recorded. For copies recorded later, such as a
+ * sub-agent's event forwarded to its parent, [occurredAt] (ISO 8601) is when the event originally
+ * happened; it is null when the runtime does not send it.
  */
 @Serializable
 data class SessionEvent(
@@ -557,7 +629,8 @@ data class SessionEvent(
     val parentId: String? = null,
     val agentId: String? = null,
     val ephemeral: Boolean? = null,
-    val data: JsonObject? = null
+    val data: JsonObject? = null,
+    val occurredAt: String? = null
 )
 
 /**
@@ -570,24 +643,87 @@ typealias SessionEventHandler = (event: SessionEvent) -> Unit
 // ============================================================================
 
 /**
- * Permission request from the server.
+ * Permission request from the server (`permission.requested`).
+ *
+ * [kind] is the request kind, for example `custom-tool`, `read`, `write`, `shell`, `url` or
+ * `mcp`; [extra] carries the full request object with its kind-specific fields (for example
+ * `toolName` and `args` for `custom-tool`, or `path` for `read`).
  */
 @Serializable
 data class PermissionRequest(
     val kind: String,
-    val toolCallId: String? = null
+    val toolCallId: String? = null,
+    /** ID of the pending permission request. */
+    val requestId: String? = null,
+    /** The full permission request object as sent by the runtime. */
+    val extra: JsonObject? = null,
+    /** The user-facing prompt the runtime would show for this request, when sent. */
+    val promptRequest: JsonElement? = null,
+    /** Agent mode captured for the request, when sent. */
+    val agentMode: String? = null,
+    /** Session permission mode when the request was made, when sent. */
+    val permissionMode: String? = null,
+    /** Session that owns the request, when sent. */
+    val ownerSessionId: String? = null,
+    /** Assisted approval assessment of the request, when sent. */
+    val assistedApprovalAssessment: JsonElement? = null,
+    /** Tool call ID of the program that made the request, when sent. */
+    val programToolCallId: String? = null
 )
 
 /**
  * Permission request result.
+ *
+ * Set [kind] to one of the [PermissionDecisionKind] values. The legacy values `approved` and the
+ * `denied-*` kinds are still accepted: they are sent as `approve-once` and `reject`.
  */
 @Serializable
 data class PermissionRequestResult(
     val kind: String,
+    /** Legacy rule list; not sent under protocol 4. */
     val rules: List<JsonElement>? = null,
     /** Opaque context forwarded on permission replies. */
-    val decisionContext: Map<String, JsonElement>? = null
+    val decisionContext: Map<String, JsonElement>? = null,
+    /** Optional feedback explaining a `reject` decision. */
+    val feedback: String? = null,
+    /** Approval to remember for `approve-for-session` (optional) or `approve-for-location` (required). */
+    val approval: JsonObject? = null,
+    /** URL domain to approve for the rest of the session (`approve-for-session`, URL prompts only). */
+    val domain: String? = null,
+    /** Location key (git root or working directory) for `approve-for-location`. */
+    val locationKey: String? = null
 )
+
+/**
+ * Permission decision kinds accepted by protocol 4 runtimes.
+ */
+object PermissionDecisionKind {
+    /** Approve this single request. */
+    const val APPROVE_ONCE = "approve-once"
+    /** Approve and remember for the rest of the session. */
+    const val APPROVE_FOR_SESSION = "approve-for-session"
+    /** Approve and persist for the project location (requires an approval and location key). */
+    const val APPROVE_FOR_LOCATION = "approve-for-location"
+    /** Reject the request, optionally with feedback. */
+    const val REJECT = "reject"
+    /** No user is available to answer. */
+    const val USER_NOT_AVAILABLE = "user-not-available"
+    /** Do not answer; another client or a later call settles the request. */
+    const val NO_RESULT = "no-result"
+}
+
+/**
+ * Maps legacy permission result kinds onto protocol 4 decision kinds: `approved` (and `allow`)
+ * become `approve-once`, `approved-for-session`/`approved-for-location` become their protocol 4
+ * forms, and every denial (`denied-*`, `deny`, `denied`) becomes `reject`.
+ */
+internal fun toProtocolPermissionKind(kind: String): String = when {
+    kind == "approved" || kind == "allow" || kind == "approve" -> PermissionDecisionKind.APPROVE_ONCE
+    kind == "approved-for-session" -> PermissionDecisionKind.APPROVE_FOR_SESSION
+    kind == "approved-for-location" -> PermissionDecisionKind.APPROVE_FOR_LOCATION
+    kind == "deny" || kind == "denied" || kind.startsWith("denied-") -> PermissionDecisionKind.REJECT
+    else -> kind
+}
 
 /**
  * Handler for permission requests.
@@ -1777,6 +1913,240 @@ data class PermissionsExtensionApprovalsRevokeResult(
         fun fromJson(element: JsonElement?): PermissionsExtensionApprovalsRevokeResult {
             val obj = element as? JsonObject ?: JsonObject(emptyMap())
             return PermissionsExtensionApprovalsRevokeResult(revoked = (obj["revoked"] as? JsonPrimitive)?.booleanOrNull ?: false)
+        }
+    }
+}
+
+// ============================================================================
+// v3.2.0 feature types (parity with the Microsoft Copilot SDK 2.0.3-preview.5)
+// ============================================================================
+
+/**
+ * Extension discovery sources (`extensionSources`, a root-level session option). Only the set
+ * members are sent; an unset member keeps the runtime's existing discovery. Selecting sources does
+ * not enable extensions or grant trust.
+ */
+data class ExtensionSources(
+    /** Discover personal extensions when true; exclude them when false. */
+    val user: Boolean? = null,
+    /** Discover project extensions when true; exclude them when false. */
+    val project: Boolean? = null,
+    /** Permit extensions from otherwise-active plugins (runtime default true); false excludes plugin extension processes. */
+    val plugins: Boolean? = null
+) {
+    /** Returns the wire shape with only the set members. */
+    fun toJson(): JsonObject = JsonObject(buildMap<String, JsonElement> {
+        user?.let { put("user", JsonPrimitive(it)) }
+        project?.let { put("project", JsonPrimitive(it)) }
+        plugins?.let { put("plugins", JsonPrimitive(it)) }
+    })
+}
+
+/** Decisions a host policy pre-check can return ([HostPolicyPreCheckResult.decision]). */
+object HostPolicyPreCheckDecision {
+    /** Host policy settles the request as approved without prompting. */
+    const val APPROVE = "approve"
+    /** The runtime continues through its normal Assisted Permissions flow. */
+    const val DEFER = "defer"
+}
+
+/** A `hostPolicy.preCheck` request from the runtime (experimental). */
+data class HostPolicyPreCheckRequest(
+    /** Session whose connection declared the pre-check. */
+    val sessionId: String,
+    /** Runtime-generated correlation ID of the permission request. */
+    val requestId: String,
+    /** The permission request being evaluated (same shape as `permission.requested`'s `permissionRequest`). */
+    val permissionRequest: JsonElement,
+    /** The user-facing gate the host may settle (same shape as `permission.requested`'s `promptRequest`). */
+    val promptRequest: JsonElement,
+    /** Agent mode captured for the request, when available. */
+    val agentMode: String? = null,
+    /** Live host policy revision whose decision the runtime will accept. */
+    val policyRevision: Long
+)
+
+/** The answer to a [HostPolicyPreCheckRequest]. */
+data class HostPolicyPreCheckResult(
+    /** [HostPolicyPreCheckDecision.APPROVE] or [HostPolicyPreCheckDecision.DEFER]. */
+    val decision: String,
+    /** Policy revision used for the decision. */
+    val policyRevision: Long
+)
+
+/** Decides a host policy pre-check. It must not prompt or have side effects. */
+typealias HostPolicyPreCheckHandler = suspend (request: HostPolicyPreCheckRequest) -> HostPolicyPreCheckResult
+
+/**
+ * Host policy pre-check (experimental): a non-prompting callback the runtime may consult before
+ * the Assisted Permissions judge for eligible path, read, and custom-tool requests. `approve` lets
+ * the request proceed; `defer` hands it to the normal Assisted Permissions flow.
+ *
+ * Never sent in the create/resume payload. After the session opens, the SDK calls
+ * `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck`,
+ * declares the callback with `session.permissions.configure`. Re-supply it on every resume.
+ * Unsupported and remote runtimes ignore it.
+ */
+data class HostPolicyPreCheckOptions(
+    /** Host policy revision, from 0 through 2^53 - 1. */
+    val policyRevision: Long,
+    /** Decides each pre-check. */
+    val onRequest: HostPolicyPreCheckHandler
+) {
+    init {
+        require(policyRevision in 0..MAX_POLICY_REVISION) {
+            "policyRevision must be between 0 and $MAX_POLICY_REVISION, got $policyRevision"
+        }
+    }
+
+    companion object {
+        /** Largest accepted policy revision (2^53 - 1). */
+        const val MAX_POLICY_REVISION = 9_007_199_254_740_991L
+    }
+}
+
+/** Result of [CopilotSession.getPermissionCapabilities] (`session.permissions.getCapabilities`, experimental). */
+data class PermissionsCapabilities(
+    /** Whether LLM-assisted approval is enabled for this session. */
+    val assistedApproval: Boolean,
+    /** Whether managed policy currently permits unconditional approval. */
+    val bypassPermissions: Boolean,
+    /** Whether this local session supports the `hostPolicy.preCheck` capability; null when not reported. */
+    val hostPolicyPreCheck: Boolean? = null
+) {
+    companion object {
+        /** Parses a `session.permissions.getCapabilities` result from its wire shape. */
+        fun fromJson(element: JsonElement?): PermissionsCapabilities {
+            val obj = element as? JsonObject ?: JsonObject(emptyMap())
+            return PermissionsCapabilities(
+                assistedApproval = (obj["assistedApproval"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                bypassPermissions = (obj["bypassPermissions"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                hostPolicyPreCheck = (obj["hostPolicyPreCheck"] as? JsonPrimitive)?.booleanOrNull
+            )
+        }
+    }
+}
+
+/** Host policy pre-check declaration for [PermissionsConfigureParams.hostPolicyPreCheck]. */
+data class PermissionsConfigureHostPolicyPreCheck(
+    /** Whether this connection declares the pre-check; false disables it. */
+    val enabled: Boolean,
+    /** Host policy revision, from 0 through 2^53 - 1. */
+    val policyRevision: Long
+)
+
+/**
+ * Parameters of [CopilotSession.configurePermissions] (`session.permissions.configure`,
+ * experimental). Every field is optional and only the set fields are sent; an omitted field leaves
+ * the runtime's value unchanged. Use the [JsonObject] overload for fields not listed here.
+ */
+data class PermissionsConfigureParams(
+    /** Auto-approve tool permission requests without prompting. */
+    val approveAllToolPermissionRequests: Boolean? = null,
+    /** Auto-approve path/URL read permission requests. */
+    val approveAllReadPermissionRequests: Boolean? = null,
+    /** Instructions appended to the assisted-approval judge's system prompt; empty clears them. */
+    val assistedApprovalInstructions: String? = null,
+    /** Declares that this connection's permission handler applies non-human host policy. */
+    val hostPolicyPermissionHandler: Boolean? = null,
+    /** Declares (or disables) the non-prompting host policy pre-check. */
+    val hostPolicyPreCheck: PermissionsConfigureHostPolicyPreCheck? = null
+) {
+    /** Returns the wire shape with only the set fields (without `sessionId`). */
+    fun toJson(): JsonObject = JsonObject(buildMap<String, JsonElement> {
+        approveAllToolPermissionRequests?.let { put("approveAllToolPermissionRequests", JsonPrimitive(it)) }
+        approveAllReadPermissionRequests?.let { put("approveAllReadPermissionRequests", JsonPrimitive(it)) }
+        assistedApprovalInstructions?.let { put("assistedApprovalInstructions", JsonPrimitive(it)) }
+        hostPolicyPermissionHandler?.let { put("hostPolicyPermissionHandler", JsonPrimitive(it)) }
+        hostPolicyPreCheck?.let {
+            put("hostPolicyPreCheck", JsonObject(mapOf(
+                "enabled" to JsonPrimitive(it.enabled),
+                "policyRevision" to JsonPrimitive(it.policyRevision)
+            )))
+        }
+    })
+}
+
+/** Input hint of a [SlashCommandInfo]. */
+data class SlashCommandInput(
+    /** Hint to display when command input has not been provided. */
+    val hint: String,
+    /** Literal choices the input accepts, each with a description, as sent by the runtime. */
+    val choices: List<JsonObject>? = null,
+    /** Whether the command requires non-empty input. */
+    val required: Boolean? = null,
+    /** Completion hint, for example "directory". */
+    val completion: String? = null,
+    /** Whether the full text after the command name is one argument. */
+    val preserveMultilineInput: Boolean? = null
+)
+
+/**
+ * A command of the runtime command catalog ([CopilotClient.listRuntimeCommands], experimental).
+ * [kind] is "builtin" (runtime), "skill" (skill-backed) or "client" (SDK/client-owned).
+ */
+data class SlashCommandInfo(
+    /** Canonical command name without a leading slash. */
+    val name: String,
+    /** Human-readable description. */
+    val description: String,
+    /** Command category: "builtin", "skill" or "client". */
+    val kind: String,
+    /** Whether the command may run while an agent turn is active. */
+    val allowDuringAgentExecution: Boolean,
+    /** Display name, including the leading slash. */
+    val displayName: String? = null,
+    /** Command source, such as runtime, skill, or protocol-client. */
+    val source: String? = null,
+    /** Canonical aliases without leading slashes. */
+    val aliases: List<String>? = null,
+    /** Optional unstructured input hint. */
+    val input: SlashCommandInput? = null,
+    /** Whether invocation stops processing the queued commands. */
+    val stopsQueueProcessing: Boolean? = null,
+    /** Whether the command can be the first message in a session. */
+    val availableAtSessionStart: Boolean? = null,
+    /** Nested terminal argument grammar, serialized as JSON. */
+    val cliArgsJson: String? = null,
+    /** Skill that provides the command. */
+    val skillName: String? = null,
+    /** Plugin that provides the command. */
+    val pluginName: String? = null,
+    /** Whether the command is experimental. */
+    val experimental: Boolean? = null,
+    /** Whether the command may be the target of `/every` and `/after` schedules. */
+    val schedulable: Boolean? = null
+) {
+    companion object {
+        /** Parses a command from its wire shape, or returns null when [element] is not an object. */
+        fun fromJson(element: JsonElement?): SlashCommandInfo? {
+            val obj = element as? JsonObject ?: return null
+            val input = (obj["input"] as? JsonObject)?.let { i ->
+                SlashCommandInput(
+                    hint = i.stringOrNull("hint") ?: "",
+                    choices = (i["choices"] as? JsonArray)?.mapNotNull { it as? JsonObject },
+                    required = (i["required"] as? JsonPrimitive)?.booleanOrNull,
+                    completion = i.stringOrNull("completion"),
+                    preserveMultilineInput = (i["preserveMultilineInput"] as? JsonPrimitive)?.booleanOrNull
+                )
+            }
+            return SlashCommandInfo(
+                name = obj.stringOrNull("name") ?: "",
+                description = obj.stringOrNull("description") ?: "",
+                kind = obj.stringOrNull("kind") ?: "",
+                allowDuringAgentExecution = (obj["allowDuringAgentExecution"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                displayName = obj.stringOrNull("displayName"),
+                source = obj.stringOrNull("source"),
+                aliases = (obj["aliases"] as? JsonArray)?.let { obj.stringListOrEmpty("aliases") },
+                input = input,
+                stopsQueueProcessing = (obj["stopsQueueProcessing"] as? JsonPrimitive)?.booleanOrNull,
+                availableAtSessionStart = (obj["availableAtSessionStart"] as? JsonPrimitive)?.booleanOrNull,
+                cliArgsJson = obj.stringOrNull("cliArgsJson"),
+                skillName = obj.stringOrNull("skillName"),
+                pluginName = obj.stringOrNull("pluginName"),
+                experimental = (obj["experimental"] as? JsonPrimitive)?.booleanOrNull,
+                schedulable = (obj["schedulable"] as? JsonPrimitive)?.booleanOrNull
+            )
         }
     }
 }

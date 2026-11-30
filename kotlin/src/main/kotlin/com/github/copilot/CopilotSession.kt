@@ -37,13 +37,17 @@ class CopilotSession internal constructor(
     val sessionId: String,
     private val client: JsonRpcClient,
     private val scope: CoroutineScope,
+    workspacePath: String? = null
+) {
     /**
      * Path to the session workspace directory when infinite sessions are enabled.
      * Contains checkpoints/, plan.md, and files/ subdirectories.
      * Null if infinite sessions are disabled.
      */
-    val workspacePath: String? = null
-) {
+    @Volatile
+    var workspacePath: String? = workspacePath
+        internal set
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = false
@@ -52,6 +56,11 @@ class CopilotSession internal constructor(
     private val eventHandlers = CopyOnWriteArrayList<SessionEventHandler>()
     private val typedEventHandlers = ConcurrentHashMap<String, CopyOnWriteArrayList<SessionEventHandler>>()
     private val toolHandlers = ConcurrentHashMap<String, ToolHandler>()
+    private val commandHandlers = ConcurrentHashMap<String, CommandHandler>()
+
+    /** Set once the session is destroyed or its client stops; broadcast requests are then ignored. */
+    @Volatile
+    private var disconnected = false
 
     @Volatile
     private var permissionHandler: PermissionHandler? = null
@@ -73,6 +82,12 @@ class CopilotSession internal constructor(
 
     @Volatile
     private var memoryStoreHandler: MemoryStoreHandler? = null
+
+    @Volatile
+    private var mcpAuthHandler: McpAuthHandler? = null
+
+    @Volatile
+    private var hostPolicyPreCheckHandler: HostPolicyPreCheckHandler? = null
 
     /** In-flight shell authentication prompts keyed by request ID, cancelled on `shellAuthentication.cancel`. */
     private val pendingShellAuthentications = ConcurrentHashMap<String, Deferred<ShellAuthenticationResult?>>()
@@ -226,13 +241,7 @@ class CopilotSession internal constructor(
             put("sessionId", sessionId)
         })
         val events = response.jsonObject["events"]?.jsonArray ?: return emptyList()
-        return events.map { eventElement ->
-            val obj = eventElement.jsonObject
-            SessionEvent(
-                type = obj["type"]?.jsonPrimitive?.content ?: "",
-                data = obj["data"]?.jsonObject
-            )
-        }
+        return events.mapNotNull { (it as? JsonObject)?.let(::parseSessionEvent) }
     }
 
     /**
@@ -257,21 +266,35 @@ class CopilotSession internal constructor(
             if (!isMethodNotFound(e, "session.detach")) throw e
             client.request("session.destroy", params)
         }
-        cancelPendingShellAuthentications()
-        pendingExternalTools.keys.toList().forEach { pendingExternalTools.remove(it)?.cancel() }
+        markDisconnected()
         eventHandlers.clear()
         typedEventHandlers.clear()
         toolHandlers.clear()
+        commandHandlers.clear()
         permissionHandler = null
         userInputHandler = null
         elicitationHandler = null
         exitPlanModeHandler = null
         shellAuthenticationHandler = null
         memoryStoreHandler = null
+        mcpAuthHandler = null
+        hostPolicyPreCheckHandler = null
         hooks = null
         val callback = onDestroyed
         onDestroyed = null
         callback?.invoke()
+    }
+
+    /**
+     * Marks the session disconnected: pending broadcast requests are released, tool progress
+     * reporters stop sending, and later broadcast requests are ignored.
+     * @suppress
+     */
+    internal fun markDisconnected() {
+        disconnected = true
+        cancelPendingShellAuthentications()
+        pendingExternalTools.keys.toList().forEach { pendingExternalTools.remove(it)?.cancel() }
+        hostPolicyPreCheckHandler = null
     }
 
     /**
@@ -337,6 +360,37 @@ class CopilotSession internal constructor(
             mode = (result["mode"] as? JsonPrimitive)?.contentOrNull,
             reason = (result["reason"] as? JsonPrimitive)?.contentOrNull
         )
+    }
+
+    /**
+     * Reads the session's permission capabilities (`session.permissions.getCapabilities`,
+     * experimental), including whether the runtime supports the host policy pre-check.
+     */
+    suspend fun getPermissionCapabilities(): PermissionsCapabilities {
+        val result = client.request("session.permissions.getCapabilities", buildJsonObject {
+            put("sessionId", sessionId)
+        })
+        return PermissionsCapabilities.fromJson(result)
+    }
+
+    /**
+     * Patches the session's permission policy (`session.permissions.configure`, experimental).
+     * Only the set fields are sent; omitted fields stay unchanged.
+     *
+     * @return Whether the runtime applied the patch (`success`)
+     */
+    suspend fun configurePermissions(params: PermissionsConfigureParams): Boolean =
+        configurePermissions(params.toJson())
+
+    /**
+     * Patches the session's permission policy with raw `PermissionsConfigureParams` members
+     * (`session.permissions.configure`, experimental). `sessionId` is added by the SDK.
+     *
+     * @return Whether the runtime applied the patch (`success`)
+     */
+    suspend fun configurePermissions(params: JsonObject): Boolean {
+        val result = client.request("session.permissions.configure", JsonObject(params + ("sessionId" to JsonPrimitive(sessionId))))
+        return ((result as? JsonObject)?.get("success") as? JsonPrimitive)?.booleanOrNull ?: false
     }
 
     // ========================================================================
@@ -422,6 +476,54 @@ class CopilotSession internal constructor(
      */
     internal fun registerMemoryStore(handler: MemoryStoreHandler?) {
         this.memoryStoreHandler = handler
+    }
+
+    /**
+     * Registers slash command handlers, keyed by command name.
+     * @suppress
+     */
+    internal fun registerCommands(commands: List<CommandDefinition>?) {
+        commandHandlers.clear()
+        commands?.forEach { commandHandlers[it.name] = it.handler }
+    }
+
+    /**
+     * Registers the MCP OAuth handler served through `mcp.oauth_required` events.
+     * @suppress
+     */
+    internal fun registerMcpAuthHandler(handler: McpAuthHandler?) {
+        this.mcpAuthHandler = handler
+    }
+
+    /**
+     * Registers the host policy pre-check callback (`hostPolicy.preCheck`).
+     * @suppress
+     */
+    internal fun registerHostPolicyPreCheck(handler: HostPolicyPreCheckHandler?) {
+        this.hostPolicyPreCheckHandler = handler
+    }
+
+    /**
+     * Answers a `hostPolicy.preCheck` request with the registered callback. A session without a
+     * callback answers JSON-RPC error -32600; a failing callback fails the request.
+     * @suppress
+     */
+    internal suspend fun handleHostPolicyPreCheck(params: JsonObject): JsonObject {
+        val handler = hostPolicyPreCheckHandler
+        if (handler == null || disconnected) throw hostPolicyPreCheckUnavailable()
+        val request = HostPolicyPreCheckRequest(
+            sessionId = params.stringMember("sessionId") ?: sessionId,
+            requestId = params.stringMember("requestId") ?: "",
+            permissionRequest = params["permissionRequest"] ?: JsonNull,
+            promptRequest = params["promptRequest"] ?: JsonNull,
+            agentMode = params.stringMember("agentMode"),
+            policyRevision = (params["policyRevision"] as? JsonPrimitive)?.longOrNull ?: 0L
+        )
+        val result = handler(request)
+        return buildJsonObject {
+            put("decision", result.decision)
+            put("policyRevision", result.policyRevision)
+        }
     }
 
     /**
@@ -547,75 +649,145 @@ class CopilotSession internal constructor(
     }
 
     /**
-     * Services the protocol 4 broadcast requests: `external_tool.requested` runs the registered
-     * tool handler and answers via `session.tools.handlePendingToolCall` (`external_tool.completed`
-     * cancels it), and `permission.requested` runs the permission handler and answers via
-     * `session.permissions.handlePendingPermissionRequest`.
+     * Services the protocol 4 broadcast requests. Each handler runs in its own coroutine (never on
+     * the transport's reader thread) and is answered with the matching session RPC:
+     * `external_tool.requested` with `session.tools.handlePendingToolCall` (`external_tool.completed`
+     * cancels an unclaimed call), `permission.requested` with
+     * `session.permissions.handlePendingPermissionRequest`, `elicitation.requested` with
+     * `session.ui.handlePendingElicitation`, `command.execute` with
+     * `session.commands.handlePendingCommand`, and `mcp.oauth_required` with
+     * `session.mcp.oauth.handlePendingRequest`. A `{ "success": false }` answer (another client
+     * answered first) is not an error.
      */
     private fun handleBroadcastEvent(event: SessionEvent) {
+        if (disconnected) return
         val data = event.data ?: return
         when (event.type) {
             "external_tool.requested" -> {
-                val requestId = (data["requestId"] as? JsonPrimitive)?.contentOrNull ?: return
-                val toolName = (data["toolName"] as? JsonPrimitive)?.contentOrNull ?: return
+                val requestId = data.stringMember("requestId") ?: return
+                val toolName = data.stringMember("toolName") ?: return
+                // Never answer for a tool this session does not own: another connection may own it.
                 if ((data["hasHandler"] as? JsonPrimitive)?.booleanOrNull == false) return
                 val handler = toolHandlers[toolName] ?: return
-                val toolCallId = (data["toolCallId"] as? JsonPrimitive)?.contentOrNull ?: ""
-                val arguments = data["arguments"]
-                val job = scope.launch(start = CoroutineStart.LAZY) {
-                    runExternalTool(requestId, toolCallId, toolName, arguments, handler)
-                }
+                val invocation = ToolInvocation(
+                    sessionId = sessionId,
+                    toolCallId = data.stringMember("toolCallId") ?: "",
+                    toolName = toolName,
+                    arguments = data["arguments"],
+                    requestId = requestId,
+                    agentId = event.agentId?.takeIf { it.isNotEmpty() },
+                    traceparent = data.stringMember("traceparent"),
+                    tracestate = data.stringMember("tracestate")
+                )
+                val job = scope.launch(start = CoroutineStart.LAZY) { runExternalTool(requestId, invocation, handler) }
                 if (pendingExternalTools.putIfAbsent(requestId, job) == null) job.start() else job.cancel()
             }
             "external_tool.completed" -> {
-                val requestId = (data["requestId"] as? JsonPrimitive)?.contentOrNull ?: return
+                val requestId = data.stringMember("requestId") ?: return
                 pendingExternalTools.remove(requestId)?.cancel()
             }
             "permission.requested" -> {
-                val requestId = (data["requestId"] as? JsonPrimitive)?.contentOrNull ?: return
+                val requestId = data.stringMember("requestId") ?: return
                 if ((data["resolvedByHook"] as? JsonPrimitive)?.booleanOrNull == true) return
-                if (permissionHandler == null) return
-                val permissionRequest = data["permissionRequest"] as? JsonObject ?: JsonObject(emptyMap())
-                scope.launch { respondToPermissionRequest(requestId, permissionRequest) }
+                val handler = permissionHandler ?: return
+                val raw = data["permissionRequest"] as? JsonObject ?: JsonObject(emptyMap())
+                val request = PermissionRequest(
+                    kind = raw.stringMember("kind") ?: "",
+                    toolCallId = raw.stringMember("toolCallId"),
+                    requestId = requestId,
+                    extra = raw,
+                    promptRequest = data["promptRequest"]?.takeUnless { it is JsonNull },
+                    agentMode = data.stringMember("agentMode"),
+                    permissionMode = data.stringMember("permissionMode"),
+                    ownerSessionId = data.stringMember("ownerSessionId"),
+                    assistedApprovalAssessment = data["assistedApprovalAssessment"]?.takeUnless { it is JsonNull },
+                    programToolCallId = data.stringMember("programToolCallId")
+                )
+                scope.launch { respondToPermissionRequest(requestId, request, handler) }
+            }
+            "elicitation.requested" -> {
+                val handler = elicitationHandler ?: return
+                val requestId = data.stringMember("requestId") ?: return
+                val context = ElicitationContext(
+                    sessionId = sessionId,
+                    message = data.stringMember("message") ?: "",
+                    requestedSchema = (data["requestedSchema"] as? JsonObject)?.toAnyMap(),
+                    mode = data.stringMember("mode"),
+                    elicitationSource = data.stringMember("elicitationSource"),
+                    url = data.stringMember("url"),
+                    requestId = requestId,
+                    meta = data["_meta"] as? JsonObject
+                )
+                scope.launch { respondToElicitation(requestId, context, handler) }
+            }
+            "command.execute" -> {
+                val requestId = data.stringMember("requestId") ?: return
+                val context = CommandContext(
+                    sessionId = sessionId,
+                    command = data.stringMember("command") ?: "",
+                    commandName = data.stringMember("commandName") ?: "",
+                    args = data.stringMember("args") ?: ""
+                )
+                scope.launch { respondToCommand(requestId, context) }
+            }
+            "mcp.oauth_required" -> {
+                val requestId = data.stringMember("requestId") ?: return
+                val handler = mcpAuthHandler ?: return
+                scope.launch { respondToMcpAuth(requestId, data, handler) }
             }
         }
     }
 
-    private suspend fun runExternalTool(
-        requestId: String,
-        toolCallId: String,
-        toolName: String,
-        arguments: JsonElement?,
-        handler: ToolHandler
-    ) {
+    private suspend fun runExternalTool(requestId: String, invocation: ToolInvocation, handler: ToolHandler) {
         val self = currentCoroutineContext().job
+        invocation.progressReporter = { message -> reportToolProgress(requestId, message) }
         val response = try {
-            val result = handler(arguments, ToolInvocation(sessionId, toolCallId, toolName, arguments))
-            // Claim the request; it fails once the call was cancelled or completed elsewhere.
+            val result = try {
+                handler(invocation.arguments, invocation)
+            } finally {
+                // A handler can retain its invocation; reports after it finishes do nothing.
+                invocation.progressReporter = null
+            }
+            val wireResult = externalToolResult(result)
+            // Claim the request before answering: `external_tool.completed` can arrive before the
+            // answer's response and must not cancel this call's own answer.
             if (!pendingExternalTools.remove(requestId, self)) return
             buildJsonObject {
                 put("sessionId", sessionId)
                 put("requestId", requestId)
-                put("result", externalToolResult(result))
+                put("result", wireResult)
             }
         } catch (e: CancellationException) {
-            pendingExternalTools.remove(requestId, self)
-            throw e
+            if (!currentCoroutineContext().isActive) {
+                // Cancelled by `external_tool.completed` or a disconnect: the call is not answered.
+                pendingExternalTools.remove(requestId, self)
+                throw e
+            }
+            // The handler threw a cancellation of its own (for example a withTimeout): a failure.
+            if (!pendingExternalTools.remove(requestId, self)) return
+            toolErrorResponse(requestId, e)
         } catch (e: Exception) {
             if (!pendingExternalTools.remove(requestId, self)) return
-            buildJsonObject {
-                put("sessionId", sessionId)
-                put("requestId", requestId)
-                put("error", e.message ?: e.toString())
-            }
+            toolErrorResponse(requestId, e)
         }
-        try {
-            client.request("session.tools.handlePendingToolCall", response)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Connection lost or RPC error: nothing more to report.
-        }
+        if (disconnected) return
+        sendQuietly("session.tools.handlePendingToolCall", response)
+    }
+
+    private fun toolErrorResponse(requestId: String, error: Throwable): JsonObject = buildJsonObject {
+        put("sessionId", sessionId)
+        put("requestId", requestId)
+        put("error", errorMessage(error))
+    }
+
+    /** Sends a tool progress report; best-effort, so every failure is ignored. */
+    private suspend fun reportToolProgress(requestId: String, message: String) {
+        if (disconnected) return
+        sendQuietly("session.tools.reportProgress", buildJsonObject {
+            put("sessionId", sessionId)
+            put("requestId", requestId)
+            put("message", message)
+        })
     }
 
     private fun externalToolResult(result: Any?): JsonElement = when (result) {
@@ -627,54 +799,130 @@ class CopilotSession internal constructor(
         else -> JsonPrimitive(result.toString())
     }
 
-    private suspend fun respondToPermissionRequest(requestId: String, permissionRequest: JsonObject) {
-        var decisionContext: Map<String, JsonElement>? = null
-        val decision: JsonObject = try {
-            val result = handlePermissionRequest(permissionRequest)
-            if (result.kind == "no-result") return
-            decisionContext = result.decisionContext
+    private suspend fun respondToPermissionRequest(
+        requestId: String,
+        request: PermissionRequest,
+        handler: PermissionHandler
+    ) {
+        val result = try {
+            handler(request, sessionId)
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            null
+        } catch (_: Exception) {
+            null
+        }
+        if (result?.kind == PermissionDecisionKind.NO_RESULT || disconnected) return
+        val decision = if (result == null) {
+            buildJsonObject { put("kind", PermissionDecisionKind.USER_NOT_AVAILABLE) }
+        } else {
             buildJsonObject {
-                put("kind", result.kind)
-                result.rules?.let { put("rules", JsonArray(it)) }
+                put("kind", toProtocolPermissionKind(result.kind))
+                result.feedback?.let { put("feedback", it) }
+                result.approval?.let { put("approval", it) }
+                result.domain?.let { put("domain", it) }
+                result.locationKey?.let { put("locationKey", it) }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            buildJsonObject { put("kind", "user-not-available") }
         }
-        val context = decisionContext
-        try {
-            client.request("session.permissions.handlePendingPermissionRequest", buildJsonObject {
-                put("sessionId", sessionId)
-                put("requestId", requestId)
-                put("result", decision)
-                context?.let { put("decisionContext", JsonObject(it)) }
+        sendQuietly("session.permissions.handlePendingPermissionRequest", buildJsonObject {
+            put("sessionId", sessionId)
+            put("requestId", requestId)
+            put("result", decision)
+            result?.decisionContext?.let { put("decisionContext", JsonObject(it)) }
+        })
+    }
+
+    private suspend fun respondToElicitation(requestId: String, context: ElicitationContext, handler: ElicitationHandler) {
+        val result = try {
+            handler(context)
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            null
+        } catch (_: Exception) {
+            null
+        }
+        if (disconnected) return
+        val answer = if (result == null) {
+            buildJsonObject { put("action", "cancel") }
+        } else {
+            buildJsonObject {
+                put("action", result.action)
+                result.content?.let { put("content", anyToJson(it)) }
+                result.meta?.let { put("_meta", it) }
+            }
+        }
+        sendQuietly("session.ui.handlePendingElicitation", buildJsonObject {
+            put("sessionId", sessionId)
+            put("requestId", requestId)
+            put("result", answer)
+        })
+    }
+
+    private suspend fun respondToCommand(requestId: String, context: CommandContext) {
+        val handler = commandHandlers[context.commandName]
+        val error: String? = if (handler == null) {
+            "Unknown command: ${context.commandName}"
+        } else {
+            try {
+                handler(context)
+                null
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                errorMessage(e)
+            } catch (e: Exception) {
+                errorMessage(e)
+            }
+        }
+        if (disconnected) return
+        sendQuietly("session.commands.handlePendingCommand", buildJsonObject {
+            put("sessionId", sessionId)
+            put("requestId", requestId)
+            error?.let { put("error", it) }
+        })
+    }
+
+    private suspend fun respondToMcpAuth(requestId: String, request: JsonObject, handler: McpAuthHandler) {
+        val token = try {
+            handler(request.toAnyMap(), sessionId)
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            null
+        } catch (_: Exception) {
+            null
+        }
+        if (disconnected) return
+        sendQuietly("session.mcp.oauth.handlePendingRequest", buildJsonObject {
+            put("sessionId", sessionId)
+            put("requestId", requestId)
+            put("result", buildJsonObject {
+                if (token.isNullOrEmpty()) {
+                    put("kind", "cancelled")
+                } else {
+                    put("kind", "token")
+                    put("accessToken", token)
+                }
             })
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Connection lost or RPC error: nothing more to report.
-        }
+        })
     }
 
     /**
-     * Handles a permission request from the server.
-     * @suppress
+     * Sends a session RPC whose failure there is nobody to report to: a lost connection, an RPC
+     * error, or a `{ "success": false }` answer (another client answered first) is ignored.
      */
-    internal suspend fun handlePermissionRequest(request: JsonObject): PermissionRequestResult {
-        val handler = permissionHandler
-            ?: return PermissionRequestResult(kind = "denied-no-approval-rule-and-could-not-request-from-user")
-
-        return try {
-            val permRequest = PermissionRequest(
-                kind = request["kind"]?.jsonPrimitive?.content ?: "",
-                toolCallId = request["toolCallId"]?.jsonPrimitive?.contentOrNull
-            )
-            handler(permRequest, sessionId)
+    private suspend fun sendQuietly(method: String, params: JsonObject) {
+        try {
+            client.request(method, params)
+        } catch (e: CancellationException) {
+            // A request timeout is a failed delivery; a cancelled caller is still cancelled.
+            currentCoroutineContext().ensureActive()
         } catch (_: Exception) {
-            PermissionRequestResult(kind = "denied-no-approval-rule-and-could-not-request-from-user")
+            // Nothing more to report.
         }
     }
+
+    private fun errorMessage(error: Throwable): String = error.message?.takeIf { it.isNotEmpty() } ?: error.toString()
+
+    private fun JsonObject.toAnyMap(): Map<String, Any?> = mapValues { (_, value) -> jsonElementToAny(value) }
 
     /**
      * Handles a user input request from the server.
@@ -684,20 +932,6 @@ class CopilotSession internal constructor(
         val handler = userInputHandler
             ?: throw RuntimeException("User input requested but no handler registered")
         return handler(request, sessionId)
-    }
-
-    /**
-     * Handles an elicitation request from the server.
-     * @suppress
-     */
-    internal suspend fun handleElicitationRequest(context: ElicitationContext): ElicitationResult {
-        val handler = elicitationHandler
-            ?: return ElicitationResult(action = "dismiss")
-        return try {
-            handler(context)
-        } catch (_: Exception) {
-            ElicitationResult(action = "dismiss")
-        }
     }
 
     /**
@@ -752,4 +986,26 @@ class CopilotSession internal constructor(
         is JsonArray -> element.map { jsonElementToAny(it) }
         is JsonObject -> element.toMap().mapValues { (_, v) -> jsonElementToAny(v) }
     }
+}
+
+/** The JSON-RPC error answered for a `hostPolicy.preCheck` that no session callback can serve. */
+internal fun hostPolicyPreCheckUnavailable(): JsonRpcException =
+    JsonRpcException(-32600, "Host policy pre-check owner is unavailable")
+
+/**
+ * Parses a session event envelope (`id`, `timestamp`, `parentId`, `agentId`, `ephemeral`,
+ * `occurredAt`, `type`, `data`), or returns null when it has no `type`.
+ */
+internal fun parseSessionEvent(obj: JsonObject): SessionEvent? {
+    fun string(key: String): String? = (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    return SessionEvent(
+        type = string("type") ?: return null,
+        id = string("id") ?: "",
+        timestamp = string("timestamp") ?: "",
+        parentId = string("parentId"),
+        agentId = string("agentId"),
+        ephemeral = (obj["ephemeral"] as? JsonPrimitive)?.booleanOrNull,
+        data = obj["data"] as? JsonObject,
+        occurredAt = string("occurredAt")
+    )
 }

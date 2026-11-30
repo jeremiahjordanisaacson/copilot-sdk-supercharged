@@ -61,13 +61,36 @@ object ToolResultObject:
   given Encoder[ToolResultObject] = deriveEncoder
   given Decoder[ToolResultObject] = deriveDecoder
 
-/** Tool invocation context passed to tool handlers. */
+/**
+ * Tool invocation context passed to tool handlers.
+ *
+ * @param requestId   ID of the runtime's pending external tool request (`external_tool.requested`)
+ * @param agentId     ID of the sub-agent whose turn requested this call, when a sub-agent made it
+ * @param traceparent W3C `traceparent` of the runtime's tool call span, when sent
+ * @param tracestate  W3C `tracestate` of the runtime's tool call span, when sent
+ */
 case class ToolInvocation(
   sessionId: String,
   toolCallId: String,
   toolName: String,
-  arguments: Json
-)
+  arguments: Json,
+  requestId: Option[String] = None,
+  agentId: Option[String] = None,
+  traceparent: Option[String] = None,
+  tracestate: Option[String] = None
+):
+  @volatile private[copilot] var progressReporter: Option[String => Future[Unit]] = None
+
+  /**
+   * Reports progress for this tool call (experimental). The runtime turns each report into a
+   * `tool.execution_progress` session event whose `progressMessage` is `message` verbatim.
+   *
+   * Best-effort: the returned Future always succeeds, also when the runtime lacks
+   * `session.tools.reportProgress`. Calls after the handler's Future completed, after the session or
+   * client disconnected, and on a `copy` of this invocation do nothing.
+   */
+  def reportProgress(message: String): Future[Unit] =
+    progressReporter.fold(Future.unit)(report => report(message))
 
 object ToolInvocation:
   given Encoder[ToolInvocation] = deriveEncoder
@@ -218,7 +241,12 @@ object ProviderConfig:
 /** MCP server configuration, sent as a JSON object. */
 type MCPServerConfig = JsonObject
 
-/** Helper to build a local/stdio MCP server config. */
+/**
+ * Helpers to build MCP server configs. `deferTools` ("auto" or "never", see [[ToolDefer]]) controls
+ * tool deferral: "never" keeps the server's tools in the model's initial tool list even when tool
+ * search is enabled; "auto" lets the runtime defer them behind tool search; None uses the runtime
+ * default. It is sent as `deferTools` only when set.
+ */
 object MCPServerConfig:
   def local(
     command: String,
@@ -227,7 +255,8 @@ object MCPServerConfig:
     `type`: Option[String] = None,
     env: Option[Map[String, String]] = None,
     cwd: Option[String] = None,
-    timeout: Option[Int] = None
+    timeout: Option[Int] = None,
+    deferTools: Option[String] = None
   ): JsonObject =
     JsonObject(
       "command" -> command.asJson,
@@ -237,6 +266,7 @@ object MCPServerConfig:
       "env" -> env.asJson,
       "cwd" -> cwd.asJson,
       "timeout" -> timeout.asJson,
+      "deferTools" -> deferTools.asJson,
     ).filter { case (_, v) => !v.isNull }
 
   def remote(
@@ -244,7 +274,8 @@ object MCPServerConfig:
     `type`: String = "http",
     tools: List[String] = List("*"),
     headers: Option[Map[String, String]] = None,
-    timeout: Option[Int] = None
+    timeout: Option[Int] = None,
+    deferTools: Option[String] = None
   ): JsonObject =
     JsonObject(
       "url" -> url.asJson,
@@ -252,6 +283,7 @@ object MCPServerConfig:
       "tools" -> tools.asJson,
       "headers" -> headers.asJson,
       "timeout" -> timeout.asJson,
+      "deferTools" -> deferTools.asJson,
     ).filter { case (_, v) => !v.isNull }
 
 // ============================================================================
@@ -336,20 +368,31 @@ case class CommandDefinition(
   handler: CommandHandler
 )
 
-/** Context for an elicitation request from the server. */
+/**
+ * Context for an elicitation request from the server (`elicitation.requested`).
+ *
+ * @param requestId ID of the pending elicitation request, when the runtime sends one
+ * @param meta      The request's opaque `_meta` object, when the runtime sends one
+ */
 case class ElicitationContext(
   sessionId: String,
   message: String,
   requestedSchema: Option[Map[String, Json]] = None,
   mode: Option[String] = None,
   elicitationSource: Option[String] = None,
-  url: Option[String] = None
+  url: Option[String] = None,
+  requestId: Option[String] = None,
+  meta: Option[Json] = None
 )
 
-/** Result returned from an elicitation handler. */
+/**
+ * Result returned from an elicitation handler. `action` is "accept" (with `content`), "decline" or
+ * "cancel"; `meta` is sent back to the runtime as `_meta` when set.
+ */
 case class ElicitationResult(
   action: String,
-  content: Option[Map[String, Json]] = None
+  content: Option[Map[String, Json]] = None,
+  meta: Option[Json] = None
 )
 
 object ElicitationResult:
@@ -452,7 +495,10 @@ case class SessionConfig(
   requestHeaders: Option[Map[String, String]] = None,
   /** Response format for image generation ("text", "image", "json_object"). */
   responseFormat: Option[String] = None,
-  /** Idle timeout in seconds before the session is automatically closed. */
+  /**
+   * Not sent: the runtime has no per-session idle timeout. Use
+   * `CopilotClientOptions.sessionIdleTimeoutSeconds`, which applies to every session of the CLI.
+   */
   idleTimeout: Option[Int] = None,
   /** Custom instruction directory paths. */
   instructionDirectories: Option[Seq[String]] = None,
@@ -576,6 +622,26 @@ case class SessionConfig(
 
   /** Initial permission mode (see [[PermissionMode]]). */
   permissionMode: Option[String] = None,
+
+  /**
+   * Extension discovery sources (`extensionSources`); only the set members are sent, for example
+   * `ExtensionSources(plugins = Some(false))` excludes plugin extension processes. Requires a
+   * supporting runtime.
+   */
+  extensionSources: Option[ExtensionSources] = None,
+
+  /**
+   * Standalone `extension.mjs`/`extension.cjs`/`extension.js` modules trusted by the host
+   * (`extensionPaths`); sent whenever set, including an empty list. Relative paths resolve against
+   * the session working directory. Requires a supporting runtime.
+   */
+  extensionPaths: Option[List[String]] = None,
+
+  /**
+   * Non-prompting host policy callback consulted before Assisted Permissions (experimental). Never
+   * sent in the create payload; see [[HostPolicyPreCheckOptions]].
+   */
+  hostPolicyPreCheck: Option[HostPolicyPreCheckOptions] = None,
 )
 
 /** Configuration for resuming an existing session. */
@@ -702,6 +768,27 @@ case class ResumeSessionConfig(
 
   /** Permission mode to apply (see [[PermissionMode]]). */
   permissionMode: Option[String] = None,
+
+  /**
+   * Extension discovery sources (`extensionSources`); only the set members are sent. Warm resumes
+   * cannot change source overrides. Requires a supporting runtime.
+   */
+  extensionSources: Option[ExtensionSources] = None,
+
+  /**
+   * Standalone extension modules trusted by the host (`extensionPaths`); sent whenever set. An empty
+   * list removes previously supplied entries. Requires a supporting runtime.
+   */
+  extensionPaths: Option[List[String]] = None,
+
+  /**
+   * Non-prompting host policy callback consulted before Assisted Permissions (experimental).
+   * Re-supply it on every resume; see [[HostPolicyPreCheckOptions]].
+   */
+  hostPolicyPreCheck: Option[HostPolicyPreCheckOptions] = None,
+
+  /** Handler invoked when an MCP server requires OAuth authorization; re-supply it on every resume. */
+  onMcpAuthRequest: Option[McpAuthHandler] = None,
 )
 
 // ============================================================================
@@ -753,6 +840,10 @@ type TraceContextProvider = () => Future[TraceContext]
  * A session event from the Copilot CLI.
  * Events are represented as a typed wrapper around the raw JSON, giving access
  * to the event type discriminator and the full payload.
+ *
+ * `timestamp` is when this copy of the event was recorded. For copies recorded later, such as a
+ * sub-agent's event forwarded to its parent, `occurredAt` (ISO 8601) is when the event originally
+ * happened. `agentId` is set on events that come from a sub-agent.
  */
 case class SessionEvent(
   `type`: String,
@@ -760,19 +851,23 @@ case class SessionEvent(
   parentId: Option[String],
   timestamp: String,
   ephemeral: Option[Boolean] = None,
-  data: Json = Json.obj()
+  data: Json = Json.obj(),
+  agentId: Option[String] = None,
+  occurredAt: Option[String] = None
 )
 
 object SessionEvent:
   given Decoder[SessionEvent] = Decoder.instance { c =>
     for
-      tpe       <- c.get[String]("type")
-      id        <- c.get[String]("id")
-      parentId  <- c.get[Option[String]]("parentId")
-      timestamp <- c.get[String]("timestamp")
-      ephemeral <- c.get[Option[Boolean]]("ephemeral")
-      data      <- c.get[Json]("data")
-    yield SessionEvent(tpe, id, parentId, timestamp, ephemeral, data)
+      tpe        <- c.get[String]("type")
+      id         <- c.get[String]("id")
+      parentId   <- c.get[Option[String]]("parentId")
+      timestamp  <- c.get[String]("timestamp")
+      ephemeral  <- c.get[Option[Boolean]]("ephemeral")
+      data       <- c.get[Json]("data")
+      agentId    <- c.get[Option[String]]("agentId")
+      occurredAt <- c.get[Option[String]]("occurredAt")
+    yield SessionEvent(tpe, id, parentId, timestamp, ephemeral, data, agentId, occurredAt)
   }
 
   given Encoder[SessionEvent] = Encoder.instance { e =>
@@ -783,7 +878,10 @@ object SessionEvent:
       "timestamp" -> e.timestamp.asJson,
       "ephemeral" -> e.ephemeral.asJson,
       "data" -> e.data
-    )
+    ).deepMerge(Json.obj(
+      "agentId" -> e.agentId.asJson,
+      "occurredAt" -> e.occurredAt.asJson
+    ).dropNullValues)
   }
 
 /** All known session event type strings. */
@@ -831,7 +929,11 @@ object SessionEventType:
 // Permission Types
 // ============================================================================
 
-/** Permission request from the server. */
+/**
+ * Permission request from the server (`permission.requested`). `kind` is the request kind, for
+ * example `custom-tool`, `read`, `write`, `shell`, `url` or `mcp`; `extra` holds the full request
+ * object with its kind-specific fields (for example `toolName` for `custom-tool`).
+ */
 case class PermissionRequest(
   kind: String,
   toolCallId: Option[String] = None,
@@ -846,29 +948,93 @@ object PermissionRequest:
     yield PermissionRequest(kind, toolCallId, c.value)
   }
 
-/** Result of a permission request. */
+/**
+ * Result of a permission request. Set `kind` to one of the protocol 4 decisions ([[ApproveOnce]],
+ * [[ApproveForSession]], [[ApproveForLocation]], [[Reject]], [[UserNotAvailable]]) or [[NoResult]]
+ * to leave the request unanswered. The legacy values [[Approved]] and the `denied-*` kinds are
+ * still accepted: they are sent as `approve-once` and `reject`.
+ *
+ * @param rules        Legacy rule list; not sent under protocol 4
+ * @param feedback     Optional feedback explaining a `reject` decision
+ * @param approval     Approval to remember for `approve-for-session` (optional) or `approve-for-location` (required)
+ * @param domain       URL domain to approve for the rest of the session (`approve-for-session`, URL prompts only)
+ * @param locationKey  Location key (git root or working directory) for `approve-for-location`
+ */
 case class PermissionRequestResult(
   kind: String,
   rules: Option[List[Json]] = None,
 
   /** Opaque context forwarded on permission replies. */
-  decisionContext: Option[Map[String, Json]] = None
+  decisionContext: Option[Map[String, Json]] = None,
+  feedback: Option[String] = None,
+  approval: Option[Json] = None,
+  domain: Option[String] = None,
+  locationKey: Option[String] = None
 )
 
 object PermissionRequestResult:
   given Encoder[PermissionRequestResult] = deriveEncoder
   given Decoder[PermissionRequestResult] = deriveDecoder
 
+  /** Approve this single request. */
+  val ApproveOnce = "approve-once"
+  /** Approve and remember for the rest of the session. */
+  val ApproveForSession = "approve-for-session"
+  /** Approve and persist for the project location (requires `approval` and `locationKey`). */
+  val ApproveForLocation = "approve-for-location"
+  /** Reject the request, optionally with `feedback`. */
+  val Reject = "reject"
+  /** No user is available to answer. */
+  val UserNotAvailable = "user-not-available"
+  /** Do not answer; another client or a later call settles the request. */
+  val NoResult = "no-result"
+
+  /** Legacy alias of [[ApproveOnce]]. */
   val Approved = "approved"
+  /** Legacy denial; sent as [[Reject]]. */
   val DeniedByRules = "denied-by-rules"
+  /** Legacy denial; sent as [[Reject]]. */
   val DeniedNoApprovalRule = "denied-no-approval-rule-and-could-not-request-from-user"
+  /** Legacy denial; sent as [[Reject]]. */
   val DeniedInteractively = "denied-interactively-by-user"
+
+/**
+ * Maps legacy permission result kinds onto protocol 4 decision kinds: `approved` (and `allow`)
+ * become `approve-once`, `approved-for-session`/`approved-for-location` become their protocol 4
+ * forms, and every denial (`denied-*`, `deny`, `denied`) becomes `reject`.
+ */
+private[copilot] def toProtocolPermissionKind(kind: String): String = kind match
+  case "approved" | "allow" | "approve" => PermissionRequestResult.ApproveOnce
+  case "approved-for-session" => PermissionRequestResult.ApproveForSession
+  case "approved-for-location" => PermissionRequestResult.ApproveForLocation
+  case "deny" | "denied" => PermissionRequestResult.Reject
+  case other if other.startsWith("denied-") => PermissionRequestResult.Reject
+  case other => other
 
 /** Permission handler function type. */
 type PermissionHandler = (PermissionRequest, PermissionInvocation) => Future[PermissionRequestResult]
 
-/** Context for a permission request invocation. */
-case class PermissionInvocation(sessionId: String)
+/**
+ * Context for a permission request invocation.
+ *
+ * @param requestId                  ID of the pending permission request
+ * @param promptRequest              The user-facing prompt the runtime would show, when sent
+ * @param agentMode                  Agent mode captured for the request, when sent
+ * @param permissionMode             Session permission mode when the request was made, when sent
+ * @param ownerSessionId             Session that owns the request, when sent
+ * @param assistedApprovalAssessment Assisted approval assessment of the request, when sent
+ * @param programToolCallId          Tool call ID of the program that made the request, when sent
+ */
+case class PermissionInvocation(
+  sessionId: String,
+  requestId: Option[String] = None,
+  promptRequest: Option[Json] = None,
+  agentMode: Option[String] = None,
+  permissionMode: Option[String] = None,
+  ownerSessionId: Option[String] = None,
+  assistedApprovalAssessment: Option[Json] = None,
+  programToolCallId: Option[String] = None
+)
 
 // ============================================================================
 // User Input Types
@@ -1333,13 +1499,25 @@ object ModelInfo:
 /** Input configuration for a slash command. */
 case class SlashCommandInput(
   hint: String,
-  completion: Option[SlashCommandInputCompletion] = None
+  completion: Option[SlashCommandInputCompletion] = None,
+
+  /** Literal choices the input accepts, each with a description, as sent by the runtime. */
+  choices: Option[List[Json]] = None,
+
+  /** Whether the command requires non-empty input. */
+  required: Option[Boolean] = None,
+
+  /** Whether the full text after the command name is one argument. */
+  preserveMultilineInput: Option[Boolean] = None
 )
 
 object SlashCommandInput:
   given Decoder[SlashCommandInput] = deriveDecoder
 
-/** Information about a slash command. */
+/**
+ * Information about a slash command, for example from the runtime command catalog
+ * ([[CopilotClient.listRuntimeCommands]], experimental).
+ */
 case class SlashCommandInfo(
   allowDuringAgentExecution: Boolean,
   description: String,
@@ -1347,7 +1525,31 @@ case class SlashCommandInfo(
   name: String,
   aliases: Option[List[String]] = None,
   experimental: Option[Boolean] = None,
-  input: Option[SlashCommandInput] = None
+  input: Option[SlashCommandInput] = None,
+
+  /** Display name, including the leading slash. */
+  displayName: Option[String] = None,
+
+  /** Command source, such as runtime, skill, or protocol-client. */
+  source: Option[String] = None,
+
+  /** Whether invocation stops processing the queued commands. */
+  stopsQueueProcessing: Option[Boolean] = None,
+
+  /** Whether the command can be the first message in a session. */
+  availableAtSessionStart: Option[Boolean] = None,
+
+  /** Nested terminal argument grammar, serialized as JSON. */
+  cliArgsJson: Option[String] = None,
+
+  /** Skill that provides the command. */
+  skillName: Option[String] = None,
+
+  /** Plugin that provides the command. */
+  pluginName: Option[String] = None,
+
+  /** Whether the command may be the target of `/every` and `/after` schedules. */
+  schedulable: Option[Boolean] = None
 )
 
 object SlashCommandInfo:
@@ -2482,3 +2684,152 @@ object PermissionsExtensionApprovalsRevokeResult:
   /** Parses a `permissions.extensionApprovals.revoke` result from its wire shape. */
   def fromJson(json: Json): PermissionsExtensionApprovalsRevokeResult =
     PermissionsExtensionApprovalsRevokeResult(revoked = json.hcursor.get[Boolean]("revoked").getOrElse(false))
+
+// ============================================================================
+// v3.2.0 feature types (parity with the Microsoft Copilot SDK 2.0.3-preview.5)
+// ============================================================================
+
+/**
+ * Extension discovery sources (`extensionSources`, a root-level session option). Only the set
+ * members are sent; an unset member keeps the runtime's existing discovery. Selecting sources does
+ * not enable extensions or grant trust.
+ *
+ * @param user    Discover personal extensions when true; exclude them when false
+ * @param project Discover project extensions when true; exclude them when false
+ * @param plugins Permit extensions from otherwise-active plugins (runtime default true); false
+ *                excludes plugin extension processes
+ */
+case class ExtensionSources(
+  user: Option[Boolean] = None,
+  project: Option[Boolean] = None,
+  plugins: Option[Boolean] = None
+):
+  /** Returns the wire shape with only the set members. */
+  def toJson: Json = Json.obj(
+    "user" -> user.asJson,
+    "project" -> project.asJson,
+    "plugins" -> plugins.asJson
+  ).dropNullValues
+
+/** Decisions a host policy pre-check can return ([[HostPolicyPreCheckResult.decision]]). */
+object HostPolicyPreCheckDecision:
+  /** Host policy settles the request as approved without prompting. */
+  val Approve = "approve"
+  /** The runtime continues through its normal Assisted Permissions flow. */
+  val Defer = "defer"
+
+/**
+ * A `hostPolicy.preCheck` request from the runtime (experimental).
+ *
+ * @param permissionRequest The permission request being evaluated (same shape as
+ *                          `permission.requested`'s `permissionRequest`)
+ * @param promptRequest     The user-facing gate the host may settle (same shape as
+ *                          `permission.requested`'s `promptRequest`)
+ * @param agentMode         Agent mode captured for the request, when available
+ * @param policyRevision    Live host policy revision whose decision the runtime will accept
+ */
+case class HostPolicyPreCheckRequest(
+  sessionId: String,
+  requestId: String,
+  permissionRequest: Json,
+  promptRequest: Json,
+  agentMode: Option[String],
+  policyRevision: Long
+)
+
+/**
+ * The answer to a [[HostPolicyPreCheckRequest]].
+ *
+ * @param decision       [[HostPolicyPreCheckDecision.Approve]] or [[HostPolicyPreCheckDecision.Defer]]
+ * @param policyRevision Policy revision used for the decision
+ */
+case class HostPolicyPreCheckResult(decision: String, policyRevision: Long)
+
+/** Decides a host policy pre-check. It must not prompt or have side effects. */
+type HostPolicyPreCheckHandler = HostPolicyPreCheckRequest => Future[HostPolicyPreCheckResult]
+
+/**
+ * Host policy pre-check (experimental): a non-prompting callback the runtime may consult before the
+ * Assisted Permissions judge for eligible path, read, and custom-tool requests. "approve" lets the
+ * request proceed; "defer" hands it to the normal Assisted Permissions flow.
+ *
+ * Never sent in the create/resume payload. After the session opens, the SDK calls
+ * `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck`,
+ * declares the callback with `session.permissions.configure`. Re-supply it on every resume.
+ * Unsupported and remote runtimes ignore it.
+ *
+ * @param policyRevision Host policy revision, from 0 through 2^53 - 1
+ * @param onRequest      Decides each pre-check
+ */
+case class HostPolicyPreCheckOptions(policyRevision: Long, onRequest: HostPolicyPreCheckHandler):
+  require(
+    policyRevision >= 0 && policyRevision <= HostPolicyPreCheckOptions.MaxPolicyRevision,
+    s"policyRevision must be between 0 and ${HostPolicyPreCheckOptions.MaxPolicyRevision}, got $policyRevision"
+  )
+
+object HostPolicyPreCheckOptions:
+  /** Largest accepted policy revision (2^53 - 1). */
+  val MaxPolicyRevision: Long = 9007199254740991L
+
+/**
+ * Result of [[CopilotSession.getPermissionCapabilities]] (`session.permissions.getCapabilities`,
+ * experimental).
+ *
+ * @param assistedApproval   Whether LLM-assisted approval is enabled for this session
+ * @param bypassPermissions  Whether managed policy currently permits unconditional approval
+ * @param hostPolicyPreCheck Whether this local session supports `hostPolicy.preCheck`; None when not reported
+ */
+case class PermissionsCapabilities(
+  assistedApproval: Boolean,
+  bypassPermissions: Boolean,
+  hostPolicyPreCheck: Option[Boolean] = None
+)
+
+object PermissionsCapabilities:
+  /** Parses a `session.permissions.getCapabilities` result from its wire shape. */
+  def fromJson(json: Json): PermissionsCapabilities =
+    val c = json.hcursor
+    PermissionsCapabilities(
+      assistedApproval = c.get[Boolean]("assistedApproval").getOrElse(false),
+      bypassPermissions = c.get[Boolean]("bypassPermissions").getOrElse(false),
+      hostPolicyPreCheck = c.get[Boolean]("hostPolicyPreCheck").toOption
+    )
+
+/**
+ * Host policy pre-check declaration for [[PermissionsConfigureParams.hostPolicyPreCheck]].
+ *
+ * @param enabled        Whether this connection declares the pre-check; false disables it
+ * @param policyRevision Host policy revision, from 0 through 2^53 - 1
+ */
+case class PermissionsConfigureHostPolicyPreCheck(enabled: Boolean, policyRevision: Long)
+
+/**
+ * Parameters of [[CopilotSession.configurePermissions]] (`session.permissions.configure`,
+ * experimental). Every field is optional and only the set fields are sent; an omitted field leaves
+ * the runtime's value unchanged. Use the `Json` overload for fields not listed here.
+ *
+ * @param approveAllToolPermissionRequests Auto-approve tool permission requests without prompting
+ * @param approveAllReadPermissionRequests Auto-approve path/URL read permission requests
+ * @param assistedApprovalInstructions     Instructions appended to the assisted-approval judge's
+ *                                         system prompt; empty clears them
+ * @param hostPolicyPermissionHandler      Declares that this connection's permission handler applies
+ *                                         non-human host policy
+ * @param hostPolicyPreCheck               Declares (or disables) the host policy pre-check
+ */
+case class PermissionsConfigureParams(
+  approveAllToolPermissionRequests: Option[Boolean] = None,
+  approveAllReadPermissionRequests: Option[Boolean] = None,
+  assistedApprovalInstructions: Option[String] = None,
+  hostPolicyPermissionHandler: Option[Boolean] = None,
+  hostPolicyPreCheck: Option[PermissionsConfigureHostPolicyPreCheck] = None
+):
+  /** Returns the wire shape with only the set fields (without `sessionId`). */
+  def toJson: Json = Json.obj(
+    "approveAllToolPermissionRequests" -> approveAllToolPermissionRequests.asJson,
+    "approveAllReadPermissionRequests" -> approveAllReadPermissionRequests.asJson,
+    "assistedApprovalInstructions" -> assistedApprovalInstructions.asJson,
+    "hostPolicyPermissionHandler" -> hostPolicyPermissionHandler.asJson,
+    "hostPolicyPreCheck" -> hostPolicyPreCheck.map { p =>
+      Json.obj("enabled" -> p.enabled.asJson, "policyRevision" -> p.policyRevision.asJson)
+    }.asJson
+  ).dropNullValues

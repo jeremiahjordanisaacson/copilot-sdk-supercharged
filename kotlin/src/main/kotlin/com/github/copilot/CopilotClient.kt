@@ -87,6 +87,9 @@ class CopilotClient(
 
     companion object {
         private val PORT_PATTERN = Pattern.compile("listening on port (\\d+)", Pattern.CASE_INSENSITIVE)
+
+        /** How long `start()` waits for the CLI's first answer; a fresh CLI first unpacks its runtime. */
+        private const val STARTUP_TIMEOUT_MS = 60_000L
     }
 
     init {
@@ -199,6 +202,7 @@ class CopilotClient(
                 errors.add("Failed to destroy session ${session.sessionId} after 3 attempts: ${lastError.message}")
             }
         }
+        sessions.values.forEach { it.markDisconnected() }
         sessions.clear()
         gitHubTokenProviders.clear()
 
@@ -243,6 +247,7 @@ class CopilotClient(
      * Forcefully stops the CLI server without graceful cleanup.
      */
     fun forceStop() {
+        sessions.values.forEach { it.markDisconnected() }
         sessions.clear()
         gitHubTokenProviders.clear()
         rpcClient?.stop()
@@ -260,6 +265,9 @@ class CopilotClient(
 
     /**
      * Creates a new conversation session.
+     *
+     * When [SessionConfig.sessionId] is null the SDK generates the session ID, so the session can
+     * be routed before `session.create` returns.
      */
     suspend fun createSession(config: SessionConfig = SessionConfig()): CopilotSession {
         validateGitHubTokenOptions(config.gitHubToken, config.gitHubTokenProvider)
@@ -267,32 +275,78 @@ class CopilotClient(
         ensureConnected()
         val client = rpcClient ?: throw IllegalStateException("Client not connected")
 
-        val registrationId = registerGitHubTokenProvider(config.gitHubTokenProvider, config.sessionId)
+        val sessionId = config.sessionId ?: UUID.randomUUID().toString()
+        val registrationId = registerGitHubTokenProvider(config.gitHubTokenProvider, sessionId)
         val payload = applyModeDefaults(
-            groupSessionParams(buildCreateSessionPayload(config, registrationId), resume = false)
+            groupSessionParams(buildCreateSessionPayload(config, sessionId, registrationId), resume = false)
         )
-        val response = try {
-            client.request("session.create", payload)
-        } catch (e: Exception) {
-            registrationId?.let { gitHubTokenProviders.remove(it) }
-            throw e
-        }
-        val responseObj = response.jsonObject
-        val sessionId = responseObj["sessionId"]!!.jsonPrimitive.content
-        val workspacePath = responseObj["workspacePath"]?.jsonPrimitive?.contentOrNull
 
-        val session = CopilotSession(sessionId, client, clientScope, workspacePath)
+        val session = CopilotSession(sessionId, client, clientScope)
         session.registerTools(config.tools)
+        session.registerCommands(config.commands)
         config.onPermissionRequest?.let { session.registerPermissionHandler(it) }
         config.onUserInputRequest?.let { session.registerUserInputHandler(it) }
         config.onElicitationRequest?.let { session.registerElicitationHandler(it) }
         config.hooks?.let { session.registerHooks(it) }
         config.onShellAuthenticationRequest?.let { session.registerShellAuthenticationHandler(it) }
         config.memory?.storeMemory?.let { session.registerMemoryStore(it) }
-        commitGitHubTokenProvider(session, registrationId)
-        sessions[sessionId] = session
+        config.onMcpAuthRequest?.let { session.registerMcpAuthHandler(it) }
+        config.hostPolicyPreCheck?.let { session.registerHostPolicyPreCheck(it.onRequest) }
+        return openSession(
+            client, session, "session.create", payload, registrationId,
+            config.hostPolicyPreCheck, mcpAuth = config.onMcpAuthRequest != null
+        )
+    }
 
+    /**
+     * Routes [session] before sending [method] (so requests and events that arrive while the
+     * runtime opens the session reach its handlers), then declares the host policy pre-check and
+     * MCP OAuth interest. On failure the session is unrouted and the error is rethrown.
+     */
+    private suspend fun openSession(
+        client: JsonRpcClient,
+        session: CopilotSession,
+        method: String,
+        payload: JsonObject,
+        registrationId: String?,
+        hostPolicyPreCheck: HostPolicyPreCheckOptions?,
+        mcpAuth: Boolean
+    ): CopilotSession {
+        val sessionId = session.sessionId
+        val replaced = sessions.put(sessionId, session)
+        try {
+            val response = client.request(method, payload) as? JsonObject ?: JsonObject(emptyMap())
+            val returnedId = (response["sessionId"] as? JsonPrimitive)?.contentOrNull
+            if (returnedId != null && returnedId != sessionId) {
+                throw IllegalStateException("$method returned sessionId $returnedId but the caller requested $sessionId")
+            }
+            session.workspacePath = (response["workspacePath"] as? JsonPrimitive)?.contentOrNull
+            hostPolicyPreCheck?.let { configureHostPolicyPreCheck(session, it) }
+            if (mcpAuth) {
+                client.request("session.eventLog.registerInterest", buildJsonObject {
+                    put("sessionId", sessionId)
+                    put("eventType", "mcp.oauth_required")
+                })
+            }
+        } catch (e: Throwable) {
+            session.markDisconnected()
+            if (replaced != null) sessions.replace(sessionId, session, replaced) else sessions.remove(sessionId, session)
+            registrationId?.let { gitHubTokenProviders.remove(it) }
+            throw e
+        }
+        commitGitHubTokenProvider(session, registrationId)
         return session
+    }
+
+    /**
+     * Declares the host policy pre-check: reads `session.permissions.getCapabilities` and, only when
+     * the runtime reports `hostPolicyPreCheck: true`, sends `session.permissions.configure`.
+     */
+    private suspend fun configureHostPolicyPreCheck(session: CopilotSession, options: HostPolicyPreCheckOptions) {
+        if (session.getPermissionCapabilities().hostPolicyPreCheck != true) return
+        session.configurePermissions(PermissionsConfigureParams(
+            hostPolicyPreCheck = PermissionsConfigureHostPolicyPreCheck(enabled = true, policyRevision = options.policyRevision)
+        ))
     }
 
     /**
@@ -313,19 +367,7 @@ class CopilotClient(
             config.model?.let { put("model", it) }
             config.reasoningEffort?.let { put("reasoningEffort", json.encodeToJsonElement(ReasoningEffort.serializer(), it)) }
             config.configDir?.let { put("configDir", it) }
-            config.tools?.let { tools ->
-                put("tools", buildJsonArray {
-                    for (tool in tools) {
-                        add(buildJsonObject {
-                            put("name", tool.name)
-                            tool.description?.let { put("description", it) }
-                            tool.parameters?.let { put("parameters", anyToJsonElement(it)) }
-                            tool.defer?.let { put("defer", it) }
-                            tool.idempotent?.let { put("idempotent", it) }
-                        })
-                    }
-                })
-            }
+            config.tools?.let { put("tools", toolsToJson(it)) }
             config.systemMessage?.let { put("systemMessage", json.encodeToJsonElement(SystemMessageConfig.serializer(), it)) }
             config.availableTools?.let { put("availableTools", json.encodeToJsonElement(it)) }
             config.excludedTools?.let { put("excludedTools", json.encodeToJsonElement(it)) }
@@ -383,31 +425,25 @@ class CopilotClient(
             }
             if (config.onShellAuthenticationRequest != null) put("requestShellAuthentication", true)
             config.permissionMode?.let { put("permissionMode", it) }
+            putExtensionOptions(config.extensionSources, config.extensionPaths)
         }
         val payload = applyModeDefaults(groupSessionParams(flatPayload, resume = true))
 
-        val response = try {
-            client.request("session.resume", payload)
-        } catch (e: Exception) {
-            registrationId?.let { gitHubTokenProviders.remove(it) }
-            throw e
-        }
-        val responseObj = response.jsonObject
-        val resumedId = responseObj["sessionId"]!!.jsonPrimitive.content
-        val workspacePath = responseObj["workspacePath"]?.jsonPrimitive?.contentOrNull
-
-        val session = CopilotSession(resumedId, client, clientScope, workspacePath)
+        val session = CopilotSession(sessionId, client, clientScope)
         session.registerTools(config.tools)
+        session.registerCommands(config.commands)
         config.onPermissionRequest?.let { session.registerPermissionHandler(it) }
         config.onUserInputRequest?.let { session.registerUserInputHandler(it) }
         config.onElicitationRequest?.let { session.registerElicitationHandler(it) }
         config.hooks?.let { session.registerHooks(it) }
         config.onShellAuthenticationRequest?.let { session.registerShellAuthenticationHandler(it) }
         config.memory?.storeMemory?.let { session.registerMemoryStore(it) }
-        commitGitHubTokenProvider(session, registrationId)
-        sessions[resumedId] = session
-
-        return session
+        config.onMcpAuthRequest?.let { session.registerMcpAuthHandler(it) }
+        config.hostPolicyPreCheck?.let { session.registerHostPolicyPreCheck(it.onRequest) }
+        return openSession(
+            client, session, "session.resume", payload, registrationId,
+            config.hostPolicyPreCheck, mcpAuth = config.onMcpAuthRequest != null
+        )
     }
 
     /**
@@ -501,7 +537,7 @@ class CopilotClient(
             val error = result.jsonObject["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown error"
             throw RuntimeException("Failed to delete session $sessionId: $error")
         }
-        sessions.remove(sessionId)
+        sessions.remove(sessionId)?.markDisconnected()
     }
 
     /**
@@ -538,6 +574,38 @@ class CopilotClient(
         ensureConnected()
         val client = rpcClient ?: throw IllegalStateException("Client not connected")
         client.request("managedSettings.clearCache", JsonObject(emptyMap()))
+    }
+
+    /**
+     * Lists the runtime command catalog (`commands.list`, experimental): built-in, skill-backed and
+     * client-owned slash commands, without a session. Unrelated to a session's own command list.
+     *
+     * @param includeUnavailable Include commands unavailable before session creation (runtime default false)
+     * @param forgeAgentEnabled Show Forge chronicle choices; affects metadata only
+     */
+    suspend fun listRuntimeCommands(
+        includeUnavailable: Boolean? = null,
+        forgeAgentEnabled: Boolean? = null
+    ): List<SlashCommandInfo> {
+        ensureConnected()
+        val client = rpcClient ?: throw IllegalStateException("Client not connected")
+        val result = client.request("commands.list", buildJsonObject {
+            includeUnavailable?.let { put("includeUnavailable", it) }
+            forgeAgentEnabled?.let { put("forgeAgentEnabled", it) }
+        })
+        val commands = (result as? JsonObject)?.get("commands") as? JsonArray ?: return emptyList()
+        return commands.mapNotNull { SlashCommandInfo.fromJson(it) }
+    }
+
+    /**
+     * Returns the runtime-owned instructions for an agent that consolidates a session context board
+     * (`contextBoard.getConsolidationPrompt`, experimental).
+     */
+    suspend fun getContextBoardConsolidationPrompt(): String {
+        ensureConnected()
+        val client = rpcClient ?: throw IllegalStateException("Client not connected")
+        val result = client.request("contextBoard.getConsolidationPrompt", JsonObject(emptyMap()))
+        return ((result as? JsonObject)?.get("prompt") as? JsonPrimitive)?.contentOrNull ?: ""
     }
 
     /**
@@ -712,25 +780,13 @@ class CopilotClient(
 
     private fun anyToJsonElement(value: Any?): JsonElement = anyToJson(value)
 
-    private fun buildCreateSessionPayload(config: SessionConfig, registrationId: String? = null): JsonObject {
+    private fun buildCreateSessionPayload(config: SessionConfig, sessionId: String, registrationId: String? = null): JsonObject {
         return buildJsonObject {
             config.model?.let { put("model", it) }
-            config.sessionId?.let { put("sessionId", it) }
+            put("sessionId", sessionId)
             config.reasoningEffort?.let { put("reasoningEffort", json.encodeToJsonElement(ReasoningEffort.serializer(), it)) }
             config.configDir?.let { put("configDir", it) }
-            config.tools?.let { tools ->
-                put("tools", buildJsonArray {
-                    for (tool in tools) {
-                        add(buildJsonObject {
-                            put("name", tool.name)
-                            tool.description?.let { put("description", it) }
-                            tool.parameters?.let { put("parameters", anyToJsonElement(it)) }
-                            tool.defer?.let { put("defer", it) }
-                            tool.idempotent?.let { put("idempotent", it) }
-                        })
-                    }
-                })
-            }
+            config.tools?.let { put("tools", toolsToJson(it)) }
             config.systemMessage?.let { put("systemMessage", json.encodeToJsonElement(SystemMessageConfig.serializer(), it)) }
             config.availableTools?.let { put("availableTools", json.encodeToJsonElement(it)) }
             config.excludedTools?.let { put("excludedTools", json.encodeToJsonElement(it)) }
@@ -769,7 +825,8 @@ class CopilotClient(
             config.gitHubToken?.let { put("gitHubToken", JsonPrimitive(it)) }
             config.commands?.let { put("commands", commandsToJson(it)) }
             if (config.onElicitationRequest != null) put("requestElicitation", true)
-            // Wire sessionIdleTimeoutSeconds (idleTimeout), requestHeaders, imageGeneration / responseFormat
+            // Wire requestHeaders, imageGeneration / responseFormat (idleTimeout is not sent: the idle
+            // timeout is the CLI-wide CopilotClientOptions.sessionIdleTimeoutSeconds)
             config.requestHeaders?.let { put("requestHeaders", json.encodeToJsonElement(it)) }
             config.responseFormat?.let { put("responseFormat", JsonPrimitive(it)) }
 
@@ -798,8 +855,6 @@ class CopilotClient(
             config.experimentalMode?.let { put("enableExperimentalMode", JsonPrimitive(it)) }
             config.contentExclusion?.let { put("contentExclusion", JsonPrimitive(it)) }
             config.instructionDirectories?.let { put("instructionDirectories", json.encodeToJsonElement(it)) }
-            // MCP OAuth host token handler: signal to the runtime that a handler is registered.
-            if (config.onMcpAuthRequest != null) put("mcpAuthHandler", true)
 
             // --- v2.6.0 upstream-sync session options ---
             // CAPI provider options (github.capi): explicit CapiConfig members win over the flat fields.
@@ -827,7 +882,31 @@ class CopilotClient(
             if (config.memory?.storeMemory != null) put("hasMemoryStore", true)
             if (config.onShellAuthenticationRequest != null) put("requestShellAuthentication", true)
             config.permissionMode?.let { put("permissionMode", it) }
+            putExtensionOptions(config.extensionSources, config.extensionPaths)
         }
+    }
+
+    /** Encodes tool declarations (`tools.definitions`); every SDK tool has a handler. */
+    private fun toolsToJson(tools: List<Tool>): JsonArray = buildJsonArray {
+        for (tool in tools) {
+            add(buildJsonObject {
+                put("name", tool.name)
+                tool.description?.let { put("description", it) }
+                tool.parameters?.let { put("parameters", anyToJsonElement(it)) }
+                put("hasHandler", true)
+                tool.defer?.let { put("defer", it) }
+                tool.idempotent?.let { put("idempotent", it) }
+            })
+        }
+    }
+
+    /**
+     * Adds the root-level `extensionSources` (only its set members) and `extensionPaths` (whenever
+     * supplied, including an empty list) options.
+     */
+    private fun JsonObjectBuilder.putExtensionOptions(sources: ExtensionSources?, paths: List<String>?) {
+        sources?.let { put("extensionSources", it.toJson()) }
+        paths?.let { list -> put("extensionPaths", JsonArray(list.map { JsonPrimitive(it) })) }
     }
 
     /**
@@ -1014,7 +1093,7 @@ class CopilotClient(
         if (wire.isEmpty()) return
         val client = rpcClient ?: throw IllegalStateException("Client not connected")
         try {
-            client.request("connect", buildJsonObject { put("clientInfo", wire) })
+            client.request("connect", buildJsonObject { put("clientInfo", wire) }, STARTUP_TIMEOUT_MS)
         } catch (e: JsonRpcException) {
             if (!isMethodNotFound(e, "connect")) throw e
         }
@@ -1022,7 +1101,12 @@ class CopilotClient(
 
     private suspend fun verifyProtocolVersion(){
         val expected = getSdkProtocolVersion()
-        val pingResult = ping()
+        // The first answer can take tens of seconds while a fresh CLI unpacks its runtime.
+        val client = rpcClient ?: throw IllegalStateException("Client not connected")
+        val pingResult = json.decodeFromJsonElement(
+            PingResponse.serializer(),
+            client.request("ping", JsonObject(emptyMap()), STARTUP_TIMEOUT_MS)
+        )
         val serverVersion = pingResult.protocolVersion
 
         if (serverVersion == null) {
@@ -1068,6 +1152,10 @@ class CopilotClient(
             }
             if (!resolvedUseLoggedInUser) {
                 args.add("--no-auto-login")
+            }
+            options.sessionIdleTimeoutSeconds?.takeIf { it > 0 }?.let {
+                args.add("--session-idle-timeout")
+                args.add(it.toString())
             }
 
             // Verify CLI exists before spawning
@@ -1170,12 +1258,11 @@ class CopilotClient(
             }
         }
 
-        // Handle incoming requests from server
-        client.setRequestHandler("tool.call") { params -> handleToolCallRequest(params) }
-        client.setRequestHandler("permission.request") { params -> handlePermissionRequest(params) }
+        // Handle incoming requests from server. Custom tools, permission prompts, elicitation, slash
+        // commands, and MCP OAuth arrive as session events instead (see CopilotSession).
         client.setRequestHandler("userInput.request") { params -> handleUserInputRequest(params) }
         client.setRequestHandler("hooks.invoke") { params -> handleHooksInvoke(params) }
-        client.setRequestHandler("elicitation.request") { params -> handleElicitationRequest(params) }
+        client.setRequestHandler("hostPolicy.preCheck") { params -> handleHostPolicyPreCheck(params) }
         client.setRequestHandler("gitHubToken.getToken") { params -> handleGitHubTokenRequest(params) }
         client.setRequestHandler("shellAuthentication.request") { params -> handleShellAuthenticationRequest(params) }
         client.setRequestHandler("shellAuthentication.cancel") { params -> handleShellAuthenticationCancel(params) }
@@ -1195,6 +1282,13 @@ class CopilotClient(
         client.setRequestHandler("sessionFs.readdirWithTypes") { params -> handleSessionFsReaddirWithTypes(params) }
         client.setRequestHandler("sessionFs.rm") { params -> handleSessionFsRm(params) }
         client.setRequestHandler("sessionFs.rename") { params -> handleSessionFsRename(params) }
+    }
+
+    /** Answers `hostPolicy.preCheck` with the owning session's callback (-32600 when there is none). */
+    private suspend fun handleHostPolicyPreCheck(params: JsonObject): JsonElement {
+        val sessionId = (params["sessionId"] as? JsonPrimitive)?.contentOrNull
+        val session = sessionId?.let { sessions[it] } ?: throw hostPolicyPreCheckUnavailable()
+        return session.handleHostPolicyPreCheck(params)
     }
 
     /** Answers `shellAuthentication.request` with the owning session's handler (`cancel` when unavailable). */
@@ -1258,14 +1352,9 @@ class CopilotClient(
     }
 
     private fun handleSessionEventNotification(params: JsonObject) {
-        val sessionId = params["sessionId"]?.jsonPrimitive?.contentOrNull ?: return
-        val eventElement = params["event"]?.jsonObject ?: return
+        val sessionId = (params["sessionId"] as? JsonPrimitive)?.contentOrNull ?: return
+        val event = (params["event"] as? JsonObject)?.let(::parseSessionEvent) ?: return
         val session = sessions[sessionId] ?: return
-
-        val event = SessionEvent(
-            type = eventElement["type"]?.jsonPrimitive?.content ?: return,
-            data = eventElement["data"]?.jsonObject
-        )
         session.dispatchEvent(event)
     }
 
@@ -1296,75 +1385,6 @@ class CopilotClient(
                 handler(event)
             } catch (_: Exception) {
                 // Ignore handler errors
-            }
-        }
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private suspend fun handleToolCallRequest(params: JsonObject): JsonObject {
-        val sessionId = params["sessionId"]?.jsonPrimitive?.content
-            ?: throw RuntimeException("Invalid tool call payload: missing sessionId")
-        val toolCallId = params["toolCallId"]?.jsonPrimitive?.content
-            ?: throw RuntimeException("Invalid tool call payload: missing toolCallId")
-        val toolName = params["toolName"]?.jsonPrimitive?.content
-            ?: throw RuntimeException("Invalid tool call payload: missing toolName")
-        val arguments = params["arguments"]
-
-        val session = sessions[sessionId]
-            ?: throw RuntimeException("Unknown session $sessionId")
-
-        val handler = session.getToolHandler(toolName)
-        if (handler == null) {
-            return buildJsonObject {
-                put("result", buildJsonObject {
-                    put("textResultForLlm", "Tool '$toolName' is not supported by this client instance.")
-                    put("resultType", "failure")
-                    put("error", "tool '$toolName' not supported")
-                    put("toolTelemetry", JsonObject(emptyMap()))
-                })
-            }
-        }
-
-        return try {
-            val invocation = ToolInvocation(sessionId, toolCallId, toolName, arguments)
-            val result = handler(arguments, invocation)
-            buildJsonObject {
-                put("result", normalizeToolResult(result))
-            }
-        } catch (e: Exception) {
-            buildJsonObject {
-                put("result", buildJsonObject {
-                    put("textResultForLlm", "Invoking this tool produced an error. Detailed information is not available.")
-                    put("resultType", "failure")
-                    put("error", e.message ?: "Unknown error")
-                    put("toolTelemetry", JsonObject(emptyMap()))
-                })
-            }
-        }
-    }
-
-    private suspend fun handlePermissionRequest(params: JsonObject): JsonObject {
-        val sessionId = params["sessionId"]?.jsonPrimitive?.content
-            ?: throw RuntimeException("Invalid permission request payload")
-        val permissionRequest = params["permissionRequest"]?.jsonObject
-            ?: throw RuntimeException("Invalid permission request payload")
-
-        val session = sessions[sessionId]
-            ?: throw RuntimeException("Session not found: $sessionId")
-
-        return try {
-            val result = session.handlePermissionRequest(permissionRequest)
-            buildJsonObject {
-                put("result", buildJsonObject {
-                    put("kind", result.kind)
-                    result.rules?.let { put("rules", json.encodeToJsonElement(it)) }
-                })
-            }
-        } catch (_: Exception) {
-            buildJsonObject {
-                put("result", buildJsonObject {
-                    put("kind", "denied-no-approval-rule-and-could-not-request-from-user")
-                })
             }
         }
     }
@@ -1407,40 +1427,7 @@ class CopilotClient(
 
         val output = session.handleHooksInvoke(hookType, input)
         return buildJsonObject {
-            output?.let { put("output", json.encodeToJsonElement(it)) }
-        }
-    }
-
-    private suspend fun handleElicitationRequest(params: JsonObject): JsonObject {
-        val sessionId = params["sessionId"]?.jsonPrimitive?.content
-            ?: throw RuntimeException("Invalid elicitation request payload")
-        val message = params["message"]?.jsonPrimitive?.content
-            ?: throw RuntimeException("Invalid elicitation request payload")
-
-        val session = sessions[sessionId]
-            ?: throw RuntimeException("Session not found: $sessionId")
-
-        val context = ElicitationContext(
-            sessionId = sessionId,
-            message = message,
-            requestedSchema = params["requestedSchema"]?.jsonObject?.toMap()?.mapValues { (_, v) ->
-                when (v) {
-                    is JsonPrimitive -> if (v.isString) v.content else v.toString()
-                    else -> v.toString()
-                }
-            },
-            mode = params["mode"]?.jsonPrimitive?.contentOrNull,
-            elicitationSource = params["elicitationSource"]?.jsonPrimitive?.contentOrNull,
-            url = params["url"]?.jsonPrimitive?.contentOrNull,
-            requestId = (params["requestId"] as? JsonPrimitive)?.contentOrNull,
-            meta = params["_meta"] as? JsonObject
-        )
-
-        val result = session.handleElicitationRequest(context)
-        return buildJsonObject {
-            put("action", result.action)
-            result.content?.let { put("content", json.encodeToJsonElement(it)) }
-            result.meta?.let { put("_meta", it) }
+            output?.let { put("output", anyToJson(it)) }
         }
     }
 
@@ -1608,40 +1595,6 @@ class CopilotClient(
             JsonNull
         } catch (e: Exception) {
             sessionFsError(e)
-        }
-    }
-
-    private fun normalizeToolResult(result: Any?): JsonElement {
-        if (result == null) {
-            return buildJsonObject {
-                put("textResultForLlm", "Tool returned no result")
-                put("resultType", "failure")
-                put("error", "tool returned no result")
-                put("toolTelemetry", JsonObject(emptyMap()))
-            }
-        }
-
-        // If it's already a JsonObject with textResultForLlm, pass through
-        if (result is JsonObject && result.containsKey("textResultForLlm")) {
-            return result
-        }
-
-        // If it's a ToolResultObject, serialize it
-        if (result is ToolResultObject) {
-            return json.encodeToJsonElement(ToolResultObject.serializer(), result)
-        }
-
-        // Everything else gets wrapped as a successful result
-        val textResult = when (result) {
-            is String -> result
-            is JsonElement -> json.encodeToString(JsonElement.serializer(), result)
-            else -> result.toString()
-        }
-
-        return buildJsonObject {
-            put("textResultForLlm", textResult)
-            put("resultType", "success")
-            put("toolTelemetry", JsonObject(emptyMap()))
         }
     }
 }
