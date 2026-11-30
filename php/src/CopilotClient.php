@@ -168,6 +168,7 @@ class CopilotClient
             if ($lastError !== null) {
                 $errors[] = "Failed to destroy session {$sessionId} after 3 attempts: {$lastError}";
             }
+            $session->markDisconnected();
         }
         $this->sessions = [];
 
@@ -230,6 +231,9 @@ class CopilotClient
      */
     public function forceStop(): void
     {
+        foreach ($this->sessions as $session) {
+            $session->markDisconnected();
+        }
         $this->sessions = [];
         $this->gitHubTokenProviders = [];
 
@@ -330,11 +334,16 @@ class CopilotClient
         }
         $session->registerShellAuthenticationHandler($config->onShellAuthenticationRequest);
         $session->registerMemoryStore($config->storeMemory);
+        $session->registerElicitationHandler($config->onElicitationRequest);
+        $session->registerCommands($config->commands);
+        $session->registerMcpAuthHandler($config->onMcpAuthRequest);
+        $session->registerHostPolicyPreCheck($config->hostPolicyPreCheck?->onRequest);
         if ($this->options->onGetTraceContext !== null) {
             $session->registerTraceContextProvider($this->options->onGetTraceContext);
         }
         $this->attachGitHubTokenProvider($session, $registrationId);
         $this->sessions[$sessionId] = $session;
+        $this->finishSessionSetup($session, $config->onMcpAuthRequest !== null, $config->hostPolicyPreCheck, $registrationId);
 
         return $session;
     }
@@ -401,11 +410,16 @@ class CopilotClient
         }
         $session->registerShellAuthenticationHandler($config->onShellAuthenticationRequest);
         $session->registerMemoryStore($config->storeMemory);
+        $session->registerElicitationHandler($config->onElicitationRequest);
+        $session->registerCommands($config->commands);
+        $session->registerMcpAuthHandler($config->onMcpAuthRequest);
+        $session->registerHostPolicyPreCheck($config->hostPolicyPreCheck?->onRequest);
         if ($this->options->onGetTraceContext !== null) {
             $session->registerTraceContextProvider($this->options->onGetTraceContext);
         }
         $this->attachGitHubTokenProvider($session, $registrationId);
         $this->sessions[$resumedSessionId] = $session;
+        $this->finishSessionSetup($session, $config->onMcpAuthRequest !== null, $config->hostPolicyPreCheck, $registrationId);
 
         return $session;
     }
@@ -528,6 +542,7 @@ class CopilotClient
             throw new \RuntimeException("Failed to delete session {$sessionId}: {$error}");
         }
 
+        ($this->sessions[$sessionId] ?? null)?->markDisconnected();
         unset($this->sessions[$sessionId]);
     }
 
@@ -747,6 +762,47 @@ class CopilotClient
         }
         $result = $this->connection->request('permissions.extensionApprovals.revoke', $params);
         return PermissionsExtensionApprovalsRevokeResult::fromArray(is_array($result) ? $result : []);
+    }
+
+    /**
+     * Lists the runtime's built-in slash commands without a session (`commands.list`,
+     * experimental). By default, commands that need session state, authentication or a
+     * synced session are omitted; $includeUnavailable = true returns the complete catalog
+     * with its argument grammar. Presentation flags never grant execution permissions.
+     * (The session-scoped `session.commands.list` is a different RPC.)
+     *
+     * @param bool|null $includeUnavailable Include commands that are unavailable without a session
+     * @param bool|null $forgeAgentEnabled Presentation flag for the forge agent
+     * @return SlashCommandInfo[]
+     * @throws \RuntimeException If not connected
+     */
+    public function listCommands(?bool $includeUnavailable = null, ?bool $forgeAgentEnabled = null): array
+    {
+        $this->ensureConnected();
+        $params = [];
+        if ($includeUnavailable !== null) {
+            $params['includeUnavailable'] = $includeUnavailable;
+        }
+        if ($forgeAgentEnabled !== null) {
+            $params['forgeAgentEnabled'] = $forgeAgentEnabled;
+        }
+        $result = $this->connection->request('commands.list', $params);
+        $commands = is_array($result) && is_array($result['commands'] ?? null) ? $result['commands'] : [];
+        return array_map(fn (array $command) => SlashCommandInfo::fromArray($command), $commands);
+    }
+
+    /**
+     * Gets the runtime-owned instructions for an agent that consolidates a session context
+     * board (`contextBoard.getConsolidationPrompt`, experimental). Hosts that launch a
+     * consolidation agent use this prompt rather than copying runtime instructions.
+     *
+     * @throws \RuntimeException If not connected
+     */
+    public function getContextBoardConsolidationPrompt(): string
+    {
+        $this->ensureConnected();
+        $result = $this->connection->request('contextBoard.getConsolidationPrompt', []);
+        return is_array($result) ? (string) ($result['prompt'] ?? '') : '';
     }
 
     /**
@@ -1126,15 +1182,10 @@ class CopilotClient
             };
         });
 
-        // Handle incoming requests from the server
-        $this->connection->setRequestHandler('tool.call', function (array $params): array {
-            return $this->handleToolCallRequest($params);
-        });
-
-        $this->connection->setRequestHandler('permission.request', function (array $params): array {
-            return $this->handlePermissionRequest($params);
-        });
-
+        // Handle incoming requests from the server. Custom tools, permission prompts,
+        // elicitations and slash commands are not requests in SDK protocol 4: they arrive as
+        // broadcast session events (external_tool.requested, permission.requested, ...) that
+        // each session answers with session RPCs (see CopilotSession::dispatchEvent()).
         $this->connection->setRequestHandler('userInput.request', function (array $params): array {
             return $this->handleUserInputRequest($params);
         });
@@ -1145,6 +1196,36 @@ class CopilotClient
 
         $this->connection->setRequestHandler('exitPlanMode.request', function (array $params): array {
             return $this->handleExitPlanModeRequest($params);
+        });
+
+        // This SDK declares neither requestAutoModeSwitch nor transform sections, so the runtime
+        // does not send these; they are answered like the reference SDK answers a session
+        // without the matching callback.
+        $this->connection->setRequestHandler('autoModeSwitch.request', function (array $params): array {
+            $sessionId = $params['sessionId'] ?? null;
+            if (!is_string($sessionId)) {
+                throw new \RuntimeException('Invalid auto mode switch request payload');
+            }
+            if (!isset($this->sessions[$sessionId])) {
+                throw new \RuntimeException("Session not found: {$sessionId}");
+            }
+            return ['response' => 'no'];
+        });
+
+        $this->connection->setRequestHandler('systemMessage.transform', function (array $params): array {
+            $sessionId = $params['sessionId'] ?? null;
+            $sections = $params['sections'] ?? null;
+            if (!is_string($sessionId) || !is_array($sections)) {
+                throw new \RuntimeException('Invalid systemMessage.transform payload');
+            }
+            if (!isset($this->sessions[$sessionId])) {
+                throw new \RuntimeException("Session not found: {$sessionId}");
+            }
+            $unchanged = new \stdClass();
+            foreach ($sections as $id => $section) {
+                $unchanged->{$id} = ['content' => is_array($section) ? ($section['content'] ?? null) : null];
+            }
+            return ['sections' => $unchanged];
         });
 
         // GitHub token provider callbacks for sessions created with a gitHubTokenProvider.
@@ -1174,6 +1255,17 @@ class CopilotClient
             }
             $session->handleMemoryStoreInternal(StoredMemory::fromArray($params));
             return null;
+        });
+
+        // Experimental host policy pre-check callback (SessionConfig::$hostPolicyPreCheck).
+        // An unknown session, or one without the callback, answers JSON-RPC error -32600.
+        $this->connection->setRequestHandler('hostPolicy.preCheck', function (array $params): array {
+            $sessionId = $params['sessionId'] ?? null;
+            $session = is_string($sessionId) ? ($this->sessions[$sessionId] ?? null) : null;
+            if ($session === null || !$session->hasHostPolicyPreCheck()) {
+                throw new JsonRpcException(-32600, CopilotSession::HOST_POLICY_OWNER_UNAVAILABLE);
+            }
+            return $session->handleHostPolicyPreCheckInternal($params);
         });
 
         $this->registerNetworkHandlers();
@@ -1427,81 +1519,6 @@ class CopilotClient
         }
     }
 
-    private function handleToolCallRequest(array $params): array
-    {
-        $sessionId = $params['sessionId'] ?? null;
-        $toolCallId = $params['toolCallId'] ?? null;
-        $toolName = $params['toolName'] ?? null;
-        $arguments = $params['arguments'] ?? null;
-
-        if (!is_string($sessionId) || !is_string($toolCallId) || !is_string($toolName)) {
-            throw new \RuntimeException('Invalid tool call payload');
-        }
-
-        $session = $this->sessions[$sessionId] ?? null;
-        if ($session === null) {
-            throw new \RuntimeException("Unknown session {$sessionId}");
-        }
-
-        $handler = $session->getToolHandler($toolName);
-        if ($handler === null) {
-            return [
-                'result' => [
-                    'textResultForLlm' => "Tool '{$toolName}' is not supported by this client instance.",
-                    'resultType' => 'failure',
-                    'error' => "tool '{$toolName}' not supported",
-                    'toolTelemetry' => new \stdClass(),
-                ],
-            ];
-        }
-
-        try {
-            $invocation = new ToolInvocation(
-                sessionId: $sessionId,
-                toolCallId: $toolCallId,
-                toolName: $toolName,
-                arguments: $arguments,
-            );
-            $result = $handler($arguments, $invocation);
-            return ['result' => $this->normalizeToolResult($result)];
-        } catch (\Throwable $e) {
-            return [
-                'result' => [
-                    'textResultForLlm' => 'Invoking this tool produced an error. Detailed information is not available.',
-                    'resultType' => 'failure',
-                    'error' => $e->getMessage(),
-                    'toolTelemetry' => new \stdClass(),
-                ],
-            ];
-        }
-    }
-
-    private function handlePermissionRequest(array $params): array
-    {
-        $sessionId = $params['sessionId'] ?? null;
-        $permissionRequest = $params['permissionRequest'] ?? null;
-
-        if (!is_string($sessionId) || !is_array($permissionRequest)) {
-            throw new \RuntimeException('Invalid permission request payload');
-        }
-
-        $session = $this->sessions[$sessionId] ?? null;
-        if ($session === null) {
-            throw new \RuntimeException("Session not found: {$sessionId}");
-        }
-
-        try {
-            $result = $session->handlePermissionRequestInternal($permissionRequest);
-            return ['result' => $result];
-        } catch (\Throwable) {
-            return [
-                'result' => [
-                    'kind' => 'denied-no-approval-rule-and-could-not-request-from-user',
-                ],
-            ];
-        }
-    }
-
     private function handleUserInputRequest(array $params): array
     {
         $sessionId = $params['sessionId'] ?? null;
@@ -1570,6 +1587,58 @@ class CopilotClient
     }
 
     // ---- GitHub token provider (gitHubToken.getToken) ----
+
+    /**
+     * Run the session RPCs that follow a successful session.create / session.resume. On
+     * failure the session is released (like a failed creation) and the error propagates.
+     */
+    private function finishSessionSetup(
+        CopilotSession $session,
+        bool $hasMcpAuthHandler,
+        ?HostPolicyPreCheckOptions $hostPolicyPreCheck,
+        ?string $registrationId,
+    ): void {
+        try {
+            if ($hasMcpAuthHandler) {
+                // The runtime delegates interactive MCP OAuth to a consumer only when one registered interest.
+                $this->connection->request('session.eventLog.registerInterest', [
+                    'sessionId' => $session->sessionId,
+                    'eventType' => 'mcp.oauth_required',
+                ]);
+            }
+            $this->configureHostPolicyPreCheck($session, $hostPolicyPreCheck);
+        } catch (\Throwable $e) {
+            $session->markDisconnected();
+            if (($this->sessions[$session->sessionId] ?? null) === $session) {
+                unset($this->sessions[$session->sessionId]);
+            }
+            if ($registrationId !== null) {
+                unset($this->gitHubTokenProviders[$registrationId]);
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Declare the host policy pre-check when the runtime supports it: getCapabilities, then
+     * configure only when `hostPolicyPreCheck` is reported as true.
+     */
+    private function configureHostPolicyPreCheck(CopilotSession $session, ?HostPolicyPreCheckOptions $options): void
+    {
+        if ($options === null) {
+            return;
+        }
+        $capabilities = $this->connection->request('session.permissions.getCapabilities', [
+            'sessionId' => $session->sessionId,
+        ]);
+        if (!is_array($capabilities) || ($capabilities['hostPolicyPreCheck'] ?? null) !== true) {
+            return;
+        }
+        $this->connection->request('session.permissions.configure', [
+            'sessionId' => $session->sessionId,
+            'hostPolicyPreCheck' => ['enabled' => true, 'policyRevision' => $options->policyRevision],
+        ]);
+    }
 
     /**
      * Validate a session's gitHubTokenProvider and store it in the client-level
@@ -1727,40 +1796,6 @@ class CopilotClient
         $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
         $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
         return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
-    }
-
-    /**
-     * Normalize any tool result into a ToolResultObject array format.
-     */
-    private function normalizeToolResult(mixed $result): array
-    {
-        if ($result === null) {
-            return [
-                'textResultForLlm' => 'Tool returned no result',
-                'resultType' => 'failure',
-                'error' => 'tool returned no result',
-                'toolTelemetry' => new \stdClass(),
-            ];
-        }
-
-        // ToolResultObject passes through
-        if ($result instanceof ToolResultObject) {
-            return $result->toArray();
-        }
-
-        // Array with textResultForLlm and resultType duck-typing
-        if (is_array($result) && isset($result['textResultForLlm'], $result['resultType'])) {
-            return $result;
-        }
-
-        // Convert to string
-        $textResult = is_string($result) ? $result : json_encode($result, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-
-        return [
-            'textResultForLlm' => $textResult,
-            'resultType' => 'success',
-            'toolTelemetry' => new \stdClass(),
-        ];
     }
 
     /**

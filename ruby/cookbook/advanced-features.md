@@ -95,18 +95,20 @@ Register slash commands and handle interactive prompts/dialogs:
 
 ```ruby
 commands = [
-  { name: "deploy", description: "Deploy the current project" },
-  { name: "test", description: "Run the test suite" }
+  Copilot::CommandDefinition.new(name: "deploy", description: "Deploy the current project",
+                                 handler: ->(ctx) { puts "Deploying #{ctx.args}" }),
+  Copilot::CommandDefinition.new(name: "test", description: "Run the test suite",
+                                 handler: ->(_ctx) { system("bundle exec rake test") })
 ]
 
 session = client.create_session(
   commands: commands,
-  on_elicitation_request: ->(request) {
-    # Present the dialog to the user and collect responses
-    {
-      "environment" => "staging",
-      "confirmed" => true
-    }
+  on_elicitation_request: ->(ctx) {
+    # Present ctx.message / ctx.requested_schema to the user and collect responses
+    Copilot::ElicitationResult.new(
+      action: "accept",
+      content: { "environment" => "staging", "confirmed" => true }
+    )
   }
 )
 ```

@@ -148,12 +148,56 @@ class ToolResultObject
 
 class ToolInvocation
 {
+    /** @var (\Closure(string): void)|null Sends progress for this call while its handler runs */
+    private ?\Closure $progressReporter = null;
+
+    /**
+     * @param string|null $requestId The runtime's pending external tool request id (the
+     *        `requestId` of the `external_tool.requested` event)
+     * @param string|null $traceparent W3C trace context of the call, when the runtime sends one
+     * @param string|null $tracestate W3C trace state of the call, when the runtime sends one
+     */
     public function __construct(
         public readonly string $sessionId,
         public readonly string $toolCallId,
         public readonly string $toolName,
         public readonly mixed $arguments,
+        public readonly ?string $requestId = null,
+        public readonly ?string $traceparent = null,
+        public readonly ?string $tracestate = null,
     ) {}
+
+    /**
+     * Report progress for this tool call (experimental). The runtime turns each report into
+     * a `tool.execution_progress` session event with this call's `toolCallId` and the
+     * message in `progressMessage`.
+     *
+     * Best-effort: failures (including runtimes without `session.tools.reportProgress`) are
+     * swallowed and never fail the tool call. After the handler returns or throws, and after
+     * the session or client disconnects, calls do nothing.
+     */
+    public function reportProgress(string $message): void
+    {
+        $reporter = $this->progressReporter;
+        if ($reporter === null) {
+            return;
+        }
+        try {
+            $reporter($message);
+        } catch (\Throwable) {
+            // Progress is best-effort.
+        }
+    }
+
+    /**
+     * Installs (or, with null, disables) the callable behind reportProgress().
+     *
+     * @internal
+     */
+    public function setProgressReporter(?callable $reporter): void
+    {
+        $this->progressReporter = $reporter === null ? null : \Closure::fromCallable($reporter);
+    }
 }
 
 class Tool
@@ -174,6 +218,10 @@ class Tool
         public readonly ?bool $idempotent = null,
     ) {}
 
+    /**
+     * Wire form of the definition. `hasHandler` tells the runtime whether this client
+     * answers the tool's `external_tool.requested` events.
+     */
     public function toServerFormat(): array
     {
         $result = ['name' => $this->name];
@@ -186,6 +234,7 @@ class Tool
         if ($this->idempotent !== null) {
             $result['idempotent'] = $this->idempotent;
         }
+        $result['hasHandler'] = $this->handler !== null;
         return $result;
     }
 }
@@ -339,9 +388,15 @@ class PermissionRequest
 
 class PermissionRequestResult
 {
+    /**
+     * @param string $kind One of the PermissionKind values
+     * @param array|null $rules Legacy approval rules (not sent with protocol 4 decisions)
+     * @param string|null $feedback Optional explanation sent with a "reject" decision
+     */
     public function __construct(
         public readonly string $kind,
         public readonly ?array $rules = null,
+        public readonly ?string $feedback = null,
     ) {}
 
     public function toArray(): array
@@ -350,8 +405,35 @@ class PermissionRequestResult
         if ($this->rules !== null) {
             $result['rules'] = $this->rules;
         }
+        if ($this->feedback !== null) {
+            $result['feedback'] = $this->feedback;
+        }
         return $result;
     }
+}
+
+/**
+ * Permission result kinds.
+ *
+ * The SDK protocol 4 decisions are APPROVE_ONCE, APPROVE_FOR_SESSION, APPROVE_FOR_LOCATION,
+ * REJECT and USER_NOT_AVAILABLE; NO_RESULT leaves the request unanswered (another client may
+ * answer it). The legacy values remain accepted and are mapped on the wire: APPROVED is sent
+ * as "approve-once" and every "denied-*" value as "reject".
+ */
+final class PermissionKind
+{
+    public const APPROVE_ONCE = 'approve-once';
+    public const APPROVE_FOR_SESSION = 'approve-for-session';
+    public const APPROVE_FOR_LOCATION = 'approve-for-location';
+    public const REJECT = 'reject';
+    public const USER_NOT_AVAILABLE = 'user-not-available';
+    public const NO_RESULT = 'no-result';
+
+    // Legacy aliases (mapped on the wire, see above).
+    public const APPROVED = 'approved';
+    public const DENIED_BY_RULES = 'denied-by-rules';
+    public const DENIED_NO_APPROVAL = 'denied-no-approval-rule-and-could-not-request-from-user';
+    public const DENIED_BY_USER = 'denied-interactively-by-user';
 }
 
 // ============================================================================
@@ -503,6 +585,9 @@ class MCPLocalServerConfig
      * @param int|null $timeout Timeout in milliseconds
      * @param array<string,string>|null $env Environment variables
      * @param string|null $cwd Working directory
+     * @param string|null $deferTools Tool search deferral: "never" keeps the server's tools in
+     *        the model's initial tool list even when tool search is enabled, "auto" lets the
+     *        runtime defer them behind tool search, null uses the runtime default (see ToolDefer)
      */
     public function __construct(
         public readonly array $tools,
@@ -512,6 +597,7 @@ class MCPLocalServerConfig
         public readonly ?int $timeout = null,
         public readonly ?array $env = null,
         public readonly ?string $cwd = null,
+        public readonly ?string $deferTools = null,
     ) {}
 
     public function toArray(): array
@@ -533,6 +619,9 @@ class MCPLocalServerConfig
         if ($this->cwd !== null) {
             $result['cwd'] = $this->cwd;
         }
+        if ($this->deferTools !== null) {
+            $result['deferTools'] = $this->deferTools;
+        }
         return $result;
     }
 }
@@ -545,6 +634,7 @@ class MCPRemoteServerConfig
      * @param string $url URL of the remote server
      * @param int|null $timeout Timeout in milliseconds
      * @param array<string,string>|null $headers HTTP headers
+     * @param string|null $deferTools "auto" or "never" (see MCPLocalServerConfig)
      */
     public function __construct(
         public readonly array $tools,
@@ -552,6 +642,7 @@ class MCPRemoteServerConfig
         public readonly string $url,
         public readonly ?int $timeout = null,
         public readonly ?array $headers = null,
+        public readonly ?string $deferTools = null,
     ) {}
 
     public function toArray(): array
@@ -566,6 +657,9 @@ class MCPRemoteServerConfig
         }
         if ($this->headers !== null) {
             $result['headers'] = $this->headers;
+        }
+        if ($this->deferTools !== null) {
+            $result['deferTools'] = $this->deferTools;
         }
         return $result;
     }
@@ -710,6 +804,8 @@ class ElicitationContext
      * @param string|null $mode Elicitation mode
      * @param string|null $elicitationSource Source that initiated the request
      * @param string|null $url Optional URL for context
+     * @param string|null $requestId Pending request id
+     * @param array<string,mixed>|null $meta The request's opaque `_meta` object, when sent
      */
     public function __construct(
         public readonly string $sessionId,
@@ -718,6 +814,8 @@ class ElicitationContext
         public readonly ?string $mode = null,
         public readonly ?string $elicitationSource = null,
         public readonly ?string $url = null,
+        public readonly ?string $requestId = null,
+        public readonly ?array $meta = null,
     ) {}
 }
 
@@ -726,11 +824,277 @@ class ElicitationResult
     /**
      * @param string $action "accept", "decline", or "cancel"
      * @param array<string,mixed>|null $content Form values (present when action is "accept")
+     * @param array<string,mixed>|null $meta Optional `_meta` object sent with the answer
      */
     public function __construct(
         public readonly string $action,
         public readonly ?array $content = null,
+        public readonly ?array $meta = null,
     ) {}
+}
+
+/**
+ * MCP OAuth request that the host can satisfy with a host-acquired token (the data of an
+ * `mcp.oauth_required` event). $reason is "initial", "refresh", "reauth" or "upscope".
+ */
+class McpAuthRequest
+{
+    /**
+     * @param array<string,mixed>|null $wwwAuthenticateParams Parsed WWW-Authenticate parameters
+     * @param array<string,mixed>|null $staticClientConfig Static OAuth client configuration
+     */
+    public function __construct(
+        public readonly string $requestId,
+        public readonly string $serverName,
+        public readonly string $serverUrl,
+        public readonly string $reason,
+        public readonly bool $runtimeRefreshSupported = false,
+        public readonly ?array $wwwAuthenticateParams = null,
+        public readonly ?string $resourceMetadata = null,
+        public readonly ?array $staticClientConfig = null,
+    ) {}
+
+    public static function fromArray(array $data): self
+    {
+        return new self(
+            requestId: (string) ($data['requestId'] ?? ''),
+            serverName: (string) ($data['serverName'] ?? ''),
+            serverUrl: (string) ($data['serverUrl'] ?? ''),
+            reason: (string) ($data['reason'] ?? ''),
+            runtimeRefreshSupported: ($data['runtimeRefreshSupported'] ?? false) === true,
+            wwwAuthenticateParams: is_array($data['wwwAuthenticateParams'] ?? null) ? $data['wwwAuthenticateParams'] : null,
+            resourceMetadata: is_string($data['resourceMetadata'] ?? null) ? $data['resourceMetadata'] : null,
+            staticClientConfig: is_array($data['staticClientConfig'] ?? null) ? $data['staticClientConfig'] : null,
+        );
+    }
+}
+
+// ============================================================================
+// v3.2.0 feature types (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5)
+// ============================================================================
+
+/**
+ * Extension discovery sources for a session (`extensionSources`). Each flag is optional and
+ * only the flags that are set are sent (for example plugins: false excludes plugin extension
+ * processes). Selecting sources does not enable extensions or grant trust.
+ */
+class ExtensionSources
+{
+    public function __construct(
+        public readonly ?bool $user = null,
+        public readonly ?bool $project = null,
+        public readonly ?bool $plugins = null,
+    ) {}
+
+    /** @return array<string,bool> */
+    public function toArray(): array
+    {
+        $result = [];
+        if ($this->user !== null) {
+            $result['user'] = $this->user;
+        }
+        if ($this->project !== null) {
+            $result['project'] = $this->project;
+        }
+        if ($this->plugins !== null) {
+            $result['plugins'] = $this->plugins;
+        }
+        return $result;
+    }
+}
+
+/**
+ * Host policy pre-check decisions (experimental).
+ */
+final class HostPolicyPreCheckDecision
+{
+    public const APPROVE = 'approve';
+    public const DEFER = 'defer';
+}
+
+/**
+ * Client-side host policy pre-check (experimental). The callback receives a
+ * HostPolicyPreCheckRequest and returns a HostPolicyPreCheckResult (or an array with
+ * `decision` and `policyRevision`). It must decide without prompting or side effects:
+ * "approve" lets the request proceed, "defer" hands it to the normal Assisted Permissions
+ * flow. Never sent in the session payload; re-supply it on resume.
+ */
+class HostPolicyPreCheckOptions
+{
+    /** Largest accepted policy revision (2^53 - 1). */
+    public const MAX_POLICY_REVISION = 9007199254740991;
+
+    /** @var callable fn(HostPolicyPreCheckRequest): HostPolicyPreCheckResult|array */
+    public $onRequest;
+
+    /**
+     * @param int $policyRevision Host policy revision from 0 through 2^53 - 1
+     * @param callable $onRequest fn(HostPolicyPreCheckRequest): HostPolicyPreCheckResult|array
+     * @throws \InvalidArgumentException If the revision is out of range
+     */
+    public function __construct(
+        public readonly int $policyRevision,
+        callable $onRequest,
+    ) {
+        if ($policyRevision < 0 || $policyRevision > self::MAX_POLICY_REVISION) {
+            throw new \InvalidArgumentException('policyRevision must be an integer from 0 through 2^53 - 1');
+        }
+        $this->onRequest = $onRequest;
+    }
+}
+
+/**
+ * A `hostPolicy.preCheck` request from the runtime (experimental). $permissionRequest and
+ * $promptRequest are the raw JSON values.
+ */
+class HostPolicyPreCheckRequest
+{
+    public function __construct(
+        public readonly string $sessionId,
+        public readonly string $requestId,
+        public readonly mixed $permissionRequest,
+        public readonly mixed $promptRequest,
+        public readonly ?string $agentMode,
+        public readonly int $policyRevision,
+    ) {}
+
+    public static function fromArray(array $data): self
+    {
+        return new self(
+            sessionId: (string) ($data['sessionId'] ?? ''),
+            requestId: (string) ($data['requestId'] ?? ''),
+            permissionRequest: $data['permissionRequest'] ?? null,
+            promptRequest: $data['promptRequest'] ?? null,
+            agentMode: is_string($data['agentMode'] ?? null) ? $data['agentMode'] : null,
+            policyRevision: (int) ($data['policyRevision'] ?? 0),
+        );
+    }
+}
+
+/**
+ * Answer to a `hostPolicy.preCheck` request (experimental).
+ */
+class HostPolicyPreCheckResult
+{
+    /**
+     * @param string $decision "approve" or "defer" (see HostPolicyPreCheckDecision)
+     * @param int $policyRevision The policy revision the decision was made for
+     */
+    public function __construct(
+        public readonly string $decision,
+        public readonly int $policyRevision,
+    ) {}
+
+    public function toArray(): array
+    {
+        return ['decision' => $this->decision, 'policyRevision' => $this->policyRevision];
+    }
+}
+
+/**
+ * Result of `session.permissions.getCapabilities` (experimental).
+ */
+class PermissionsCapabilities
+{
+    /**
+     * @param bool|null $hostPolicyPreCheck Whether the session supports the host policy
+     *        pre-check; null when the runtime does not report it
+     */
+    public function __construct(
+        public readonly bool $assistedApproval,
+        public readonly bool $bypassPermissions,
+        public readonly ?bool $hostPolicyPreCheck = null,
+    ) {}
+
+    public static function fromArray(array $data): self
+    {
+        return new self(
+            assistedApproval: ($data['assistedApproval'] ?? false) === true,
+            bypassPermissions: ($data['bypassPermissions'] ?? false) === true,
+            hostPolicyPreCheck: array_key_exists('hostPolicyPreCheck', $data) ? $data['hostPolicyPreCheck'] === true : null,
+        );
+    }
+}
+
+/**
+ * Typed params for `session.permissions.configure` (experimental). Every field is optional
+ * and only the fields that are set are sent. $hostPolicyPreCheck is an array such as
+ * ['enabled' => true, 'policyRevision' => 1].
+ */
+class PermissionsConfigureParams
+{
+    /** @param array{enabled: bool, policyRevision: int}|null $hostPolicyPreCheck */
+    public function __construct(
+        public readonly ?bool $approveAllToolPermissionRequests = null,
+        public readonly ?bool $approveAllReadPermissionRequests = null,
+        public readonly ?string $assistedApprovalInstructions = null,
+        public readonly ?bool $hostPolicyPermissionHandler = null,
+        public readonly ?array $hostPolicyPreCheck = null,
+    ) {}
+
+    public function toArray(): array
+    {
+        return array_filter([
+            'approveAllToolPermissionRequests' => $this->approveAllToolPermissionRequests,
+            'approveAllReadPermissionRequests' => $this->approveAllReadPermissionRequests,
+            'assistedApprovalInstructions' => $this->assistedApprovalInstructions,
+            'hostPolicyPermissionHandler' => $this->hostPolicyPermissionHandler,
+            'hostPolicyPreCheck' => $this->hostPolicyPreCheck,
+        ], fn ($value) => $value !== null);
+    }
+}
+
+/**
+ * A slash command from the runtime command catalog (`commands.list`, experimental). $kind is
+ * "runtime" (built-in), a skill-backed or a client-owned kind; $input is the raw input hint
+ * object (hint, choices, required, ...) when the command takes input.
+ */
+class SlashCommandInfo
+{
+    /**
+     * @param string[]|null $aliases
+     * @param array<string,mixed>|null $input
+     */
+    public function __construct(
+        public readonly string $name,
+        public readonly string $description,
+        public readonly string $kind,
+        public readonly bool $allowDuringAgentExecution,
+        public readonly ?string $displayName = null,
+        public readonly ?string $source = null,
+        public readonly ?array $aliases = null,
+        public readonly ?array $input = null,
+        public readonly ?bool $stopsQueueProcessing = null,
+        public readonly ?bool $availableAtSessionStart = null,
+        public readonly ?string $cliArgsJson = null,
+        public readonly ?string $skillName = null,
+        public readonly ?string $pluginName = null,
+        public readonly ?bool $experimental = null,
+        public readonly ?bool $schedulable = null,
+    ) {}
+
+    public static function fromArray(array $data): self
+    {
+        $string = fn (string $key): ?string => is_string($data[$key] ?? null) ? $data[$key] : null;
+        $bool = fn (string $key): ?bool => is_bool($data[$key] ?? null) ? $data[$key] : null;
+        return new self(
+            name: (string) ($data['name'] ?? ''),
+            description: (string) ($data['description'] ?? ''),
+            kind: (string) ($data['kind'] ?? ''),
+            allowDuringAgentExecution: ($data['allowDuringAgentExecution'] ?? false) === true,
+            displayName: $string('displayName'),
+            source: $string('source'),
+            aliases: is_array($data['aliases'] ?? null) ? $data['aliases'] : null,
+            input: is_array($data['input'] ?? null) ? $data['input'] : null,
+            stopsQueueProcessing: $bool('stopsQueueProcessing'),
+            availableAtSessionStart: $bool('availableAtSessionStart'),
+            cliArgsJson: $string('cliArgsJson'),
+            skillName: $string('skillName'),
+            pluginName: $string('pluginName'),
+            experimental: $bool('experimental'),
+            schedulable: $bool('schedulable'),
+        );
+    }
 }
 
 // ============================================================================
@@ -881,6 +1245,55 @@ final class WireFormat
             return get_object_vars($value);
         }
         return is_array($value) ? $value : [];
+    }
+
+    /**
+     * Add the slash commands, the elicitation flag and the v3.2.0 root-level extension
+     * options to a flat session payload. `extensionPaths` is sent whenever supplied,
+     * including an empty list; `extensionSources` carries only the flags that are set.
+     *
+     * @param array<string,mixed> $params
+     * @param array<CommandDefinition|array<string,mixed>>|null $commands
+     * @return array<string,mixed>
+     */
+    public static function addSessionCallbackOptions(
+        array $params,
+        ?array $commands,
+        mixed $onElicitationRequest,
+        ExtensionSources|array|null $extensionSources,
+        ?array $extensionPaths,
+    ): array {
+        if ($commands !== null) {
+            $params['commands'] = array_values(array_map(
+                fn ($command) => [
+                    'name' => (string) self::commandField($command, 'name'),
+                    'description' => (string) (self::commandField($command, 'description') ?? ''),
+                ],
+                $commands,
+            ));
+        }
+        if ($onElicitationRequest !== null) {
+            $params['requestElicitation'] = true;
+        }
+        if ($extensionSources !== null) {
+            $sources = array_filter(self::toArray($extensionSources), fn ($value) => $value !== null);
+            $params['extensionSources'] = (object) $sources;
+        }
+        if ($extensionPaths !== null) {
+            $params['extensionPaths'] = array_values($extensionPaths);
+        }
+        return $params;
+    }
+
+    /**
+     * Read a field of a command definition given as a CommandDefinition or an array.
+     */
+    public static function commandField(mixed $command, string $field): mixed
+    {
+        if ($command instanceof CommandDefinition) {
+            return $command->{$field};
+        }
+        return is_array($command) ? ($command[$field] ?? null) : null;
     }
 }
 
@@ -1859,7 +2272,7 @@ class SessionConfig
         public readonly ?bool $experimentalMode = null,
         /** Enable content exclusion. */
         public readonly ?bool $contentExclusion = null,
-        /** @var callable|null $onMcpAuthRequest MCP OAuth host-token handler fn(ProviderTokenArgs): string */
+        /** @var callable|null $onMcpAuthRequest MCP OAuth handler fn(McpAuthRequest, array{sessionId:string}): array|string|null (a token string, ['accessToken' => ..., 'tokenType' => ..., 'expiresIn' => ...], ['kind' => 'cancelled'] or ['kind' => 'runtimeRefresh']) */
         public /* readonly */ $onMcpAuthRequest = null,
         // --- v2.6.0 upstream-sync options ---
         /** Auto routing preference when the model is "auto" (experimental; see AutoTier). Sent inside `capi`. */
@@ -1911,6 +2324,13 @@ class SessionConfig
         public /* readonly */ $storeMemory = null,
         /** Permission mode: "manual", "assisted" or "allow-all" (see PermissionMode). */
         public readonly ?string $permissionMode = null,
+        // --- v3.2.0 options ---
+        /** Extension discovery sources (ExtensionSources or ['user' => ?, 'project' => ?, 'plugins' => ?]); only set flags are sent. */
+        public readonly ExtensionSources|array|null $extensionSources = null,
+        /** @var string[]|null $extensionPaths Host-trusted standalone extension modules; sent whenever supplied, including [] */
+        public readonly ?array $extensionPaths = null,
+        /** Client-side host policy pre-check (experimental); never sent in the session payload. */
+        public readonly ?HostPolicyPreCheckOptions $hostPolicyPreCheck = null,
     ) {}
 
     public function toServerParams(): array
@@ -2132,7 +2552,13 @@ class SessionConfig
         if ($this->permissionMode !== null) {
             $params['permissionMode'] = $this->permissionMode;
         }
-        return $params;
+        return WireFormat::addSessionCallbackOptions(
+            $params,
+            $this->commands,
+            $this->onElicitationRequest,
+            $this->extensionSources,
+            $this->extensionPaths,
+        );
     }
 }
 
@@ -2243,6 +2669,15 @@ class ResumeSessionConfig
         public /* readonly */ $storeMemory = null,
         /** Permission mode: "manual", "assisted" or "allow-all" (see PermissionMode). */
         public readonly ?string $permissionMode = null,
+        // --- v3.2.0 options ---
+        /** Extension discovery sources (ExtensionSources or ['user' => ?, 'project' => ?, 'plugins' => ?]); only set flags are sent. */
+        public readonly ExtensionSources|array|null $extensionSources = null,
+        /** @var string[]|null $extensionPaths Host-trusted standalone extension modules; sent whenever supplied, including [] (which removes earlier paths) */
+        public readonly ?array $extensionPaths = null,
+        /** Client-side host policy pre-check (experimental); never sent in the session payload. Re-supply it on resume. */
+        public readonly ?HostPolicyPreCheckOptions $hostPolicyPreCheck = null,
+        /** @var callable|null $onMcpAuthRequest MCP OAuth handler fn(McpAuthRequest, array{sessionId:string}): array|string|null (see SessionConfig) */
+        public /* readonly */ $onMcpAuthRequest = null,
     ) {}
 
     public function toServerParams(string $sessionId): array
@@ -2396,7 +2831,13 @@ class ResumeSessionConfig
         if ($this->permissionMode !== null) {
             $params['permissionMode'] = $this->permissionMode;
         }
-        return $params;
+        return WireFormat::addSessionCallbackOptions(
+            $params,
+            $this->commands,
+            $this->onElicitationRequest,
+            $this->extensionSources,
+            $this->extensionPaths,
+        );
     }
 }
 
@@ -2406,6 +2847,11 @@ class ResumeSessionConfig
 
 class SessionEvent
 {
+    /**
+     * @param string|null $occurredAt ISO 8601 time the event originally happened, set on copies
+     *        of events recorded later (such as a sub-agent's event forwarded to its parent):
+     *        $timestamp is when the copy was recorded. Null for other events.
+     */
     public function __construct(
         public readonly string $type,
         public readonly string $id = '',
@@ -2414,6 +2860,7 @@ class SessionEvent
         public readonly ?string $agentId = null,
         public readonly ?bool $ephemeral = null,
         public readonly array $data = [],
+        public readonly ?string $occurredAt = null,
     ) {}
 
     public static function fromArray(array $data): self
@@ -2426,6 +2873,7 @@ class SessionEvent
             agentId: $data['agentId'] ?? null,
             ephemeral: $data['ephemeral'] ?? null,
             data: $data['data'] ?? $data,
+            occurredAt: is_string($data['occurredAt'] ?? null) ? $data['occurredAt'] : null,
         );
     }
 }

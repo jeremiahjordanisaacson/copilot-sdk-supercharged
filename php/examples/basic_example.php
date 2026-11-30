@@ -150,14 +150,14 @@ try {
         // model: 'gpt-4',
         tools: [$getWeatherTool, $lookupIssueTool],
 
-        // Permission handler - auto-approve read operations
+        // Permission handler - auto-approve reads and this example's own tools
         onPermissionRequest: function (PermissionRequest $request, array $context): PermissionRequestResult {
             echo "[Permission] {$request->kind} request\n";
-            if ($request->kind === 'read') {
-                return new PermissionRequestResult(kind: 'approved');
+            if (in_array($request->kind, ['read', 'custom-tool'], true)) {
+                return new PermissionRequestResult(kind: 'approve-once');
             }
-            // Deny everything else
-            return new PermissionRequestResult(kind: 'denied-interactively-by-user');
+            // Reject everything else
+            return new PermissionRequestResult(kind: 'reject');
         },
 
         // User input handler

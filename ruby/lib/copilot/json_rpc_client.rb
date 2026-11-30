@@ -5,15 +5,23 @@
 require "json"
 require "securerandom"
 require "thread"
+require "timeout"
 
 module Copilot
   # JSON-RPC 2.0 error raised when the server returns an error response.
+  #
+  # Request handlers may also raise it to answer a server request with a specific error
+  # code; the response then carries +rpc_message+ verbatim.
   class JsonRpcError < StandardError
     attr_reader :code, :data
+
+    # @return [String] the JSON-RPC error message without the "JSON-RPC Error <code>:" prefix
+    attr_reader :rpc_message
 
     def initialize(code, message, data = nil)
       @code = code
       @data = data
+      @rpc_message = message
       super("JSON-RPC Error #{code}: #{message}")
     end
 
@@ -335,7 +343,7 @@ module Copilot
         result = {} if result.nil? && !null_result_method?(method)
         send_response(request_id, result)
       rescue JsonRpcError => e
-        send_error_response(request_id, e.code, e.message, e.data)
+        send_error_response(request_id, e.code, e.rpc_message.to_s, e.data)
       rescue StandardError => e
         send_error_response(request_id, -32603, e.message)
       end

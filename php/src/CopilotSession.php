@@ -68,6 +68,27 @@ class CopilotSession
     /** @var callable|null Memory store callback */
     private $memoryStoreHandler = null;
 
+    /** @var array<string, \stdClass> In-flight external_tool.requested calls keyed by requestId ({claimed: bool}) */
+    private array $pendingExternalTools = [];
+
+    /** @var callable|null Elicitation handler */
+    private $elicitationHandler = null;
+
+    /** @var array<string, callable> Slash command handlers keyed by command name */
+    private array $commandHandlers = [];
+
+    /** @var callable|null MCP OAuth handler */
+    private $mcpAuthHandler = null;
+
+    /** @var callable|null Host policy pre-check callback (experimental) */
+    private $hostPolicyPreCheckHandler = null;
+
+    /** True once the session was destroyed or its client stopped */
+    private bool $disconnected = false;
+
+    /** JSON-RPC error message for a hostPolicy.preCheck request that no callback owns. */
+    public const HOST_POLICY_OWNER_UNAVAILABLE = 'Host policy pre-check owner is unavailable';
+
     /**
      * Creates a new CopilotSession instance.
      *
@@ -265,7 +286,11 @@ class CopilotSession
     }
 
     /**
-     * Dispatches an event to all registered handlers.
+     * Dispatches an event to all registered handlers, then answers it when it is one of the
+     * SDK protocol 4 broadcast requests (custom tools, permission prompts, elicitations,
+     * slash commands, MCP OAuth). Those arrive as session events answered with session RPCs.
+     * The answering handlers run synchronously and their RPCs keep processing incoming
+     * messages, so event handlers see each event before the events that follow it.
      *
      * @internal Called by CopilotClient when server sends session.event notification.
      */
@@ -288,6 +313,8 @@ class CopilotSession
                 // Ignore handler errors
             }
         }
+
+        $this->handleBroadcastEvent($event);
     }
 
     /**
@@ -491,25 +518,145 @@ class CopilotSession
     }
 
     /**
-     * Handle a permission request from the server.
+     * Registers the elicitation handler.
+     *
+     * @param callable|null $handler fn(ElicitationContext): ElicitationResult|array
+     * @internal
+     */
+    public function registerElicitationHandler(?callable $handler): void
+    {
+        $this->elicitationHandler = $handler;
+    }
+
+    /**
+     * Registers the slash command handlers.
+     *
+     * @param array<CommandDefinition|array<string,mixed>>|null $commands
+     * @internal
+     */
+    public function registerCommands(?array $commands): void
+    {
+        $this->commandHandlers = [];
+        foreach ($commands ?? [] as $command) {
+            $name = WireFormat::commandField($command, 'name');
+            $handler = WireFormat::commandField($command, 'handler');
+            if (is_string($name) && is_callable($handler)) {
+                $this->commandHandlers[$name] = $handler;
+            }
+        }
+    }
+
+    /**
+     * Registers the MCP OAuth handler.
+     *
+     * @param callable|null $handler fn(McpAuthRequest, array{sessionId:string}): array|string|null
+     * @internal
+     */
+    public function registerMcpAuthHandler(?callable $handler): void
+    {
+        $this->mcpAuthHandler = $handler;
+    }
+
+    /**
+     * Registers the host policy pre-check callback (experimental).
+     *
+     * @param callable|null $handler fn(HostPolicyPreCheckRequest): HostPolicyPreCheckResult|array
+     * @internal
+     */
+    public function registerHostPolicyPreCheck(?callable $handler): void
+    {
+        $this->hostPolicyPreCheckHandler = $handler;
+    }
+
+    /**
+     * Whether a host policy pre-check callback is registered.
      *
      * @internal
-     * @return array The permission result array
      */
-    public function handlePermissionRequestInternal(array $request): array
+    public function hasHostPolicyPreCheck(): bool
     {
-        if ($this->permissionHandler === null) {
-            return ['kind' => 'denied-no-approval-rule-and-could-not-request-from-user'];
+        return $this->hostPolicyPreCheckHandler !== null && !$this->disconnected;
+    }
+
+    /**
+     * Runs the host policy pre-check callback for a `hostPolicy.preCheck` request.
+     *
+     * @internal
+     * @return array{decision:string,policyRevision:int}
+     * @throws JsonRpcException -32600 when no callback is registered
+     */
+    public function handleHostPolicyPreCheckInternal(array $params): array
+    {
+        $handler = $this->hostPolicyPreCheckHandler;
+        if ($handler === null || $this->disconnected) {
+            throw new JsonRpcException(-32600, self::HOST_POLICY_OWNER_UNAVAILABLE);
         }
 
-        $permRequest = PermissionRequest::fromArray($request);
-        $result = ($this->permissionHandler)($permRequest, ['sessionId' => $this->sessionId]);
-
-        if ($result instanceof PermissionRequestResult) {
+        $request = HostPolicyPreCheckRequest::fromArray($params);
+        $result = $handler($request);
+        if ($result instanceof HostPolicyPreCheckResult) {
             return $result->toArray();
         }
+        if (!is_array($result)) {
+            throw new \UnexpectedValueException('Host policy pre-check callback must return a HostPolicyPreCheckResult or an array');
+        }
+        return [
+            'decision' => (string) ($result['decision'] ?? ''),
+            'policyRevision' => (int) ($result['policyRevision'] ?? $request->policyRevision),
+        ];
+    }
 
-        return $result;
+    /**
+     * Stops answering requests for this session: pending tool calls are dropped, progress
+     * reports and late answers are not sent.
+     *
+     * @internal
+     */
+    public function markDisconnected(): void
+    {
+        $this->disconnected = true;
+        $this->pendingExternalTools = [];
+        $this->hostPolicyPreCheckHandler = null;
+    }
+
+    /**
+     * Converts a permission handler result (a PermissionRequestResult, an array with `kind`,
+     * or a kind string) into an SDK protocol 4 decision. Legacy values are mapped:
+     * "approved" becomes "approve-once" and every denial ("denied-*", "deny") becomes "reject".
+     *
+     * @internal
+     * @return array<string,mixed>|null The decision, or null for "no-result" (leave unanswered)
+     * @throws \UnexpectedValueException When the result has no kind
+     */
+    public static function permissionResultToWire(mixed $result): ?array
+    {
+        if ($result instanceof PermissionRequestResult) {
+            $decision = $result->toArray();
+        } elseif (is_string($result)) {
+            $decision = ['kind' => $result];
+        } else {
+            $decision = is_array($result) ? $result : [];
+        }
+        $kind = $decision['kind'] ?? null;
+        if (!is_string($kind) || $kind === '') {
+            throw new \UnexpectedValueException('Permission handler must return a PermissionRequestResult or an array with kind');
+        }
+
+        if ($kind === PermissionKind::NO_RESULT) {
+            return null;
+        }
+        if (in_array($kind, [PermissionKind::APPROVED, 'approve', 'allow'], true)) {
+            return ['kind' => PermissionKind::APPROVE_ONCE];
+        }
+        if ($kind === 'deny' || str_starts_with($kind, 'denied')) {
+            $reject = ['kind' => PermissionKind::REJECT];
+            if (is_string($decision['feedback'] ?? null)) {
+                $reject['feedback'] = $decision['feedback'];
+            }
+            return $reject;
+        }
+        unset($decision['rules']);
+        return array_filter($decision, fn ($value) => $value !== null);
     }
 
     /**
@@ -668,6 +815,38 @@ class CopilotSession
     }
 
     /**
+     * Reads the session's permission capabilities (`session.permissions.getCapabilities`,
+     * experimental).
+     */
+    public function getPermissionCapabilities(): PermissionsCapabilities
+    {
+        $result = $this->connection->request('session.permissions.getCapabilities', [
+            'sessionId' => $this->sessionId,
+        ]);
+        return PermissionsCapabilities::fromArray(is_array($result) ? $result : []);
+    }
+
+    /**
+     * Patches the session's permission policy (`session.permissions.configure`,
+     * experimental). Omitted fields are left unchanged.
+     *
+     * @param PermissionsConfigureParams|array<string,mixed> $params Typed params, or an array
+     *        with wire keys such as 'approveAllToolPermissionRequests' or
+     *        'hostPolicyPreCheck' => ['enabled' => true, 'policyRevision' => 1]; null values are not sent
+     * @return array The raw result (['success' => true])
+     */
+    public function configurePermissions(PermissionsConfigureParams|array $params = []): array
+    {
+        $wire = $params instanceof PermissionsConfigureParams ? $params->toArray() : $params;
+        $wire = array_filter($wire, fn ($value) => $value !== null);
+        $result = $this->connection->request(
+            'session.permissions.configure',
+            array_merge($wire, ['sessionId' => $this->sessionId]),
+        );
+        return is_array($result) ? $result : [];
+    }
+
+    /**
      * Destroys this session and releases all associated resources.
      *
      * Sends `session.detach` (falling back to `session.destroy` on older CLIs), so
@@ -687,6 +866,7 @@ class CopilotSession
                 'sessionId' => $this->sessionId,
             ]);
         }
+        $this->markDisconnected();
         $this->eventHandlers = [];
         $this->typedEventHandlers = [];
         $this->toolHandlers = [];
@@ -697,6 +877,9 @@ class CopilotSession
         $this->traceContextProvider = null;
         $this->memoryStoreHandler = null;
         $this->shellAuthenticationHandler = null;
+        $this->elicitationHandler = null;
+        $this->commandHandlers = [];
+        $this->mcpAuthHandler = null;
         foreach (array_keys($this->pendingShellAuthentications) as $requestId) {
             $this->pendingShellAuthentications[$requestId] = true;
         }
@@ -720,5 +903,441 @@ class CopilotSession
         $this->connection->request('session.abort', [
             'sessionId' => $this->sessionId,
         ]);
+    }
+
+    // ========================================================================
+    // Broadcast request events (SDK protocol 4)
+    // ========================================================================
+
+    private function handleBroadcastEvent(SessionEvent $event): void
+    {
+        if ($this->disconnected) {
+            return;
+        }
+        $data = $event->data;
+        try {
+            match ($event->type) {
+                'external_tool.requested' => $this->onExternalToolRequested($data),
+                'external_tool.completed' => $this->onExternalToolCompleted($data),
+                'permission.requested' => $this->onPermissionRequested($data),
+                'elicitation.requested' => $this->onElicitationRequested($data),
+                'command.execute' => $this->onCommandExecute($data),
+                'mcp.oauth_required' => $this->onMcpOauthRequired($data),
+                default => null,
+            };
+        } catch (\Throwable $e) {
+            fwrite(STDERR, "[CopilotSDK] Failed to handle {$event->type} event: {$e->getMessage()}\n");
+        }
+    }
+
+    private function onExternalToolRequested(array $data): void
+    {
+        // hasHandler false: declared without a handler, the consumer answers it.
+        if (($data['hasHandler'] ?? null) === false) {
+            return;
+        }
+        $requestId = $data['requestId'] ?? null;
+        $toolName = $data['toolName'] ?? null;
+        if (!is_string($requestId) || !is_string($toolName)) {
+            return;
+        }
+        // Never answer for a tool this session does not own: another connection may own it.
+        $handler = $this->toolHandlers[$toolName] ?? null;
+        if ($handler === null || isset($this->pendingExternalTools[$requestId])) {
+            return;
+        }
+
+        $token = new \stdClass();
+        $token->claimed = false;
+        $this->pendingExternalTools[$requestId] = $token;
+        try {
+            $this->runExternalTool($requestId, $toolName, $data, $handler, $token);
+        } finally {
+            if (($this->pendingExternalTools[$requestId] ?? null) === $token) {
+                unset($this->pendingExternalTools[$requestId]);
+            }
+        }
+    }
+
+    private function onExternalToolCompleted(array $data): void
+    {
+        // Still running and unclaimed: the runtime settled the call another way, so the result
+        // of the running handler must not be sent. A claimed call is being answered already.
+        $requestId = $data['requestId'] ?? null;
+        if (is_string($requestId) && isset($this->pendingExternalTools[$requestId])
+            && !$this->pendingExternalTools[$requestId]->claimed) {
+            unset($this->pendingExternalTools[$requestId]);
+        }
+    }
+
+    private function runExternalTool(string $requestId, string $toolName, array $data, callable $handler, \stdClass $token): void
+    {
+        $arguments = $data['arguments'] ?? null;
+        $invocation = new ToolInvocation(
+            sessionId: $this->sessionId,
+            toolCallId: (string) ($data['toolCallId'] ?? ''),
+            toolName: $toolName,
+            arguments: $arguments,
+            requestId: $requestId,
+            traceparent: is_string($data['traceparent'] ?? null) ? $data['traceparent'] : null,
+            tracestate: is_string($data['tracestate'] ?? null) ? $data['tracestate'] : null,
+        );
+        $invocation->setProgressReporter(fn (string $message) => $this->reportToolProgress($requestId, $message));
+
+        $claimed = false;
+        try {
+            try {
+                $raw = $handler($arguments, $invocation);
+            } finally {
+                // A handler can retain its invocation; progress ends with the handler.
+                $invocation->setProgressReporter(null);
+            }
+            $result = self::normalizeToolResult($raw);
+            if (!$this->claimExternalTool($requestId, $token)) {
+                return;
+            }
+            $claimed = true;
+            // A ['success' => false] result means another client answered first or the request
+            // is gone; it is not an error.
+            $this->connection->request('session.tools.handlePendingToolCall', [
+                'sessionId' => $this->sessionId,
+                'requestId' => $requestId,
+                'result' => $result,
+            ]);
+        } catch (\Throwable $e) {
+            if ($claimed) {
+                // The result never reached the runtime, which is still waiting: answer with the failure.
+                if ($this->disconnected) {
+                    return;
+                }
+                fwrite(STDERR, "[CopilotSDK] External tool result delivery failed ({$toolName}): {$e->getMessage()}\n");
+            } elseif (!$this->claimExternalTool($requestId, $token)) {
+                return;
+            }
+            $this->answerToolError($requestId, self::errorMessage($e), !$claimed);
+        }
+    }
+
+    /**
+     * Claims a running call for answering. Marked before the answer is sent, so an
+     * external_tool.completed that overtakes the answer's response is not a cancellation; the
+     * request id stays in flight (duplicates are ignored) until the answer completes.
+     */
+    private function claimExternalTool(string $requestId, \stdClass $token): bool
+    {
+        if ($this->disconnected || $token->claimed || ($this->pendingExternalTools[$requestId] ?? null) !== $token) {
+            return false;
+        }
+        $token->claimed = true;
+        return true;
+    }
+
+    private function answerToolError(string $requestId, string $message, bool $retryOnce): void
+    {
+        $attempts = $retryOnce ? 2 : 1;
+        for ($attempt = 0; $attempt < $attempts; $attempt++) {
+            if ($this->disconnected) {
+                return;
+            }
+            try {
+                $this->connection->request('session.tools.handlePendingToolCall', [
+                    'sessionId' => $this->sessionId,
+                    'requestId' => $requestId,
+                    'error' => $message,
+                ]);
+                return;
+            } catch (\Throwable $e) {
+                if ($attempt === $attempts - 1 || $this->disconnected) {
+                    return;
+                }
+                fwrite(STDERR, "[CopilotSDK] External tool error delivery failed: {$e->getMessage()}\n");
+                $message = self::errorMessage($e);
+            }
+        }
+    }
+
+    private function reportToolProgress(string $requestId, string $message): void
+    {
+        if ($this->disconnected) {
+            return;
+        }
+        try {
+            $this->connection->request('session.tools.reportProgress', [
+                'sessionId' => $this->sessionId,
+                'requestId' => $requestId,
+                'message' => $message,
+            ]);
+        } catch (\Throwable) {
+            // Progress is best-effort and never fails the tool call.
+        }
+    }
+
+    /**
+     * Normalize a tool handler's return value into the wire result (a ToolResultObject array).
+     */
+    private static function normalizeToolResult(mixed $result): array
+    {
+        if ($result === null) {
+            return [
+                'textResultForLlm' => 'Tool returned no result',
+                'resultType' => 'failure',
+                'error' => 'tool returned no result',
+                'toolTelemetry' => new \stdClass(),
+            ];
+        }
+
+        if ($result instanceof ToolResultObject) {
+            $wire = $result->toArray();
+        } elseif (is_array($result) && isset($result['textResultForLlm'], $result['resultType'])) {
+            $wire = $result;
+        } else {
+            $text = is_string($result) ? $result : json_encode($result, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if ($text === false) {
+                throw new \RuntimeException('Failed to serialize tool result: ' . json_last_error_msg());
+            }
+            $wire = [
+                'textResultForLlm' => $text,
+                'resultType' => 'success',
+                'toolTelemetry' => new \stdClass(),
+            ];
+        }
+        // toolTelemetry is a JSON object; an empty PHP array would encode as [].
+        if (array_key_exists('toolTelemetry', $wire) && $wire['toolTelemetry'] === []) {
+            $wire['toolTelemetry'] = new \stdClass();
+        }
+        return $wire;
+    }
+
+    /** A non-empty message: an empty error reads as no error. */
+    private static function errorMessage(\Throwable $e): string
+    {
+        $message = $e instanceof JsonRpcException ? $e->getRpcMessage() : $e->getMessage();
+        return $message !== '' ? $message : get_class($e);
+    }
+
+    private function onPermissionRequested(array $data): void
+    {
+        // Already resolved by a permissionRequest hook; no client action needed.
+        if (($data['resolvedByHook'] ?? null) === true) {
+            return;
+        }
+        $requestId = $data['requestId'] ?? null;
+        $handler = $this->permissionHandler;
+        if ($handler === null || !is_string($requestId)) {
+            return;
+        }
+
+        try {
+            $raw = is_array($data['permissionRequest'] ?? null) ? $data['permissionRequest'] : [];
+            $context = ['sessionId' => $this->sessionId, 'requestId' => $requestId];
+            foreach (['promptRequest', 'agentMode', 'permissionMode', 'ownerSessionId',
+                      'assistedApprovalAssessment', 'programToolCallId'] as $key) {
+                if (array_key_exists($key, $data)) {
+                    $context[$key] = $data[$key];
+                }
+            }
+            $result = self::permissionResultToWire($handler(PermissionRequest::fromArray($raw), $context));
+            if ($result === null || $this->disconnected) {
+                return;
+            }
+            $this->connection->request('session.permissions.handlePendingPermissionRequest', [
+                'sessionId' => $this->sessionId,
+                'requestId' => $requestId,
+                'result' => $result,
+            ]);
+        } catch (\Throwable $e) {
+            if ($this->disconnected) {
+                return;
+            }
+            fwrite(STDERR, "[CopilotSDK] Permission handler or response delivery failed: {$e->getMessage()}\n");
+            try {
+                $this->connection->request('session.permissions.handlePendingPermissionRequest', [
+                    'sessionId' => $this->sessionId,
+                    'requestId' => $requestId,
+                    'result' => ['kind' => PermissionKind::USER_NOT_AVAILABLE],
+                ]);
+            } catch (\Throwable) {
+                // Connection lost or the request is gone; nothing else to do.
+            }
+        }
+    }
+
+    private function onElicitationRequested(array $data): void
+    {
+        $requestId = $data['requestId'] ?? null;
+        $handler = $this->elicitationHandler;
+        if ($handler === null || !is_string($requestId)) {
+            return;
+        }
+
+        try {
+            $string = fn (string $key): ?string => is_string($data[$key] ?? null) ? $data[$key] : null;
+            $context = new ElicitationContext(
+                sessionId: $this->sessionId,
+                message: (string) ($data['message'] ?? ''),
+                requestedSchema: is_array($data['requestedSchema'] ?? null) ? $data['requestedSchema'] : null,
+                mode: $string('mode'),
+                elicitationSource: $string('elicitationSource'),
+                url: $string('url'),
+                requestId: $requestId,
+                meta: is_array($data['_meta'] ?? null) ? $data['_meta'] : null,
+            );
+            $result = self::elicitationResultToWire($handler($context));
+            $this->connection->request('session.ui.handlePendingElicitation', [
+                'sessionId' => $this->sessionId,
+                'requestId' => $requestId,
+                'result' => $result,
+            ]);
+        } catch (\Throwable) {
+            // The handler failed: cancel so the request does not hang.
+            try {
+                $this->connection->request('session.ui.handlePendingElicitation', [
+                    'sessionId' => $this->sessionId,
+                    'requestId' => $requestId,
+                    'result' => ['action' => 'cancel'],
+                ]);
+            } catch (\Throwable) {
+                // Connection lost or the request is gone; nothing else to do.
+            }
+        }
+    }
+
+    /**
+     * @return array<string,mixed>
+     * @throws \UnexpectedValueException When the action is not accept, decline or cancel
+     */
+    private static function elicitationResultToWire(mixed $result): array
+    {
+        if ($result instanceof ElicitationResult) {
+            [$action, $content, $meta] = [$result->action, $result->content, $result->meta];
+        } elseif (is_array($result)) {
+            [$action, $content, $meta] = [$result['action'] ?? null, $result['content'] ?? null, $result['_meta'] ?? ($result['meta'] ?? null)];
+        } else {
+            [$action, $content, $meta] = [null, null, null];
+        }
+        if (!in_array($action, ['accept', 'decline', 'cancel'], true)) {
+            throw new \UnexpectedValueException('Elicitation handler must return an ElicitationResult with action accept, decline or cancel');
+        }
+
+        $wire = ['action' => $action];
+        if ($content !== null) {
+            $wire['content'] = is_array($content) ? (object) $content : $content;
+        }
+        if ($meta !== null) {
+            $wire['_meta'] = is_array($meta) ? (object) $meta : $meta;
+        }
+        return $wire;
+    }
+
+    private function onCommandExecute(array $data): void
+    {
+        $requestId = $data['requestId'] ?? null;
+        if (!is_string($requestId)) {
+            return;
+        }
+        $commandName = (string) ($data['commandName'] ?? '');
+        $handler = $this->commandHandlers[$commandName] ?? null;
+        if ($handler === null) {
+            $this->answerCommand($requestId, "Unknown command: {$commandName}");
+            return;
+        }
+
+        try {
+            $handler(new CommandContext(
+                sessionId: $this->sessionId,
+                command: (string) ($data['command'] ?? ''),
+                commandName: $commandName,
+                args: (string) ($data['args'] ?? ''),
+            ));
+        } catch (\Throwable $e) {
+            if (!$this->disconnected) {
+                $this->answerCommand($requestId, self::errorMessage($e));
+            }
+            return;
+        }
+        if (!$this->disconnected) {
+            $this->answerCommand($requestId, null);
+        }
+    }
+
+    private function answerCommand(string $requestId, ?string $error): void
+    {
+        $params = ['sessionId' => $this->sessionId, 'requestId' => $requestId];
+        if ($error !== null) {
+            $params['error'] = $error;
+        }
+        try {
+            $this->connection->request('session.commands.handlePendingCommand', $params);
+        } catch (\Throwable) {
+            // Connection lost or the request is gone; nothing else to do.
+        }
+    }
+
+    private function onMcpOauthRequired(array $data): void
+    {
+        $requestId = $data['requestId'] ?? null;
+        if (!is_string($requestId)) {
+            return;
+        }
+        $handler = $this->mcpAuthHandler;
+        if ($handler === null) {
+            fwrite(STDERR, "[CopilotSDK] Received MCP OAuth request without a registered MCP auth handler. "
+                . "SessionId={$this->sessionId}, RequestId={$requestId}\n");
+            return;
+        }
+
+        try {
+            $request = McpAuthRequest::fromArray($data);
+            $result = self::mcpAuthResultToWire($handler($request, ['sessionId' => $this->sessionId]), $request);
+            $this->connection->request('session.mcp.oauth.handlePendingRequest', [
+                'sessionId' => $this->sessionId,
+                'requestId' => $requestId,
+                'result' => $result,
+            ]);
+        } catch (\Throwable) {
+            try {
+                $this->connection->request('session.mcp.oauth.handlePendingRequest', [
+                    'sessionId' => $this->sessionId,
+                    'requestId' => $requestId,
+                    'result' => ['kind' => 'cancelled'],
+                ]);
+            } catch (\Throwable) {
+                // Connection lost or the request is gone; nothing else to do.
+            }
+        }
+    }
+
+    /**
+     * Converts an MCP auth handler result into the `session.mcp.oauth.handlePendingRequest`
+     * result: a non-empty token string, an array with `accessToken` (and optional `tokenType`
+     * and `expiresIn`), ['kind' => 'cancelled'], or ['kind' => 'runtimeRefresh'] for a refresh
+     * request that supports it. Anything else cancels.
+     *
+     * @return array<string,mixed>
+     */
+    private static function mcpAuthResultToWire(mixed $result, McpAuthRequest $request): array
+    {
+        if (is_string($result) && $result !== '') {
+            return ['kind' => 'token', 'accessToken' => $result];
+        }
+        $result = is_array($result) ? $result : [];
+        if (($result['kind'] ?? null) === 'cancelled') {
+            return ['kind' => 'cancelled'];
+        }
+        $token = $result['accessToken'] ?? null;
+        if (is_string($token) && $token !== '') {
+            $wire = ['kind' => 'token', 'accessToken' => $token];
+            if (isset($result['tokenType'])) {
+                $wire['tokenType'] = $result['tokenType'];
+            }
+            if (isset($result['expiresIn'])) {
+                $wire['expiresIn'] = $result['expiresIn'];
+            }
+            return $wire;
+        }
+        if (($result['kind'] ?? null) === 'runtimeRefresh' && $request->runtimeRefreshSupported) {
+            return ['kind' => 'runtimeRefresh'];
+        }
+        return ['kind' => 'cancelled'];
     }
 }
