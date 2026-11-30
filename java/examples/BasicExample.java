@@ -45,8 +45,12 @@ public class BasicExample {
             new CopilotClientOptions().logLevel("info")
         );
 
+        // Protocol 4 asks for permission before running a custom tool: approve it here
+        // (replace this with your own policy).
         CopilotSession session = client.createSession(
-            new SessionConfig().tools(List.of(lookupFactTool))
+            new SessionConfig()
+                .tools(List.of(lookupFactTool))
+                .onPermissionRequest((request, sessionId) -> PermissionRequestResult.approveOnce())
         );
         System.out.println("Session created: " + session.getSessionId() + "\n");
 
@@ -74,18 +78,18 @@ public class BasicExample {
         // --- v2.0 Features ---
 
         // Session idle timeout (add to client options)
-        // client = new CopilotClient(new CopilotClientOptions().setSessionIdleTimeoutSeconds(600));
+        // client = new CopilotClient(new CopilotClientOptions().sessionIdleTimeoutSeconds(600));
 
-        // Session Metadata
+        // Session Metadata (null until the session has been saved)
         SessionMetadata meta = client.getSessionMetadata(session.getSessionId());
         if (meta != null) {
-            System.out.println("Session ID: " + meta.getSessionId());
+            System.out.println("Session ID: " + meta.sessionId + ", summary: " + meta.summary);
         }
 
         // Skills (uncomment to use)
         // SessionConfig skillConfig = new SessionConfig()
-        //     .setSkillDirectories(List.of("./skills"))
-        //     .setIncludeSubAgentStreamingEvents(true);
+        //     .skillDirectories(List.of("./skills"))
+        //     .includeSubAgentStreamingEvents(true);
 
         // Clean up
         session.destroy();

@@ -23,7 +23,7 @@ your own policy before you ship.
 - [Multiple Sessions](multiple-sessions.md): Run independent conversations side by side and in parallel.
 - [Persisting Sessions](persisting-sessions.md): Use your own session IDs, resume sessions after a restart, and manage saved sessions.
 - [Tools and Skills](tools-and-skills.md): Define custom tools, load skill directories, add custom agents, and watch tool and sub-agent events.
-- [Advanced Features](advanced-features.md): Per-session auth, idle timeout, system prompts, tool visibility, request headers, model capabilities, MCP servers, streaming, metadata, and structured output.
+- [Advanced Features](advanced-features.md): Per-session auth, idle timeout, system prompts, tool visibility, request headers, model capabilities, MCP servers, streaming, metadata, structured output, slash commands, and elicitation.
 
 ## Contributing
 

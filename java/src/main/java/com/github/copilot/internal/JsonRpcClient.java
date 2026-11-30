@@ -26,6 +26,8 @@ public class JsonRpcClient {
     private final ConcurrentHashMap<String, RequestHandler> requestHandlers = new ConcurrentHashMap<>();
     private volatile BiConsumer<String, Map<String, Object>> notificationHandler;
     private volatile boolean running;
+    /** Set once the reader stops (end of stream, read error, or {@link #stop()}). */
+    private volatile boolean closed;
     private Thread readThread;
     private final Object writeLock = new Object();
     private final ExecutorService handlerExecutor = Executors.newCachedThreadPool(r -> {
@@ -76,6 +78,7 @@ public class JsonRpcClient {
     /** Stops the client and fails pending requests. */
     public void stop() {
         running = false;
+        closed = true;
         handlerExecutor.shutdownNow();
         if (readThread != null) {
             readThread.interrupt();
@@ -130,6 +133,7 @@ public class JsonRpcClient {
      */
     @SuppressWarnings("unchecked")
     public Map<String, Object> request(String method, Object params, long timeout, TimeUnit unit) throws Exception {
+        if (closed) throw new IOException("Connection closed");
         String requestId = UUID.randomUUID().toString();
         CompletableFuture<Object> future = new CompletableFuture<>();
         pendingRequests.put(requestId, future);
@@ -141,9 +145,10 @@ public class JsonRpcClient {
             "params", params != null ? params : Map.of()
         );
 
-        sendMessage(message);
-
         try {
+            sendMessage(message);
+            // A connection that closed while this request was registered fails it now.
+            if (closed) future.completeExceptionally(new IOException("Connection closed"));
             Object result = future.get(timeout, unit);
             if (result instanceof Map) {
                 return (Map<String, Object>) result;
@@ -202,6 +207,13 @@ public class JsonRpcClient {
         } catch (Exception e) {
             if (running) {
                 // Connection error
+            }
+        } finally {
+            // The peer is gone: fail waiting requests now instead of at their timeouts.
+            closed = true;
+            IOException error = new IOException("Connection closed");
+            for (CompletableFuture<Object> pending : pendingRequests.values()) {
+                pending.completeExceptionally(error);
             }
         }
     }
@@ -298,6 +310,10 @@ public class JsonRpcClient {
                     } else {
                         sendResponse(id, result != null ? result : Map.of());
                     }
+                } catch (RequestErrorException e) {
+                    try {
+                        sendErrorResponse(id, e.code, e.getMessage());
+                    } catch (Exception ignored) {}
                 } catch (Exception e) {
                     try {
                         sendErrorResponse(id, -32603, e.getMessage());
@@ -331,6 +347,26 @@ public class JsonRpcClient {
             outputStream.write(header.getBytes(StandardCharsets.UTF_8));
             outputStream.write(contentBytes);
             outputStream.flush();
+        }
+    }
+
+    /**
+     * Thrown by a {@link RequestHandler} to answer the request with a specific JSON-RPC error code
+     * and message (instead of the generic internal error {@code -32603}).
+     */
+    public static class RequestErrorException extends Exception {
+        /** The JSON-RPC error code to answer with. */
+        public final int code;
+
+        /**
+         * Creates a request error.
+         *
+         * @param code the JSON-RPC error code
+         * @param message the error message, sent verbatim
+         */
+        public RequestErrorException(int code, String message) {
+            super(message);
+            this.code = code;
         }
     }
 

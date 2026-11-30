@@ -65,12 +65,52 @@ public final class Types {
         public String toolCallId;
         public String toolName;
         public Object arguments;
+        /**
+         * ID of the runtime's pending external tool request (the {@code requestId} of the
+         * {@code external_tool.requested} event); null when user code built this invocation.
+         */
+        public String requestId;
+        /** W3C trace context of the tool call, when the runtime sends one; null otherwise. */
+        public String traceparent;
+        /** W3C trace state of the tool call, when the runtime sends one; null otherwise. */
+        public String tracestate;
+        /** Sub-agent instance that requested the call; null for the main agent. */
+        public String agentId;
+        /** Sends progress for the in-flight call; cleared when the handler finishes. */
+        private volatile java.util.function.Consumer<String> progressReporter;
 
         public ToolInvocation(String sessionId, String toolCallId, String toolName, Object arguments) {
             this.sessionId = sessionId;
             this.toolCallId = toolCallId;
             this.toolName = toolName;
             this.arguments = arguments;
+        }
+
+        /**
+         * Reports progress for this tool call (experimental). The runtime turns each report into a
+         * {@code tool.execution_progress} session event carrying this call's {@code toolCallId} and
+         * the message verbatim in {@code progressMessage}.
+         *
+         * <p>Best-effort: failures (including runtimes without {@code session.tools.reportProgress})
+         * are swallowed and never fail the tool call. Reports sent after the handler returned or
+         * threw, after the session or client disconnected, or for an invocation that user code built
+         * itself do nothing. The call blocks until the runtime answers the report (or the request
+         * fails), so reports reach the runtime before the tool result.
+         *
+         * @param message the progress message
+         */
+        public void reportProgress(String message) {
+            java.util.function.Consumer<String> reporter = progressReporter;
+            if (reporter == null || message == null) return;
+            try {
+                reporter.accept(message);
+            } catch (RuntimeException ignored) {
+                // Progress is best-effort and must never fail the tool call.
+            }
+        }
+
+        void setProgressReporter(java.util.function.Consumer<String> reporter) {
+            this.progressReporter = reporter;
         }
     }
 
@@ -79,6 +119,11 @@ public final class Types {
         public String name;
         public String description;
         public Map<String, Object> parameters;
+        /**
+         * Runs the tool when the runtime requests it ({@code external_tool.requested}). A tool
+         * without a handler is declared with {@code hasHandler: false} and is never answered by
+         * this SDK.
+         */
         public ToolHandler handler;
         /** Tool "defer" loading policy: {@code "auto"} (lazy via search) or {@code "never"} (eager pre-load). */
         public String defer;
@@ -114,22 +159,150 @@ public final class Types {
         public String content;
     }
 
-    /** Permission request from the server. */
+    /** Permission request from the server (the {@code permission.requested} session event). */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class PermissionRequest {
+        /** Request kind, for example {@code "custom-tool"}, {@code "read"}, {@code "write"}, {@code "shell"}, {@code "url"} or {@code "mcp"}. */
         public String kind;
         public String toolCallId;
+        /** ID of the pending permission request; null when user code built this request. */
+        public String requestId;
+        /** Tool name for {@code custom-tool} and {@code mcp} requests; null otherwise. */
+        public String toolName;
+        /** The complete wire permission request, including kind-specific fields such as {@code path} or {@code url}. */
+        public Map<String, Object> details;
+        /** The request as the runtime would prompt a user, when sent; null otherwise. */
+        public Map<String, Object> promptRequest;
+        /** The runtime's assisted approval assessment, when sent; null otherwise. */
+        public Map<String, Object> assistedApprovalAssessment;
+        /** Agent mode at the time of the request, when sent; null otherwise. */
+        public String agentMode;
+        /** Permission mode at the time of the request, when sent; null otherwise. */
+        public String permissionMode;
+        /** Session that owns the request, when sent; null otherwise. */
+        public String ownerSessionId;
+        /** Tool call ID of the program that asked, when sent; null otherwise. */
+        public String programToolCallId;
+    }
+
+    /**
+     * Permission decision kinds for {@link PermissionRequestResult#kind}. The protocol 4 kinds are
+     * {@link #APPROVE_ONCE}, {@link #APPROVE_FOR_SESSION}, {@link #APPROVE_FOR_LOCATION},
+     * {@link #REJECT} and {@link #USER_NOT_AVAILABLE}; {@link #NO_RESULT} leaves the request
+     * unanswered. The legacy values are kept as aliases and mapped on the wire.
+     */
+    public static final class PermissionDecisionKind {
+        public static final String APPROVE_ONCE = "approve-once";
+        public static final String APPROVE_FOR_SESSION = "approve-for-session";
+        public static final String APPROVE_FOR_LOCATION = "approve-for-location";
+        public static final String REJECT = "reject";
+        public static final String USER_NOT_AVAILABLE = "user-not-available";
+        /** Do not answer the request (another client or a hook will). */
+        public static final String NO_RESULT = "no-result";
+        /** Legacy alias of {@link #APPROVE_ONCE}. */
+        public static final String APPROVED = "approved";
+        /** Legacy alias of {@link #REJECT}. */
+        public static final String DENIED_INTERACTIVELY_BY_USER = "denied-interactively-by-user";
+        /** Legacy alias of {@link #REJECT}. */
+        public static final String DENIED_BY_RULES = "denied-by-rules";
+        /** Legacy alias of {@link #REJECT}. */
+        public static final String DENIED_NO_APPROVAL_RULE_AND_COULD_NOT_REQUEST_FROM_USER =
+            "denied-no-approval-rule-and-could-not-request-from-user";
+        private PermissionDecisionKind() {}
     }
 
     /** Permission request result. */
     public static class PermissionRequestResult {
+        /** Decision kind (see {@link PermissionDecisionKind}); legacy values are mapped on the wire. */
         public String kind;
         public List<Object> rules;
         /** Opaque context forwarded on permission replies. */
         public Map<String, Object> decisionContext;
+        /** Optional feedback sent with a {@code reject} decision; omitted when null. */
+        public String feedback;
+        /** Optional approval scope for {@code approve-for-session} and {@code approve-for-location}; omitted when null. */
+        public Map<String, Object> approval;
+        /** Location key for {@code approve-for-location}; omitted when null. */
+        public String locationKey;
 
         public PermissionRequestResult() {}
         public PermissionRequestResult(String kind) { this.kind = kind; }
+
+        /**
+         * Creates an {@code approve-once} decision.
+         *
+         * @return the decision
+         */
+        public static PermissionRequestResult approveOnce() { return new PermissionRequestResult(PermissionDecisionKind.APPROVE_ONCE); }
+
+        /**
+         * Creates an {@code approve-for-session} decision.
+         *
+         * @return the decision
+         */
+        public static PermissionRequestResult approveForSession() { return new PermissionRequestResult(PermissionDecisionKind.APPROVE_FOR_SESSION); }
+
+        /**
+         * Creates a {@code reject} decision.
+         *
+         * @return the decision
+         */
+        public static PermissionRequestResult reject() { return new PermissionRequestResult(PermissionDecisionKind.REJECT); }
+
+        /**
+         * Creates a {@code reject} decision with feedback for the agent.
+         *
+         * @param feedback why the request was rejected
+         * @return the decision
+         */
+        public static PermissionRequestResult reject(String feedback) {
+            PermissionRequestResult result = reject();
+            result.feedback = feedback;
+            return result;
+        }
+
+        /**
+         * Creates a {@code user-not-available} decision.
+         *
+         * @return the decision
+         */
+        public static PermissionRequestResult userNotAvailable() { return new PermissionRequestResult(PermissionDecisionKind.USER_NOT_AVAILABLE); }
+
+        /**
+         * Creates a result that leaves the request unanswered.
+         *
+         * @return the result
+         */
+        public static PermissionRequestResult noResult() { return new PermissionRequestResult(PermissionDecisionKind.NO_RESULT); }
+
+        /**
+         * Maps a decision kind onto the protocol 4 wire kind: {@code approved} (and {@code allow},
+         * {@code approve}) become {@code approve-once}, every denied variant (and {@code deny})
+         * becomes {@code reject}, a null kind becomes {@code user-not-available}, and other values
+         * pass through unchanged.
+         *
+         * @param kind the decision kind
+         * @return the wire kind
+         */
+        public static String toWireKind(String kind) {
+            if (kind == null) return PermissionDecisionKind.USER_NOT_AVAILABLE;
+            switch (kind) {
+                case "approved":
+                case "approve":
+                case "allow":
+                case "allowed":
+                    return PermissionDecisionKind.APPROVE_ONCE;
+                case "approved-for-session":
+                    return PermissionDecisionKind.APPROVE_FOR_SESSION;
+                case "approved-for-location":
+                    return PermissionDecisionKind.APPROVE_FOR_LOCATION;
+                case "deny":
+                case "denied":
+                    return PermissionDecisionKind.REJECT;
+                default:
+                    return kind.startsWith("denied-") ? PermissionDecisionKind.REJECT : kind;
+            }
+        }
     }
 
     /** Functional interface for permission request handlers. */
@@ -274,7 +447,7 @@ public final class Types {
         }
     }
 
-    /** Context for an elicitation request from the server. */
+    /** Context for an elicitation request from the server (the {@code elicitation.requested} session event). */
     public static class ElicitationContext {
         public String sessionId;
         public String message;
@@ -282,14 +455,23 @@ public final class Types {
         public String mode;
         public String elicitationSource;
         public String url;
+        /** ID of the pending elicitation request; null when user code built this context. */
+        public String requestId;
+        /** The request's opaque {@code _meta} object, when the runtime sends one; null otherwise. */
+        public Map<String, Object> meta;
 
         public ElicitationContext() {}
     }
 
-    /** Result returned from an elicitation handler. */
+    /**
+     * Result returned from an elicitation handler. {@code action} is {@code "accept"},
+     * {@code "decline"} or {@code "cancel"}; a null result or action answers {@code "cancel"}.
+     */
     public static class ElicitationResult {
         public String action;
         public Map<String, Object> content;
+        /** Optional opaque {@code _meta} object sent with the answer; omitted when null. */
+        public Map<String, Object> meta;
 
         public ElicitationResult() {}
 
@@ -319,8 +501,9 @@ public final class Types {
         @JsonProperty("apiKeyCommand") @JsonInclude(JsonInclude.Include.NON_NULL) public String apiKeyCommand;
     }
 
-    /** MCP server configuration. */
+    /** MCP server configuration. Unset (null) fields are omitted from the wire payload. */
     @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class MCPServerConfig {
         public List<String> tools;
         public String type;
@@ -331,10 +514,34 @@ public final class Types {
         public String cwd;
         public String url;
         public Map<String, String> headers;
+        /**
+         * Tool deferral policy (see {@link McpDeferTools}): {@code "never"} keeps this server's
+         * tools in the model's initial tool list even when tool search is enabled, {@code "auto"}
+         * lets the runtime defer them behind tool search, and null (unset) uses the runtime default.
+         */
+        @JsonProperty("deferTools") public String deferTools;
+
+        /**
+         * Sets the tool deferral policy.
+         *
+         * @param deferTools {@link McpDeferTools#AUTO}, {@link McpDeferTools#NEVER}, or null for the runtime default
+         * @return this configuration
+         */
+        public MCPServerConfig deferTools(String deferTools) { this.deferTools = deferTools; return this; }
+    }
+
+    /** Values of {@link MCPServerConfig#deferTools}. */
+    public static final class McpDeferTools {
+        /** The runtime may defer the server's tools behind tool search. */
+        public static final String AUTO = "auto";
+        /** The server's tools stay in the model's initial tool list. */
+        public static final String NEVER = "never";
+        private McpDeferTools() {}
     }
 
     /** MCP server configuration for stdio-based servers. */
     @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class MCPStdioServerConfig extends MCPServerConfig {
         public MCPStdioServerConfig() { this.type = "stdio"; }
 
@@ -347,6 +554,7 @@ public final class Types {
 
     /** MCP server configuration for HTTP (SSE) servers. */
     @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class MCPHTTPServerConfig extends MCPServerConfig {
         public MCPHTTPServerConfig() { this.type = "sse"; }
 
@@ -440,6 +648,12 @@ public final class Types {
         @JsonProperty("modifiedTime") public String modifiedTime;
         public String summary;
         @JsonProperty("isRemote") public boolean isRemote;
+        /** Working context ({@code cwd}, {@code gitRoot}, {@code repository}, {@code branch}), when known; null otherwise. */
+        @JsonProperty("context") public Map<String, Object> context;
+        /** Name of the client that created the session, when known; null otherwise. */
+        @JsonProperty("clientName") public String clientName;
+        /** Name of the client that last used the session, when known; null otherwise. */
+        @JsonProperty("lastClientName") public String lastClientName;
     }
 
     /** Session lifecycle event types. */
@@ -472,10 +686,43 @@ public final class Types {
         @JsonProperty("parentId") public String parentId;
         /** ISO 8601 timestamp when the event was created. */
         public String timestamp;
+        /**
+         * ISO 8601 timestamp when the event originally happened, when it differs from
+         * {@link #timestamp}: for copies recorded later (for example a sub-agent's event forwarded to
+         * its parent) {@code timestamp} is when the copy was recorded and {@code occurredAt} is when
+         * the event happened. Null when the runtime does not send it.
+         */
+        @JsonProperty("occurredAt") public String occurredAt;
         /** The event type discriminator. */
         public String type;
         /** The event data payload. */
         public Map<String, Object> data;
+
+        /**
+         * Parses a session event envelope ({@code id}, {@code timestamp}, {@code occurredAt},
+         * {@code parentId}, {@code agentId}, {@code ephemeral}, {@code type}, {@code data}).
+         *
+         * @param map the wire event
+         * @return the event; {@link #data} is an empty map when the event has no data object
+         */
+        @SuppressWarnings("unchecked")
+        public static SessionEvent fromMap(Map<String, Object> map) {
+            SessionEvent event = new SessionEvent();
+            if (map == null) {
+                event.data = new HashMap<>();
+                return event;
+            }
+            event.type = map.get("type") instanceof String ? (String) map.get("type") : null;
+            event.id = map.get("id") instanceof String ? (String) map.get("id") : null;
+            event.timestamp = map.get("timestamp") instanceof String ? (String) map.get("timestamp") : null;
+            event.occurredAt = map.get("occurredAt") instanceof String ? (String) map.get("occurredAt") : null;
+            event.parentId = map.get("parentId") instanceof String ? (String) map.get("parentId") : null;
+            Object agentId = map.get("agentId");
+            event.agentId = agentId instanceof String && !((String) agentId).isEmpty() ? (String) agentId : null;
+            event.ephemeral = map.get("ephemeral") instanceof Boolean ? (Boolean) map.get("ephemeral") : null;
+            event.data = map.get("data") instanceof Map ? (Map<String, Object>) map.get("data") : new HashMap<>();
+            return event;
+        }
     }
 
     /** Functional interface for session lifecycle handlers. */
@@ -538,12 +785,19 @@ public final class Types {
         public StopError(String message) { this.message = message; }
     }
 
-    /** Configuration for a custom session filesystem provider. */
+    /**
+     * Configuration for a custom session filesystem provider. When set on
+     * {@link CopilotClientOptions#sessionFs(SessionFsConfig)}, the client registers itself with
+     * {@code sessionFs.setProvider} and answers the runtime's {@code sessionFs.*} requests with
+     * {@link #provider}, which is then required.
+     */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class SessionFsConfig {
         @JsonProperty("initialCwd") public String initialCwd;
         @JsonProperty("sessionStatePath") public String sessionStatePath;
         @JsonProperty("conventions") public String conventions;
+        /** Serves the runtime's {@code sessionFs.*} requests for every session of the client. Never serialized. */
+        @JsonIgnore public SessionFsProvider provider;
     }
 
     /** File metadata returned by SessionFsProvider methods. */
@@ -1683,6 +1937,363 @@ public final class Types {
             if (map == null) return result;
             result.revoked = Boolean.TRUE.equals(map.get("revoked"));
             return result;
+        }
+    }
+
+    // --- v3.2.0 feature types (parity with the Microsoft Copilot SDK 2.0.3-preview.5) ---
+
+    /**
+     * Extension discovery sources for {@code SessionConfig.extensionSources}. Only the sources that
+     * are set are sent; for example {@code plugins(false)} excludes plugin extension processes.
+     * Selecting sources neither enables extensions nor grants trust, warm resumes cannot change
+     * source overrides, and a supporting runtime is required.
+     */
+    public static class ExtensionSources {
+        /** User-level extensions. */
+        public Boolean user;
+        /** Project-level extensions. */
+        public Boolean project;
+        /** Extensions provided by plugins. */
+        public Boolean plugins;
+
+        public ExtensionSources() {}
+
+        public ExtensionSources user(boolean user) { this.user = user; return this; }
+        public ExtensionSources project(boolean project) { this.project = project; return this; }
+        public ExtensionSources plugins(boolean plugins) { this.plugins = plugins; return this; }
+
+        /**
+         * Converts these sources to their wire shape, omitting unset sources.
+         *
+         * @return the wire map
+         */
+        public Map<String, Object> toMap() {
+            Map<String, Object> wire = new HashMap<>();
+            if (user != null) wire.put("user", user);
+            if (project != null) wire.put("project", project);
+            if (plugins != null) wire.put("plugins", plugins);
+            return wire;
+        }
+    }
+
+    /** Decisions of a {@link HostPolicyPreCheckResult}. */
+    public static final class HostPolicyPreCheckDecision {
+        /** The request proceeds without the Assisted Permissions judge. */
+        public static final String APPROVE = "approve";
+        /** The request goes to the normal Assisted Permissions flow. */
+        public static final String DEFER = "defer";
+        private HostPolicyPreCheckDecision() {}
+    }
+
+    /** A {@code hostPolicy.preCheck} request from the runtime (experimental). */
+    public static class HostPolicyPreCheckRequest {
+        public String sessionId;
+        public String requestId;
+        /** The permission request being checked (any JSON value). */
+        public Object permissionRequest;
+        /** The request as the runtime would prompt a user (any JSON value). */
+        public Object promptRequest;
+        /** Agent mode at the time of the request, or null. */
+        public String agentMode;
+        /** Policy revision the request was issued for. */
+        public long policyRevision;
+
+        public HostPolicyPreCheckRequest() {}
+
+        /**
+         * Parses a pre-check request from its wire shape.
+         *
+         * @param map the wire map
+         * @return the request
+         */
+        public static HostPolicyPreCheckRequest fromMap(Map<String, Object> map) {
+            HostPolicyPreCheckRequest request = new HostPolicyPreCheckRequest();
+            if (map == null) return request;
+            request.sessionId = map.get("sessionId") instanceof String ? (String) map.get("sessionId") : null;
+            request.requestId = map.get("requestId") instanceof String ? (String) map.get("requestId") : null;
+            request.permissionRequest = map.get("permissionRequest");
+            request.promptRequest = map.get("promptRequest");
+            request.agentMode = map.get("agentMode") instanceof String ? (String) map.get("agentMode") : null;
+            Object revision = map.get("policyRevision");
+            request.policyRevision = revision instanceof Number ? ((Number) revision).longValue() : 0L;
+            return request;
+        }
+    }
+
+    /** Answer to a {@link HostPolicyPreCheckRequest}. */
+    public static class HostPolicyPreCheckResult {
+        /** {@link HostPolicyPreCheckDecision#APPROVE} or {@link HostPolicyPreCheckDecision#DEFER}. */
+        public String decision;
+        /** Policy revision the decision applies to. */
+        public long policyRevision;
+
+        public HostPolicyPreCheckResult() {}
+
+        public HostPolicyPreCheckResult(String decision, long policyRevision) {
+            this.decision = decision;
+            this.policyRevision = policyRevision;
+        }
+
+        /**
+         * Creates an {@code approve} decision.
+         *
+         * @param policyRevision the policy revision
+         * @return the result
+         */
+        public static HostPolicyPreCheckResult approve(long policyRevision) {
+            return new HostPolicyPreCheckResult(HostPolicyPreCheckDecision.APPROVE, policyRevision);
+        }
+
+        /**
+         * Creates a {@code defer} decision.
+         *
+         * @param policyRevision the policy revision
+         * @return the result
+         */
+        public static HostPolicyPreCheckResult defer(long policyRevision) {
+            return new HostPolicyPreCheckResult(HostPolicyPreCheckDecision.DEFER, policyRevision);
+        }
+
+        /**
+         * Converts this result to its wire shape.
+         *
+         * @return the wire map
+         */
+        public Map<String, Object> toMap() {
+            Map<String, Object> wire = new HashMap<>();
+            wire.put("decision", decision);
+            wire.put("policyRevision", policyRevision);
+            return wire;
+        }
+    }
+
+    /**
+     * Decides a {@code hostPolicy.preCheck} request. It must decide without prompting a user and
+     * without side effects.
+     */
+    @FunctionalInterface
+    public interface HostPolicyPreCheckHandler {
+        HostPolicyPreCheckResult handle(HostPolicyPreCheckRequest request) throws Exception;
+    }
+
+    /**
+     * Client-side host policy pre-check for {@code SessionConfig.hostPolicyPreCheck}
+     * (experimental). Never sent in the create or resume payload: after the session opens, the
+     * client declares it with {@code session.permissions.configure} when the runtime reports the
+     * {@code hostPolicyPreCheck} capability. Re-supply it on resume; unsupported and remote
+     * runtimes ignore it.
+     */
+    public static class HostPolicyPreCheckOptions {
+        /** Highest policy revision a runtime accepts (2^53 - 1). */
+        public static final long MAX_POLICY_REVISION = 9007199254740991L;
+
+        /** Host policy revision, from 0 through {@link #MAX_POLICY_REVISION}. */
+        public long policyRevision;
+        /** Decides each pre-check request. */
+        public HostPolicyPreCheckHandler onRequest;
+
+        public HostPolicyPreCheckOptions() {}
+
+        public HostPolicyPreCheckOptions(long policyRevision, HostPolicyPreCheckHandler onRequest) {
+            this.policyRevision = policyRevision;
+            this.onRequest = onRequest;
+        }
+    }
+
+    /** Result of {@code CopilotSession.getPermissionCapabilities} (experimental). */
+    public static class PermissionsCapabilities {
+        /** Whether LLM-assisted approval is enabled for the session. */
+        public boolean assistedApproval;
+        /** Whether managed policy currently permits unconditional approval. */
+        public boolean bypassPermissions;
+        /** Whether the session supports {@code hostPolicy.preCheck}; null when the runtime does not say. */
+        public Boolean hostPolicyPreCheck;
+
+        public PermissionsCapabilities() {}
+
+        /**
+         * Parses permission capabilities from their wire shape.
+         *
+         * @param map the wire map
+         * @return the capabilities
+         */
+        public static PermissionsCapabilities fromMap(Map<String, Object> map) {
+            PermissionsCapabilities capabilities = new PermissionsCapabilities();
+            if (map == null) return capabilities;
+            capabilities.assistedApproval = Boolean.TRUE.equals(map.get("assistedApproval"));
+            capabilities.bypassPermissions = Boolean.TRUE.equals(map.get("bypassPermissions"));
+            Object preCheck = map.get("hostPolicyPreCheck");
+            capabilities.hostPolicyPreCheck = preCheck instanceof Boolean ? (Boolean) preCheck : null;
+            return capabilities;
+        }
+    }
+
+    /**
+     * Parameters of {@code CopilotSession.configurePermissions} ({@code session.permissions.configure},
+     * experimental). Every field is optional; unset fields are omitted and left unchanged.
+     */
+    public static class PermissionsConfigureParams {
+        /** Auto-approve tool permission requests without prompting. */
+        public Boolean approveAllToolPermissionRequests;
+        /** Auto-approve path and URL read permission requests. */
+        public Boolean approveAllReadPermissionRequests;
+        /** Instructions appended to the assisted-approval judge's system prompt; empty clears them. */
+        public String assistedApprovalInstructions;
+        /** Declares that this connection's permission handler applies non-human host policy. */
+        public Boolean hostPolicyPermissionHandler;
+        /** Declares (or, with {@code enabled == false}, withdraws) the host policy pre-check. */
+        public HostPolicyPreCheckDeclaration hostPolicyPreCheck;
+
+        public PermissionsConfigureParams() {}
+
+        public PermissionsConfigureParams approveAllToolPermissionRequests(boolean approve) { this.approveAllToolPermissionRequests = approve; return this; }
+        public PermissionsConfigureParams approveAllReadPermissionRequests(boolean approve) { this.approveAllReadPermissionRequests = approve; return this; }
+        public PermissionsConfigureParams assistedApprovalInstructions(String instructions) { this.assistedApprovalInstructions = instructions; return this; }
+        public PermissionsConfigureParams hostPolicyPermissionHandler(boolean declared) { this.hostPolicyPermissionHandler = declared; return this; }
+        public PermissionsConfigureParams hostPolicyPreCheck(HostPolicyPreCheckDeclaration declaration) { this.hostPolicyPreCheck = declaration; return this; }
+
+        /**
+         * Converts these parameters to their wire shape, omitting unset fields.
+         *
+         * @return the wire map
+         */
+        public Map<String, Object> toMap() {
+            Map<String, Object> wire = new HashMap<>();
+            if (approveAllToolPermissionRequests != null) wire.put("approveAllToolPermissionRequests", approveAllToolPermissionRequests);
+            if (approveAllReadPermissionRequests != null) wire.put("approveAllReadPermissionRequests", approveAllReadPermissionRequests);
+            if (assistedApprovalInstructions != null) wire.put("assistedApprovalInstructions", assistedApprovalInstructions);
+            if (hostPolicyPermissionHandler != null) wire.put("hostPolicyPermissionHandler", hostPolicyPermissionHandler);
+            if (hostPolicyPreCheck != null) wire.put("hostPolicyPreCheck", hostPolicyPreCheck.toMap());
+            return wire;
+        }
+    }
+
+    /** The {@code hostPolicyPreCheck} member of {@link PermissionsConfigureParams}. */
+    public static class HostPolicyPreCheckDeclaration {
+        public boolean enabled;
+        /** Host policy revision, from 0 through {@link HostPolicyPreCheckOptions#MAX_POLICY_REVISION}. */
+        public long policyRevision;
+
+        public HostPolicyPreCheckDeclaration() {}
+
+        public HostPolicyPreCheckDeclaration(boolean enabled, long policyRevision) {
+            this.enabled = enabled;
+            this.policyRevision = policyRevision;
+        }
+
+        /**
+         * Converts this declaration to its wire shape.
+         *
+         * @return the wire map
+         */
+        public Map<String, Object> toMap() {
+            Map<String, Object> wire = new HashMap<>();
+            wire.put("enabled", enabled);
+            wire.put("policyRevision", policyRevision);
+            return wire;
+        }
+    }
+
+    /** Input hint of a {@link SlashCommandInfo}. */
+    public static class SlashCommandInput {
+        public String hint;
+        /** Allowed choices ({@code name}, optional {@code description}), or null. */
+        public List<Map<String, Object>> choices;
+        public Boolean required;
+        /** Completion source, or null. */
+        public Object completion;
+        public Boolean preserveMultilineInput;
+
+        public SlashCommandInput() {}
+
+        @SuppressWarnings("unchecked")
+        static SlashCommandInput fromMap(Object value) {
+            if (!(value instanceof Map)) return null;
+            Map<String, Object> map = (Map<String, Object>) value;
+            SlashCommandInput input = new SlashCommandInput();
+            input.hint = map.get("hint") instanceof String ? (String) map.get("hint") : "";
+            if (map.get("choices") instanceof List) {
+                input.choices = new ArrayList<>();
+                for (Object choice : (List<Object>) map.get("choices")) {
+                    if (choice instanceof Map) input.choices.add((Map<String, Object>) choice);
+                }
+            }
+            input.required = map.get("required") instanceof Boolean ? (Boolean) map.get("required") : null;
+            input.completion = map.get("completion");
+            input.preserveMultilineInput = map.get("preserveMultilineInput") instanceof Boolean
+                ? (Boolean) map.get("preserveMultilineInput") : null;
+            return input;
+        }
+    }
+
+    /** A slash command in the runtime command catalog ({@code commands.list}, experimental). */
+    public static class SlashCommandInfo {
+        public String name;
+        public String description;
+        /** {@code "runtime"} (built-in), skill-backed, or client-owned. */
+        public String kind;
+        public boolean allowDuringAgentExecution;
+        public String displayName;
+        public String source;
+        public List<String> aliases;
+        public SlashCommandInput input;
+        public Boolean stopsQueueProcessing;
+        public Boolean availableAtSessionStart;
+        public String cliArgsJson;
+        public String skillName;
+        public String pluginName;
+        public Boolean experimental;
+        public Boolean schedulable;
+
+        public SlashCommandInfo() {}
+
+        @SuppressWarnings("unchecked")
+        static SlashCommandInfo fromMap(Map<String, Object> map) {
+            SlashCommandInfo info = new SlashCommandInfo();
+            info.name = map.get("name") instanceof String ? (String) map.get("name") : null;
+            info.description = map.get("description") instanceof String ? (String) map.get("description") : null;
+            info.kind = map.get("kind") instanceof String ? (String) map.get("kind") : null;
+            info.allowDuringAgentExecution = Boolean.TRUE.equals(map.get("allowDuringAgentExecution"));
+            info.displayName = map.get("displayName") instanceof String ? (String) map.get("displayName") : null;
+            info.source = map.get("source") instanceof String ? (String) map.get("source") : null;
+            if (map.get("aliases") instanceof List) {
+                info.aliases = new ArrayList<>();
+                for (Object alias : (List<Object>) map.get("aliases")) {
+                    if (alias instanceof String) info.aliases.add((String) alias);
+                }
+            }
+            info.input = SlashCommandInput.fromMap(map.get("input"));
+            info.stopsQueueProcessing = map.get("stopsQueueProcessing") instanceof Boolean ? (Boolean) map.get("stopsQueueProcessing") : null;
+            info.availableAtSessionStart = map.get("availableAtSessionStart") instanceof Boolean ? (Boolean) map.get("availableAtSessionStart") : null;
+            info.cliArgsJson = map.get("cliArgsJson") instanceof String ? (String) map.get("cliArgsJson") : null;
+            info.skillName = map.get("skillName") instanceof String ? (String) map.get("skillName") : null;
+            info.pluginName = map.get("pluginName") instanceof String ? (String) map.get("pluginName") : null;
+            info.experimental = map.get("experimental") instanceof Boolean ? (Boolean) map.get("experimental") : null;
+            info.schedulable = map.get("schedulable") instanceof Boolean ? (Boolean) map.get("schedulable") : null;
+            return info;
+        }
+    }
+
+    /** Result of {@code CopilotClient.listCommands} ({@code commands.list}, experimental). */
+    public static class CommandList {
+        public List<SlashCommandInfo> commands = new ArrayList<>();
+
+        public CommandList() {}
+
+        /**
+         * Parses a command catalog from its wire shape.
+         *
+         * @param map the wire map
+         * @return the catalog
+         */
+        @SuppressWarnings("unchecked")
+        public static CommandList fromMap(Map<String, Object> map) {
+            CommandList list = new CommandList();
+            if (map == null || !(map.get("commands") instanceof List)) return list;
+            for (Object value : (List<Object>) map.get("commands")) {
+                if (value instanceof Map) list.commands.add(SlashCommandInfo.fromMap((Map<String, Object>) value));
+            }
+            return list;
         }
     }
 }

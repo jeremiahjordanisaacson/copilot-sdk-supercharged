@@ -53,7 +53,7 @@ public class QuickStart {
             // Approve every permission request (replace this with your own policy)
             CopilotSession session = client.createSession(new SessionConfig()
                 .model("gpt-5")
-                .onPermissionRequest((request, sessionId) -> new PermissionRequestResult("approve-once")));
+                .onPermissionRequest((request, sessionId) -> PermissionRequestResult.approveOnce()));
 
             // Print each assistant message as it arrives
             session.on("assistant.message", event -> System.out.println(event.data.get("content")));
@@ -70,6 +70,149 @@ public class QuickStart {
 The snippets in the rest of this README are fragments. They assume `import com.github.copilot.*;`,
 `import com.github.copilot.Types.*;`, the `java.util` and `java.nio.file` imports they use, and an
 existing `client` and `session`.
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Long-running tools can report progress, MCP servers can stay out of tool-search deferral, and hosts
+can choose where a session discovers extensions. Older runtimes reject the new RPCs in this section
+as unknown methods and may ignore the new session options.
+
+### Tool Progress (experimental)
+
+A tool handler can report progress for the running call with `invocation.reportProgress(message)`.
+The SDK sends `session.tools.reportProgress` with the call's `requestId` (from the
+`external_tool.requested` event), and the runtime emits a `tool.execution_progress` session event
+whose `data` carries the call's `toolCallId` and the message verbatim in `progressMessage`.
+Reporting is best-effort: it never throws and never fails the tool call (CLI 1.0.113 answers
+method-not-found; newer runtimes implement it), and calls made after the handler returned or threw,
+or after the session or client disconnected, do nothing. `reportProgress` returns once the runtime
+answered the report (or the request failed), so reports reach the runtime before the tool result.
+
+```java
+Tool build = DefineTool.create("build_project")
+    .description("Build the project and report each stage")
+    .parameters(Map.of("type", "object", "properties", Map.of("target", Map.of("type", "string"))))
+    .handler((args, invocation) -> {
+        String target = (String) ((Map<?, ?>) args).get("target");
+        invocation.reportProgress("Restoring packages for " + target);
+        restorePackages(target);
+        invocation.reportProgress("Compiling");
+        return compile(target);
+    })
+    .build();
+
+session.on("tool.execution_progress", event ->
+    System.out.println("[" + event.data.get("toolCallId") + "] " + event.data.get("progressMessage")));
+```
+
+`ToolInvocation` also exposes the call's `requestId`, `traceparent`, `tracestate` and `agentId`
+(null for the main agent).
+
+### MCP Tool Deferral
+
+Set `deferTools` on a local/stdio (`MCPStdioServerConfig`) or remote http/sse
+(`MCPHTTPServerConfig`) server config; it is sent as `deferTools` only when set.
+`Types.McpDeferTools.NEVER` (`"never"`) keeps the server's tools in the model's initial tool list
+even when tool search is enabled; `Types.McpDeferTools.AUTO` (`"auto"`) lets the runtime defer them
+behind tool search. Leave it unset (null) to use the runtime default. Unset MCP config fields are
+omitted from the payload.
+
+```java
+CopilotSession session = client.createSession(new SessionConfig()
+    .toolSearch(Map.of("enabled", true))
+    .mcpServers(Map.of(
+        "github", new MCPHTTPServerConfig("https://api.githubcopilot.com/mcp/").deferTools(Types.McpDeferTools.NEVER),
+        "docs", new MCPStdioServerConfig("node", List.of("docs-server.js")).deferTools(Types.McpDeferTools.AUTO))));
+```
+
+### Extension Sources and Paths
+
+`SessionConfig.extensionSources(ExtensionSources)` and `SessionConfig.extensionPaths(List<String>)`
+apply to `createSession` and `resumeSession` and are sent as the root-level `extensionSources` and
+`extensionPaths` keys. Neither enables extensions or grants trust, so keep your existing extension
+enablement. Both require a supporting runtime.
+
+```java
+ExtensionSources sources = new ExtensionSources().plugins(false);
+List<String> paths = List.of("./extensions/audit/extension.mjs");
+CopilotSession session = client.createSession(new SessionConfig()
+    .model("gpt-5").extensionSources(sources).extensionPaths(paths));
+// Re-supply both options on resume.
+client.resumeSession(session.getSessionId(), new SessionConfig().extensionSources(sources).extensionPaths(paths));
+```
+
+- `ExtensionSources` has optional `user`, `project` and `plugins` booleans; only the sources you set
+  are sent. `false` excludes a source: `plugins(false)` excludes plugin extension processes. A warm
+  resume cannot change source overrides.
+- `extensionPaths` lists standalone `extension.mjs`, `extension.cjs` or `extension.js` modules
+  supplied and trusted by the host. Relative entries resolve against the session working directory.
+  The SDK sends the list whenever you set it, including an empty list (on resume `List.of()`
+  removes the previously supplied entries); it is omitted when you never call `extensionPaths`.
+
+### Host Policy Pre-Check (experimental)
+
+`SessionConfig.hostPolicyPreCheck(new HostPolicyPreCheckOptions(policyRevision, handler))` lets the
+host approve eligible path, read and custom-tool permission requests from its own policy before the
+Assisted Permissions judge runs. The handler must decide without prompting or side effects:
+`HostPolicyPreCheckResult.approve(revision)` lets the request proceed and
+`HostPolicyPreCheckResult.defer(revision)` hands it to the normal Assisted Permissions flow. The
+option is never sent in the create/resume payload: after the session opens, the SDK calls
+`session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck: true`,
+declares it with `session.permissions.configure`. The runtime then sends `hostPolicy.preCheck`
+requests to the handler. `policyRevision` must be from 0 through 2^53 - 1. Re-supply the option on
+resume; unsupported and remote runtimes ignore it.
+
+```java
+CopilotSession session = client.createSession(new SessionConfig()
+    .onPermissionRequest((request, sessionId) -> PermissionRequestResult.userNotAvailable())
+    .hostPolicyPreCheck(new HostPolicyPreCheckOptions(42, request ->
+        isAllowedByHostPolicy(request.permissionRequest)
+            ? HostPolicyPreCheckResult.approve(request.policyRevision)
+            : HostPolicyPreCheckResult.defer(request.policyRevision))));
+
+// The two RPCs are also available directly:
+PermissionsCapabilities capabilities = session.getPermissionCapabilities();
+session.configurePermissions(new PermissionsConfigureParams().approveAllReadPermissionRequests(true));
+```
+
+### Command Catalog and Context Board Prompt (experimental)
+
+These server-scoped RPCs need no session. `client.listCommands()` calls `commands.list` and returns
+the runtime's slash command catalog; `client.listCommands(true)` sends `includeUnavailable: true` to
+add commands that need session state, authentication or a synced session, and
+`listCommands(includeUnavailable, forgeAgentEnabled)` sends each flag only when it is not null.
+This is not the session-scoped `session.commands.list`. `client.getContextBoardConsolidationPrompt()`
+returns the runtime-owned instructions for an agent that consolidates a session context board.
+
+```java
+CommandList catalog = client.listCommands(true);
+for (SlashCommandInfo command : catalog.commands) {
+    System.out.println("/" + command.name + " [" + command.kind + "] " + command.description);
+}
+
+// Give this prompt to the consolidation agent your host launches.
+String prompt = client.getContextBoardConsolidationPrompt();
+```
+
+Each `SlashCommandInfo` has `name`, `description`, `kind` and `allowDuringAgentExecution`, plus
+optional `displayName`, `source`, `aliases`, `input` (`hint`, `choices`, `required`, `completion`,
+`preserveMultilineInput`), `stopsQueueProcessing`, `availableAtSessionStart`, `cliArgsJson`,
+`skillName`, `pluginName`, `experimental` and `schedulable`.
+
+### Event `occurredAt`
+
+`SessionEvent.occurredAt` is the envelope's optional ISO 8601 `occurredAt` string (null when absent).
+It appears on copies of events recorded later, such as a sub-agent's event forwarded to its parent:
+`timestamp` is when the copy was recorded and `occurredAt` is when the event happened. The other
+envelope fields (`id`, `parentId`, `timestamp`, `agentId`, `ephemeral`) are filled for live events and
+for `session.getMessages()` history.
+
+```java
+session.on(event -> {
+    String happenedAt = event.occurredAt != null ? event.occurredAt : event.timestamp;
+    System.out.println(event.type + " happened at " + happenedAt);
+});
+```
 
 ## What's New in v3.1.0
 
@@ -262,13 +405,32 @@ if (!result.success && Types.PermissionModeRefusalReason.MANAGED_POLICY.equals(r
 * **AHP host**: the runtime-supervised AHP host (`startAhpHost` and the `ahp.*`/`host.*` RPC
   families) is not implemented. It is an experimental upstream surface that depends on the
   runtime's in-process hosting library.
-* **In-process hosting**: this SDK keeps spawning the CLI (or connecting over TCP) instead of
-  hosting the runtime in-process by default; `CopilotClientOptions.inProcess` is unchanged.
+* **Accepted but not implemented**: `CopilotClientOptions.inProcess`, `requestHandler`,
+  `bearerTokenProvider` and `autoRestart` are accepted for source compatibility but have no effect:
+  this SDK always spawns the CLI (or connects over TCP), does not serve the runtime's LLM inference
+  or provider token callbacks, and does not restart a CLI that exits.
+* **Not implemented callbacks**: auto-mode switch requests (`autoModeSwitch.request`) and system
+  message transform callbacks (`systemMessage.transform`) have no Java API, so the SDK never asks the
+  runtime for them.
+* **Session filesystem**: `SessionFsConfig.provider` serves the text operations (`readFile`,
+  `writeFile`, `appendFile`, `exists`, `stat`, `mkdir`, `readdir`, `readdirWithTypes`, `rm`,
+  `rename`). The SDK does not declare the binary, byte-range or SQLite capabilities, and answers
+  those requests as unsupported.
 * **Legacy response format**: `MessageOptions.responseFormat(String)` is no longer sent, because
   protocol 4 rejects the string form. Use `responseSchema` for structured output and
-  `SessionConfig.imageGeneration` for images.
+  `SessionConfig.imageGeneration` for images. `SessionConfig.responseFormat(String)` is deprecated
+  and not sent either.
+* **Session-level OTLP protocol**: `SessionConfig.otlpProtocol(String)` is deprecated and not sent;
+  the runtime reads the protocol from its environment, so use `CopilotClientOptions.otlpProtocol`.
+* **Session-level request headers**: protocol 4 has no session option for headers, so
+  `SessionConfig.requestHeaders` is sent with every `session.send`, merged under the message's own
+  `MessageOptions.requestHeaders` (message values win).
+* **Unverified pass-through options**: `SessionConfig.rewindEnabled` and `contentExclusion` are sent
+  as root-level `rewindEnabled`/`contentExclusion` keys, which have no counterpart in the core SDKs'
+  protocol 4 session options. CLI 1.0.113 accepts them, but their effect is not verified.
 * **Callback cancellation**: Java callbacks receive no cancellation token. When the runtime
-  cancels a shell authentication prompt, the SDK answers `cancel` and interrupts the handler thread.
+  cancels a shell authentication prompt or an external tool call, or the session is destroyed, the
+  SDK stops waiting for the handler and interrupts its thread.
 
 ## Custom Tools
 
@@ -293,6 +455,63 @@ CopilotSession session = client.createSession(
 );
 ```
 
+Protocol 4 delivers each call as an `external_tool.requested` session event. The SDK runs the
+handler on a worker thread and answers with `session.tools.handlePendingToolCall`: the handler's
+return value as `result` (a `String`, a `ToolResultObject`, or a map with `textResultForLlm`; other
+objects are sent as JSON text), or its exception message as `error`. Calls for tools this session
+did not register, or declared without a handler (`hasHandler: false`), are left for their owner, and
+an `external_tool.completed` event cancels a handler that is still running (its thread is
+interrupted). Declare a tool with a null `handler` to have it answered by another client.
+
+## Permission Requests
+
+Register `onPermissionRequest` to answer the runtime's permission prompts (`permission.requested`
+events). With a handler the session is created with `permissions.request: true`; without one the
+runtime denies custom tools without asking.
+
+```java
+CopilotSession session = client.createSession(new SessionConfig()
+    .tools(List.of(weatherTool))
+    .onPermissionRequest((request, sessionId) -> {
+        // request.kind: "custom-tool", "read", "write", "shell", "url", "mcp", ...
+        // request.details holds the complete wire request (toolName, path, url, args, ...)
+        if ("custom-tool".equals(request.kind) && "get_weather".equals(request.toolName)) {
+            return PermissionRequestResult.approveOnce();
+        }
+        return PermissionRequestResult.reject("Only get_weather is allowed");
+    }));
+```
+
+The decision is sent with `session.permissions.handlePendingPermissionRequest`. Use the protocol 4
+kinds in `Types.PermissionDecisionKind` (or the `PermissionRequestResult` factories):
+`approve-once` (`approveOnce()`), `approve-for-session` (`approveForSession()`),
+`approve-for-location` (set `approval` and `locationKey`), `reject` (`reject()` or
+`reject(feedback)`) and `user-not-available` (`userNotAvailable()`). `no-result` (`noResult()`)
+leaves the request unanswered for another client. The legacy values are still accepted as aliases
+and mapped on the wire: `approved` becomes `approve-once`, and every denied value
+(`denied-interactively-by-user`, `denied-by-rules`,
+`denied-no-approval-rule-and-could-not-request-from-user`) becomes `reject`. A handler that throws or
+returns null answers `user-not-available`. Requests already resolved by a permission hook
+(`resolvedByHook`) are not passed to the handler.
+
+The other interactive callbacks work the same way:
+
+- `onElicitationRequest(context -> new ElicitationResult("accept", Map.of(...)))` answers
+  `elicitation.requested` with `session.ui.handlePendingElicitation` (`accept`, `decline` or
+  `cancel`; a failing handler answers `cancel`).
+- `commands(List.of(new CommandDefinition("deploy", "Deploy the app", context -> ...)))` runs the
+  handler for `command.execute` and answers `session.commands.handlePendingCommand` (with `error` when
+  the handler throws, or `Unknown command: <name>` for commands without a handler).
+- `onExitPlanModeRequest(request -> new ExitPlanModeResponse(true))` answers the runtime's
+  `exitPlanMode.request`.
+- `onMcpAuthRequest((request, sessionId) -> token)` answers `mcp.oauth_required` with
+  `session.mcp.oauth.handlePendingRequest` (a null or empty token cancels).
+- `onUserInputRequest` answers the `userInput.request` (ask_user) request.
+
+These handlers run on SDK worker threads (not on the connection's reader thread), so they may call
+session methods. Event listeners registered with `session.on` run on the reader thread: keep them
+short and do not wait for RPC responses there.
+
 ### Session Idle Timeout
 
 Configure automatic session cleanup after a period of inactivity:
@@ -305,23 +524,34 @@ CopilotClient client = new CopilotClient(
 
 ### SessionFs (Persistent Session Filesystem)
 
-SessionFs provides a virtual filesystem scoped to each session, enabling persistent state across compaction boundaries and session resumes.
+SessionFs provides a virtual filesystem scoped to each session, enabling persistent state across
+compaction boundaries and session resumes. The client registers itself with
+`sessionFs.setProvider` and answers the runtime's `sessionFs.*` requests with your
+`SessionFsProvider` (each method receives the session ID). Throw `java.nio.file.NoSuchFileException`
+or `java.io.FileNotFoundException` for a missing path; it is reported as `ENOENT`. The provider is
+required: `createSession` and `resumeSession` throw `IllegalStateException` when `sessionFs` is set
+without one.
 
 ```java
 SessionFsConfig sessionFs = new SessionFsConfig();
 sessionFs.initialCwd = "/repo";
 sessionFs.sessionStatePath = "/tmp/state";
 sessionFs.conventions = "posix";
+sessionFs.provider = new MySessionFsProvider();   // implements Types.SessionFsProvider
 
 CopilotClientOptions opts = new CopilotClientOptions().sessionFs(sessionFs);
 ```
 
 ### Session Metadata
 
-Retrieve metadata about a session (model, creation time, status):
+Look up one session without listing all of them. Returns null when the session does not exist:
 
 ```java
 SessionMetadata meta = client.getSessionMetadata("session-123");
+if (meta != null) {
+    // sessionId, startTime, modifiedTime, summary, isRemote, context, clientName, lastClientName
+    System.out.println(meta.summary + " (started " + meta.startTime + ")");
+}
 ```
 
 ### Skills and Sub-Agent Orchestration
@@ -392,10 +622,13 @@ jbang QuickStart.java
 | `createSession(config)` | Create a new session |
 | `resumeSession(id, config)` | Resume an existing session |
 | `listSessions()` | List all sessions |
+| `getSessionMetadata(id)` | Get one session's metadata (null when not found) |
 | `deleteSession(id)` | Delete a session |
 | `ping(message)` | Ping the server |
 | `listModels()` | List available models |
 | `getState()` | Get connection state |
+| `listCommands([includeUnavailable[, forgeAgentEnabled]])` | Runtime slash command catalog (`commands.list`, experimental) |
+| `getContextBoardConsolidationPrompt()` | Context board consolidation prompt (experimental) |
 | `mcpSecretsSave(secretId, value[, configDir])` | Save an MCP credential (returns `McpSecretsSaveResult`) |
 | `mcpSecretsDelete(secretId[, configDir])` | Delete an MCP credential |
 | `mcpSecretsDeleteServer(serverName[, configDir])` | Delete the MCP credentials indexed for a server |
@@ -414,6 +647,8 @@ jbang QuickStart.java
 | `on(type, handler)` | Subscribe to specific event type |
 | `getMessages()` | Get conversation history |
 | `abort()` | Abort current processing |
+| `getPermissionCapabilities()` | `session.permissions.getCapabilities` (experimental) |
+| `configurePermissions(params)` | `session.permissions.configure` (experimental) |
 | `destroy()` | Destroy the session |
 
 ## Image Generation
@@ -450,21 +685,21 @@ builders on `SessionConfig`, `CopilotClientOptions`, `MessageOptions`, and `Sess
 - **Custom agents local-only** — `SessionConfig.customAgentsLocalOnly(boolean)`.
 - **Experimental mode** — `SessionConfig.experimentalMode(boolean)`.
 - **User-prompt-transformed hook** — `SessionHooks.onUserPromptTransformed(HookHandler)`.
-- **Built-in plugin directories** — `CopilotClientOptions.builtinPluginDirectories(List<String>)`.
-- **In-process (FFI) transport** — `CopilotClientOptions.inProcess(boolean)`.
+- **Built-in plugin directories**: `CopilotClientOptions.builtinPluginDirectories(List<String>)` (sent with `plugins.builtin.set` after connecting).
+- **In-process (FFI) transport**: `CopilotClientOptions.inProcess(boolean)` (accepted but not implemented; see Known limitations).
 - **Agent factory args schema** — `Types.CustomAgentConfig.argsSchema`.
 - **Permission decision context** — `Types.PermissionRequestResult.decisionContext`.
 
 ### v2.4.0
 
-- **BYOK bearer token provider** — `CopilotClientOptions.bearerTokenProvider(BearerTokenProvider)` (`getBearerToken(ProviderTokenArgs)`).
-- **HTTP request handler** — `CopilotClientOptions.requestHandler(CopilotRequestHandler)`.
+- **BYOK bearer token provider**: `CopilotClientOptions.bearerTokenProvider(BearerTokenProvider)` (`getBearerToken(ProviderTokenArgs)`; accepted but not implemented, see Known limitations).
+- **HTTP request handler**: `CopilotClientOptions.requestHandler(CopilotRequestHandler)` (accepted but not implemented, see Known limitations).
 - **MCP OAuth token handler** — `SessionConfig.onMcpAuthRequest(McpAuthHandler)`.
 - **Session citations** — `SessionConfig.enableCitations(boolean)`.
 - **Excluded built-in agents** — `SessionConfig.excludedBuiltinAgents(List<String>)`.
 - **Session spending limits** — `SessionConfig.sessionLimits(SessionLimitsConfig)` (`maxAiCredits`).
 - **Session memory** — `SessionConfig.memory(MemoryConfiguration)`.
-- **OTLP protocol** — `SessionConfig.otlpProtocol(String)` (`"grpc"`/`"http/protobuf"`).
+- **OTLP protocol**: `CopilotClientOptions.otlpProtocol(String)` (`"http/protobuf"`/`"http/json"`), passed to the spawned CLI as `OTEL_EXPORTER_OTLP_PROTOCOL`. The session-level `SessionConfig.otlpProtocol(String)` is deprecated and not sent.
 - **WebSocket responses** — `SessionConfig.enableWebSocketResponses(boolean)`.
 - **Experiment assignments** — `SessionConfig.expAssignments(Map<String, Object>)`.
 - **Post-tool-use / pre-MCP-tool-call hooks** — `SessionHooks.onPostToolUse(...)`, `SessionHooks.onPreMcpToolCall(...)`.
@@ -502,33 +737,41 @@ CopilotSession session = client.createSession(
 ```
 
 ```java
-// BYOK bearer tokens + in-process FFI transport (client-level)
+// Client-level options: built-in plugin directories and the spawned CLI's OTLP protocol
 CopilotClient client = new CopilotClient(
     new CopilotClientOptions()
-        .bearerTokenProvider(args -> fetchToken(args.sessionId))
         .builtinPluginDirectories(List.of("/opt/copilot/plugins"))
-        .inProcess(true)
+        .otlpProtocol("http/protobuf")
 );
 ```
 
+## Testing
+
+Unit tests drive the real `CopilotClient` against a scripted JSON-RPC server (no CLI needed):
+
+```bash
+cd java && mvn test
+```
+
+The conformance client in [`conformance/`](conformance/README.md) runs the shared protocol
+scenarios against the real Copilot CLI.
+
 ## Documentation & Resources
 
-| Resource                      | Link                                                                                                                                   |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| **Full Documentation**        | [github.github.io/copilot-sdk-java](https://github.github.io/copilot-sdk-java/)                                                        |
-| **Getting Started Guide**     | [Documentation](https://github.github.io/copilot-sdk-java/latest/documentation.html)                                                   |
-| **API Reference (Javadoc)**   | [javadoc.io](https://javadoc.io/doc/com.github/copilot-sdk-java/latest/index.html)                                                     |
-| **MCP Servers Integration**   | [MCP Guide](https://github.github.io/copilot-sdk-java/latest/mcp.html)                                                                 |
-| **Cookbook**                  | [Recipes](https://github.com/github/copilot-sdk-java/tree/main/src/site/markdown/cookbook)                                             |
-| **Source Code**               | [github/copilot-sdk-java](https://github.com/github/copilot-sdk-java)                                                                  |
-| **Issues & Feature Requests** | [GitHub Issues](https://github.com/github/copilot-sdk-java/issues)                                                                     |
-| **Releases**                  | [GitHub Releases](https://github.com/github/copilot-sdk-java/releases)                                                                 |
-| **Copilot Instructions**      | [copilot-sdk-java.instructions.md](https://github.com/github/copilot-sdk-java/blob/main/instructions/copilot-sdk-java.instructions.md) |
+| Resource                      | Link                                                                                                                         |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| **Getting Started Guide**     | [Quick Start](#quick-start)                                                                                                  |
+| **API Reference (Javadoc)**   | [javadoc.io: io.github.jeremiahjordanisaacson:copilot-sdk-supercharged](https://javadoc.io/doc/io.github.jeremiahjordanisaacson/copilot-sdk-supercharged) (package `com.github.copilot`) |
+| **Maven Central**             | [io.github.jeremiahjordanisaacson:copilot-sdk-supercharged](https://central.sonatype.com/artifact/io.github.jeremiahjordanisaacson/copilot-sdk-supercharged) |
+| **Cookbook**                  | [Java recipes](https://github.com/jeremiahjordanisaacson/copilot-sdk-supercharged/tree/main/java/cookbook)                   |
+| **Source Code**               | [java/ in copilot-sdk-supercharged](https://github.com/jeremiahjordanisaacson/copilot-sdk-supercharged/tree/main/java)        |
+| **Issues & Feature Requests** | [GitHub Issues](https://github.com/jeremiahjordanisaacson/copilot-sdk-supercharged/issues)                                  |
+| **Releases**                  | [GitHub Releases](https://github.com/jeremiahjordanisaacson/copilot-sdk-supercharged/releases)                              |
 
 ## Contributing
 
-Contributions are welcome! Please see the [Contributing Guide](https://github.com/github/copilot-sdk-java/blob/main/CONTRIBUTING.md) in the GitHub Copilot SDK for Java repository.
+Contributions are welcome! Please see the [Contributing Guide](https://github.com/jeremiahjordanisaacson/copilot-sdk-supercharged/blob/main/CONTRIBUTING.md).
 
 ## License
 
-MIT — see [LICENSE](https://github.com/github/copilot-sdk-java/blob/main/LICENSE) for details.
+MIT. See [LICENSE](https://github.com/jeremiahjordanisaacson/copilot-sdk-supercharged/blob/main/LICENSE) for details.

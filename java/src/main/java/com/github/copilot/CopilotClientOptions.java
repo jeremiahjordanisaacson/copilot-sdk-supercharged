@@ -8,6 +8,14 @@ import java.util.Map;
 
 /**
  * Options for creating a CopilotClient.
+ *
+ * <p>{@link #cliPath(String)} selects the CLI to spawn; when it is not set, the
+ * {@code COPILOT_CLI_PATH} environment variable (read from {@link #env(Map)} when set, else from
+ * this process) is used, and then {@code copilot} on the PATH.
+ *
+ * <p>Not implemented by this SDK (accepted for source compatibility, no effect):
+ * {@link #autoRestart(boolean)}, {@link #requestHandler(Types.CopilotRequestHandler)},
+ * {@link #bearerTokenProvider(Types.BearerTokenProvider)} and {@link #inProcess(boolean)}.
  */
 public class CopilotClientOptions {
     private String cliPath;
@@ -26,15 +34,15 @@ public class CopilotClientOptions {
     private Integer sessionIdleTimeoutSeconds;
     /** Custom session filesystem configuration. */
     private Types.SessionFsConfig sessionFs;
-    /** Configurable data directory, passed as COPILOT_HOME env var. */
+    /** Configurable data directory, passed to a spawned CLI as the COPILOT_HOME env var. */
     private String copilotHome;
-    /** Auth token for TCP server connections. */
+    /** Auth token for TCP server connections: sent on the {@code connect} handshake and to a spawned TCP CLI. */
     private String tcpConnectionToken;
     /** Intercepts outbound LLM inference HTTP/WebSocket requests. */
     private Types.CopilotRequestHandler requestHandler;
     /** BYOK provider that supplies per-session bearer tokens. */
     private Types.BearerTokenProvider bearerTokenProvider;
-    /** Directories to load built-in plugins from. */
+    /** Directories to load built-in plugins from (registered with {@code plugins.builtin.set} after connecting). */
     private List<String> builtinPluginDirectories;
     /** Use the in-process (FFI) transport instead of a subprocess. */
     private Boolean inProcess;
@@ -44,6 +52,8 @@ public class CopilotClientOptions {
     private String mode;
     /** Network callbacks (proxy resolution and proxy authentication). */
     private Types.NetworkConfig network;
+    /** OTLP export protocol for a spawned CLI ({@code OTEL_EXPORTER_OTLP_PROTOCOL}). */
+    private String otlpProtocol;
 
     public CopilotClientOptions() {}
 
@@ -72,6 +82,16 @@ public class CopilotClientOptions {
     public CopilotClientOptions mode(String mode) { this.mode = mode; return this; }
     public CopilotClientOptions network(Types.NetworkConfig network) { this.network = network; return this; }
 
+    /**
+     * Sets the OTLP telemetry export protocol of a spawned CLI (passed as
+     * {@code OTEL_EXPORTER_OTLP_PROTOCOL}), for example {@code "http/protobuf"} or {@code "http/json"}.
+     * Has no effect with {@link #cliUrl(String)}.
+     *
+     * @param protocol the OTLP protocol
+     * @return these options
+     */
+    public CopilotClientOptions otlpProtocol(String protocol) { this.otlpProtocol = protocol; return this; }
+
     // Getters
     public String getCliPath() { return cliPath; }
     public String[] getCliArgs() { return cliArgs; }
@@ -96,4 +116,5 @@ public class CopilotClientOptions {
     public Types.ClientInfo getClientInfo() { return clientInfo; }
     public String getMode() { return mode; }
     public Types.NetworkConfig getNetwork() { return network; }
+    public String getOtlpProtocol() { return otlpProtocol; }
 }
