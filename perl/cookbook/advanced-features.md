@@ -139,34 +139,44 @@ print $response->message, "\n";
 
 ## 4. Commands and UI Elicitation
 
-Register slash commands and handle elicitation requests from the agent.
+Register slash commands and handle elicitation requests from the agent. The
+runtime sends `command.execute` and `elicitation.requested` session events; the
+SDK runs your handlers and answers them.
 
 ```perl
-use GitHub::Copilot;
+use GitHub::Copilot::Types;
 
 my $session = $client->create_session(
-    config => {
+    GitHub::Copilot::Types::SessionConfig->new(
         commands => [
-            { name => '/deploy', description => 'Deploy the current project' },
-            { name => '/test',   description => 'Run the test suite' },
-            { name => '/status', description => 'Show project status' },
+            GitHub::Copilot::Types::CommandDefinition->new(
+                name        => 'deploy',
+                description => 'Deploy the current project',
+                handler     => sub {
+                    my ($ctx) = @_;   # session_id, command, command_name, args
+                    print "Deploying to ", ($ctx->args || 'staging'), "\n";
+                },
+            ),
+            GitHub::Copilot::Types::CommandDefinition->new(
+                name        => 'status',
+                description => 'Show project status',
+                handler     => sub { print "All systems go\n" },
+            ),
         ],
-        elicitation_handler => sub {
-            my ($req) = @_;
-            print "Agent asks: $req->{message}\n";
-            if ($req->{type} eq 'confirmation') {
-                return { confirmed => 1 };
-            }
-            return { text => 'user-provided-value' };
+        on_elicitation_request => sub {
+            my ($ctx) = @_;   # message, requested_schema, mode, request_id
+            print "Agent asks: ", $ctx->message, "\n";
+            return GitHub::Copilot::Types::ElicitationResult->new(
+                action  => 'accept',   # or 'decline' / 'cancel'
+                content => { environment => 'staging' },
+            );
         },
-    },
+    ),
 );
-
-my $response = $session->send_and_wait(
-    message => '/deploy to staging',
-);
-print $response->message, "\n";
 ```
+
+A command handler that dies reports its error to the runtime; an elicitation
+handler that dies answers `cancel`.
 
 ## 5. System Prompt Customization
 

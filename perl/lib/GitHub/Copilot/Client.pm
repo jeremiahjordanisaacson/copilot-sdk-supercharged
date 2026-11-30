@@ -281,6 +281,7 @@ sub create_session {
 
     $self->_ensure_connected();
     $self->_validate_session_config_for_mode($config);
+    my $host_policy = _host_policy_pre_check_options($config);
 
     my $payload = $config->to_wire();
 
@@ -290,62 +291,19 @@ sub create_session {
     $payload->{requestHandler}       = \1 if defined $self->{request_handler};
     $payload->{bearerTokenProvider}  = \1 if defined $self->{bearer_token_provider};
 
-    my $registration_id = $self->_register_github_token_provider($config, $config->session_id);
+    # Choose the session id up front (like the reference SDKs) so the session can
+    # answer callbacks and events the runtime sends while session.create runs.
+    my $session_id = $payload->{sessionId} //= _generate_session_id();
+
+    my $registration_id = $self->_register_github_token_provider($config, $session_id);
     $payload->{gitHubTokenProviderRegistrationId} = $registration_id if defined $registration_id;
 
     # SDK protocol 4: move the flat options into their option groups.
     $payload = group_session_params($payload, resume => 0);
     apply_empty_mode_defaults($payload) if $self->{mode} eq 'empty';
 
-    my $response;
-    my $ok = eval { $response = $self->{_client}->request('session.create', $payload); 1 };
-    if (!$ok) {
-        my $err = $@;
-        delete $self->{_github_token_providers}{$registration_id} if defined $registration_id;
-        die $err;
-    }
-
-    my $session_id     = $response->{sessionId};
-    my $workspace_path = $response->{workspacePath};
-
-    my $session = GitHub::Copilot::Session->new(
-        session_id     => $session_id,
-        client         => $self->{_client},
-        workspace_path => $workspace_path,
-    );
-
-    # Register tools
-    if ($config->tools && @{ $config->tools }) {
-        $session->register_tools($config->tools);
-    }
-
-    # Register permission handler
-    if ($config->on_permission_request) {
-        $session->register_permission_handler($config->on_permission_request);
-    }
-
-    # Register user input handler
-    if ($config->on_user_input_request) {
-        $session->register_user_input_handler($config->on_user_input_request);
-    }
-
-    # Register hooks
-    if ($config->hooks) {
-        $session->register_hooks($config->hooks);
-    }
-
-    # Register exit plan mode handler
-    if ($config->on_exit_plan_mode) {
-        $session->register_exit_plan_mode_handler($config->on_exit_plan_mode);
-    }
-
-    # Register shell authentication handler and memory store callback
-    $self->_register_session_v3_handlers($session, $config);
-
-    # Register trace context provider
-    if ($self->{on_get_trace_context}) {
-        $session->register_trace_context_provider($self->{on_get_trace_context});
-    }
+    my $session = $self->_open_session('session.create', $session_id, $payload, $config,
+        $host_policy, $registration_id);
 
     # Session supports: idleTimeout, elicitation (requestElicitation),
     # systemMessage / system_prompt, skills / skillDirectories,
@@ -376,10 +334,12 @@ sub create_session {
     # interactiveUser, excludedManagedSettings, enforceManagedModelDefaults,
     # trustWorkingDirectory, refreshCustomInstructions, imageGeneration
     # (save_to_disk) and autopilot (max_continues).
+    #
+    # v3.2.0 adds: extensionSources (extension_sources), extensionPaths
+    # (extension_paths), interaction.commands (commands), tool hasHandler, and the
+    # client-side host_policy_pre_check option (never sent in the payload).
 
     $self->_attach_github_token_provider($session, $registration_id);
-
-    $self->{_sessions}{$session_id} = $session;
     return $session;
 }
 
@@ -389,6 +349,7 @@ sub resume_session {
 
     $self->_ensure_connected();
     $self->_validate_session_config_for_mode($config);
+    my $host_policy = _host_policy_pre_check_options($config);
 
     my $payload = $config->to_wire(resume => 1);
     $payload->{sessionId} = $session_id;
@@ -400,53 +361,147 @@ sub resume_session {
     $payload = group_session_params($payload, resume => 1);
     apply_empty_mode_defaults($payload) if $self->{mode} eq 'empty';
 
-    my $response;
-    my $ok = eval { $response = $self->{_client}->request('session.resume', $payload); 1 };
+    my $session = $self->_open_session('session.resume', $session_id, $payload, $config,
+        $host_policy, $registration_id);
+
+    $self->_attach_github_token_provider($session, $registration_id);
+    return $session;
+}
+
+# Internal: send session.create / session.resume for a session that is registered
+# (with all of its handlers) before the request is sent, then finish the setup.
+# On failure the session is unregistered (restoring a session it replaced) and the
+# error is rethrown.
+sub _open_session {
+    my ($self, $method, $session_id, $payload, $config, $host_policy, $registration_id) = @_;
+
+    my $session = GitHub::Copilot::Session->new(
+        session_id => $session_id,
+        client     => $self->{_client},
+    );
+    $self->_register_session_handlers($session, $config, $host_policy);
+
+    my $previous = $self->{_sessions}{$session_id};
+    $self->{_sessions}{$session_id} = $session;
+
+    my $ok = eval {
+        my $response = $self->{_client}->request($method, $payload);
+        my $returned_id = ref($response) eq 'HASH' ? $response->{sessionId} : undef;
+        croak "$method response did not include a sessionId" unless defined $returned_id && length $returned_id;
+        if ($returned_id ne $session_id) {
+            # The runtime chose another id: route the session under that id.
+            $self->_unroute_session($session, $session_id, $previous);
+            $previous = $self->{_sessions}{$returned_id};
+            $session->{session_id} = $returned_id;
+            $self->{_sessions}{$returned_id} = $session;
+            $session_id = $returned_id;
+        }
+        $session->{workspace_path} = $response->{workspacePath};
+
+        $self->_configure_host_policy_pre_check($session, $host_policy) if $host_policy;
+        if (defined $config->on_mcp_auth_request) {
+            # MCP OAuth requests reach clients that registered interest in them.
+            $self->{_client}->request('session.eventLog.registerInterest',
+                { sessionId => $session_id, eventType => 'mcp.oauth_required' });
+        }
+        1;
+    };
     if (!$ok) {
         my $err = $@;
         delete $self->{_github_token_providers}{$registration_id} if defined $registration_id;
+        $self->_unroute_session($session, $session_id, $previous);
+        $session->_mark_disconnected();
         die $err;
     }
+    return $session;
+}
 
-    my $resumed_id     = $response->{sessionId};
-    my $workspace_path = $response->{workspacePath};
+# Internal: remove $session from the registry, restoring the session it replaced.
+sub _unroute_session {
+    my ($self, $session, $session_id, $previous) = @_;
+    return unless ($self->{_sessions}{$session_id} // 0) == $session;
+    if ($previous) {
+        $self->{_sessions}{$session_id} = $previous;
+    } else {
+        delete $self->{_sessions}{$session_id};
+    }
+    return;
+}
 
-    my $session = GitHub::Copilot::Session->new(
-        session_id     => $resumed_id,
-        client         => $self->{_client},
-        workspace_path => $workspace_path,
-    );
+# Internal: register every per-session handler of $config on $session.
+sub _register_session_handlers {
+    my ($self, $session, $config, $host_policy) = @_;
 
-    if ($config->tools && @{ $config->tools }) {
-        $session->register_tools($config->tools);
-    }
-    if ($config->on_permission_request) {
-        $session->register_permission_handler($config->on_permission_request);
-    }
-    if ($config->on_user_input_request) {
-        $session->register_user_input_handler($config->on_user_input_request);
-    }
-    if ($config->hooks) {
-        $session->register_hooks($config->hooks);
-    }
-
-    # Register exit plan mode handler
-    if ($config->on_exit_plan_mode) {
-        $session->register_exit_plan_mode_handler($config->on_exit_plan_mode);
-    }
+    $session->register_tools($config->tools) if $config->tools && @{ $config->tools };
+    $session->register_permission_handler($config->on_permission_request)
+        if $config->on_permission_request;
+    $session->register_user_input_handler($config->on_user_input_request)
+        if $config->on_user_input_request;
+    $session->register_hooks($config->hooks) if $config->hooks;
+    $session->register_exit_plan_mode_handler($config->on_exit_plan_mode)
+        if $config->on_exit_plan_mode;
+    $session->register_elicitation_handler($config->on_elicitation_request)
+        if $config->on_elicitation_request;
+    $session->register_commands($config->commands) if $config->commands;
+    $session->register_mcp_auth_handler($config->on_mcp_auth_request)
+        if ref($config->on_mcp_auth_request) eq 'CODE';
+    $session->register_host_policy_pre_check($host_policy) if $host_policy;
 
     # Register shell authentication handler and memory store callback
     $self->_register_session_v3_handlers($session, $config);
 
-    # Register trace context provider
-    if ($self->{on_get_trace_context}) {
-        $session->register_trace_context_provider($self->{on_get_trace_context});
+    $session->register_trace_context_provider($self->{on_get_trace_context})
+        if $self->{on_get_trace_context};
+    return;
+}
+
+# Internal: declare the host policy pre-check when the runtime supports it.
+sub _configure_host_policy_pre_check {
+    my ($self, $session, $host_policy) = @_;
+    my $capabilities = $session->get_permission_capabilities();
+    my $supported = ref($capabilities) eq 'HASH' ? $capabilities->{hostPolicyPreCheck} : undef;
+    return unless JSON::PP::is_bool($supported) && $supported;
+    $session->configure_permissions({
+        hostPolicyPreCheck => { enabled => JSON::PP::true, policyRevision => $host_policy->{policy_revision} },
+    });
+    return;
+}
+
+# Internal: validate and normalize SessionConfig->host_policy_pre_check into
+# { on_request => CODE, policy_revision => N }, or undef when unset.
+sub _host_policy_pre_check_options {
+    my ($config) = @_;
+    my $option = $config->can('host_policy_pre_check') ? $config->host_policy_pre_check : undef;
+    return undef unless defined $option;
+
+    my ($on_request, $revision);
+    if (blessed($option) && $option->can('on_request')) {
+        ($on_request, $revision) = ($option->on_request, $option->policy_revision);
+    } elsif (ref($option) eq 'HASH') {
+        $on_request = $option->{on_request}      // $option->{onRequest};
+        $revision   = $option->{policy_revision} // $option->{policyRevision};
+    } else {
+        croak "host_policy_pre_check must be a HostPolicyPreCheckOptions object or a hashref";
     }
+    croak "host_policy_pre_check on_request must be a code reference" unless ref($on_request) eq 'CODE';
+    croak "host_policy_pre_check policy_revision must be an integer from 0 through 2**53 - 1"
+        unless defined $revision && !ref $revision && $revision =~ /\A\d{1,16}\z/
+            && $revision <= 9007199254740991;
+    return { on_request => $on_request, policy_revision => 0 + $revision };
+}
 
-    $self->_attach_github_token_provider($session, $registration_id);
-
-    $self->{_sessions}{$resumed_id} = $session;
-    return $session;
+# Random RFC 4122 version 4 UUID for client-chosen session ids.
+sub _generate_session_id {
+    my $bytes = '';
+    if (open my $fh, '<:raw', '/dev/urandom') {
+        read($fh, $bytes, 16);
+        close $fh;
+    }
+    $bytes .= chr(int(rand(256))) while length($bytes) < 16;
+    my @b = unpack('C16', $bytes);
+    $b[6] = ($b[6] & 0x0f) | 0x40;
+    $b[8] = ($b[8] & 0x3f) | 0x80;
+    return sprintf('%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x', @b);
 }
 
 sub delete_session {
@@ -554,6 +609,29 @@ sub clear_managed_settings_cache {
     my ($self) = @_;
     $self->_ensure_connected();
     return $self->{_client}->request('managedSettings.clearCache', {});
+}
+
+# List the runtime's built-in slash commands without a session (commands.list,
+# experimental). Options: include_unavailable (also list commands that need session
+# state, authentication or a synced session, with their argument grammar) and
+# forge_agent_enabled. Returns the result hashref: { commands => [ { name,
+# description, kind, allowDuringAgentExecution, aliases, input, ... } ] }.
+sub list_commands {
+    my ($self, %opts) = @_;
+    $self->_ensure_connected();
+
+    my %params;
+    $params{includeUnavailable} = $opts{include_unavailable} ? \1 : \0 if defined $opts{include_unavailable};
+    $params{forgeAgentEnabled}  = $opts{forge_agent_enabled} ? \1 : \0 if defined $opts{forge_agent_enabled};
+    return $self->{_client}->request('commands.list', \%params);
+}
+
+# Return the runtime-owned instructions for an agent that consolidates a session
+# context board (contextBoard.getConsolidationPrompt, experimental): { prompt => '...' }.
+sub get_context_board_consolidation_prompt {
+    my ($self) = @_;
+    $self->_ensure_connected();
+    return $self->{_client}->request('contextBoard.getConsolidationPrompt', {});
 }
 
 # --------------------------------------------------------------------------
@@ -693,12 +771,17 @@ sub _start_cli_server {
     my $stderr_fh = gensym();
     local %ENV = %env;
 
-    my $pid = open3(
-        my $stdin_fh,
-        my $stdout_fh,
-        $stderr_fh,
-        @cmd,
-    );
+    # Start the CLI in the requested working directory (the cwd option).
+    my $original_cwd;
+    if (defined $self->{cwd}) {
+        $original_cwd = Cwd::getcwd();
+        chdir $self->{cwd} or croak "Cannot use '$self->{cwd}' as the CLI working directory: $!";
+    }
+    my ($stdin_fh, $stdout_fh);
+    my $pid = eval { open3($stdin_fh, $stdout_fh, $stderr_fh, @cmd) };
+    my $spawn_error = $@;
+    chdir $original_cwd if defined $original_cwd;
+    die $spawn_error unless $pid;
 
     $self->{_process_pid} = $pid;
     $self->{_stdin_fh}    = $stdin_fh;
@@ -747,17 +830,8 @@ sub _setup_handlers {
         }
     });
 
-    # Handle tool.call requests from server
-    $self->{_client}->set_request_handler('tool.call', sub {
-        my ($params) = @_;
-        return $self->_handle_tool_call($params);
-    });
-
-    # Handle permission.request from server
-    $self->{_client}->set_request_handler('permission.request', sub {
-        my ($params) = @_;
-        return $self->_handle_permission_request($params);
-    });
+    # Protocol 4 delivers custom tool calls, permission prompts, elicitations and
+    # commands as session events (see GitHub::Copilot::Session), not as requests.
 
     # Handle userInput.request from server
     $self->{_client}->set_request_handler('userInput.request', sub {
@@ -805,6 +879,16 @@ sub _setup_handlers {
         return $GitHub::Copilot::JsonRpcClient::NULL_RESULT;
     });
 
+    # Host policy pre-check (sessions with host_policy_pre_check, experimental)
+    $self->{_client}->set_request_handler('hostPolicy.preCheck', sub {
+        my ($params) = @_;
+        my $session = ref($params) eq 'HASH' ? $self->{_sessions}{ $params->{sessionId} // '' } : undef;
+        die GitHub::Copilot::JsonRpcClient::HandlerError->new(
+            code => -32600, message => 'Host policy pre-check owner is unavailable',
+        ) unless $session;
+        return $session->_handle_host_policy_pre_check($params);
+    });
+
     # Host network callbacks (client network option)
     $self->_setup_network_handlers();
 
@@ -837,123 +921,6 @@ sub _setup_handlers {
 # --------------------------------------------------------------------------
 # Internal: request handlers
 # --------------------------------------------------------------------------
-
-sub _handle_tool_call {
-    my ($self, $params) = @_;
-
-    my $session_id  = $params->{sessionId};
-    my $tool_call_id = $params->{toolCallId};
-    my $tool_name   = $params->{toolName};
-    my $arguments   = $params->{arguments};
-
-    croak "Invalid tool call payload" unless $session_id && $tool_call_id && $tool_name;
-
-    my $session = $self->{_sessions}{$session_id};
-    croak "Unknown session $session_id" unless $session;
-
-    my $handler = $session->get_tool_handler($tool_name);
-    if (!$handler) {
-        return {
-            result => {
-                textResultForLlm => "Tool '$tool_name' is not supported by this client instance.",
-                resultType       => 'failure',
-                error            => "tool '$tool_name' not supported",
-                toolTelemetry    => {},
-            },
-        };
-    }
-
-    my $invocation = GitHub::Copilot::Types::ToolInvocation->new(
-        sessionId  => $session_id,
-        toolCallId => $tool_call_id,
-        toolName   => $tool_name,
-        arguments  => $arguments,
-    );
-
-    my $result;
-    eval {
-        $result = $handler->($arguments, $invocation);
-    };
-    if ($@) {
-        return {
-            result => {
-                textResultForLlm => 'Invoking this tool produced an error. Detailed information is not available.',
-                resultType       => 'failure',
-                error            => "$@",
-                toolTelemetry    => {},
-            },
-        };
-    }
-
-    return { result => $self->_normalize_tool_result($result) };
-}
-
-sub _normalize_tool_result {
-    my ($self, $result) = @_;
-
-    # undef
-    if (!defined $result) {
-        return {
-            textResultForLlm => 'Tool returned no result',
-            resultType       => 'failure',
-            error            => 'tool returned no result',
-            toolTelemetry    => {},
-        };
-    }
-
-    # Already a ToolResultObject (Moo object)
-    if (blessed($result) && $result->can('textResultForLlm')) {
-        return $result->TO_JSON();
-    }
-
-    # Already a hashref with resultType + textResultForLlm
-    if (ref($result) eq 'HASH' && exists $result->{textResultForLlm} && exists $result->{resultType}) {
-        return $result;
-    }
-
-    # String result
-    if (!ref($result)) {
-        return {
-            textResultForLlm => "$result",
-            resultType       => 'success',
-            toolTelemetry    => {},
-        };
-    }
-
-    # Anything else: JSON-encode it
-    my $text = eval { $json->encode($result) } // "$result";
-    return {
-        textResultForLlm => $text,
-        resultType       => 'success',
-        toolTelemetry    => {},
-    };
-}
-
-sub _handle_permission_request {
-    my ($self, $params) = @_;
-
-    my $session_id = $params->{sessionId};
-    my $perm_req   = $params->{permissionRequest};
-
-    croak "Invalid permission request payload" unless $session_id && $perm_req;
-
-    my $session = $self->{_sessions}{$session_id};
-    croak "Unknown session $session_id" unless $session;
-
-    my $result;
-    eval {
-        $result = $session->_handle_permission_request($perm_req);
-    };
-    if ($@) {
-        return {
-            result => {
-                kind => 'denied-no-approval-rule-and-could-not-request-from-user',
-            },
-        };
-    }
-
-    return { result => $result };
-}
 
 sub _handle_user_input_request {
     my ($self, $params) = @_;
@@ -1562,6 +1529,21 @@ List available models. Returns arrayref of ModelInfo objects. Results are cached
 
 Clear the runtime's cached managed (enterprise policy) settings
 (C<managedSettings.clearCache>).
+
+=head2 list_commands(%opts)
+
+List the runtime's built-in slash commands without a session (C<commands.list>,
+experimental). Options: C<include_unavailable> (also return commands that need
+session state, authentication or a synced session, with their argument grammar)
+and C<forge_agent_enabled>. Returns a hashref whose C<commands> is an arrayref of
+command hashrefs (C<name>, C<description>, C<kind>, C<allowDuringAgentExecution>,
+optional C<aliases>, C<input> and presentation flags).
+
+=head2 get_context_board_consolidation_prompt()
+
+Return C<{ prompt =E<gt> ... }>, the runtime-owned instructions for an agent that
+consolidates a session context board (C<contextBoard.getConsolidationPrompt>,
+experimental).
 
 =head2 mcp_secrets_save($secret_id, $value, %opts)
 

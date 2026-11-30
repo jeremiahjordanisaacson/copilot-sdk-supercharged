@@ -30,18 +30,42 @@ use Types::Standard qw(Str HashRef Any Maybe);
 
 has type => (is => 'ro', required => 1);
 has data => (is => 'ro', default => sub { {} });
+# Envelope fields; undef when the runtime did not send them.
+has id          => (is => 'ro', default => sub { undef });
+# When this copy of the event was recorded (ISO 8601)
+has timestamp   => (is => 'ro', default => sub { undef });
+# When the event originally happened (ISO 8601). Set on copies recorded later, such
+# as a sub-agent's event forwarded to its parent; undef otherwise.
+has occurred_at => (is => 'ro', default => sub { undef });
+has parent_id   => (is => 'ro', default => sub { undef });
+# Sub-agent that produced the event; undef for the main agent
+has agent_id    => (is => 'ro', default => sub { undef });
+has ephemeral   => (is => 'ro', default => sub { undef });
 
 sub from_hashref {
     my ($class, $hr) = @_;
     return $class->new(
-        type => $hr->{type} // 'unknown',
-        data => $hr->{data} // {},
+        type        => $hr->{type} // 'unknown',
+        data        => $hr->{data} // {},
+        id          => $hr->{id},
+        timestamp   => $hr->{timestamp},
+        occurred_at => $hr->{occurredAt},
+        parent_id   => $hr->{parentId},
+        agent_id    => $hr->{agentId},
+        ephemeral   => $hr->{ephemeral},
     );
 }
 
 sub TO_JSON {
     my ($self) = @_;
-    return { type => $self->type, data => $self->data };
+    my %h = (type => $self->type, data => $self->data);
+    $h{id}         = $self->id          if defined $self->id;
+    $h{timestamp}  = $self->timestamp   if defined $self->timestamp;
+    $h{occurredAt} = $self->occurred_at if defined $self->occurred_at;
+    $h{parentId}   = $self->parent_id   if defined $self->parent_id;
+    $h{agentId}    = $self->agent_id    if defined $self->agent_id;
+    $h{ephemeral}  = $self->ephemeral   if defined $self->ephemeral;
+    return \%h;
 }
 
 # ============================================================================
@@ -297,6 +321,9 @@ sub to_wire {
     my %h = (
         name        => $self->name,
         description => $self->description,
+        # The runtime routes calls of tools with a handler to this client
+        # (external_tool.requested); declaration-only tools are left pending.
+        hasHandler  => (defined $self->handler ? \1 : \0),
     );
     $h{parameters} = $self->parameters if defined $self->parameters;
     $h{idempotent} = $self->idempotent ? \1 : \0 if defined $self->idempotent;
@@ -313,15 +340,37 @@ has sessionId  => (is => 'ro', required => 1);
 has toolCallId => (is => 'ro', required => 1);
 has toolName   => (is => 'ro', required => 1);
 has arguments  => (is => 'ro', default => sub { undef });
+# The runtime's pending external tool request id for this call
+has requestId   => (is => 'ro', default => sub { undef });
+# W3C trace context of the tool call, when the runtime sends it
+has traceparent => (is => 'ro', default => sub { undef });
+has tracestate  => (is => 'ro', default => sub { undef });
+# Internal: sends session.tools.reportProgress while the handler runs
+has _progress_reporter => (is => 'rw', default => sub { undef });
 
 sub from_hashref {
     my ($class, $hr) = @_;
     return $class->new(
-        sessionId  => $hr->{sessionId}  // '',
-        toolCallId => $hr->{toolCallId} // '',
-        toolName   => $hr->{toolName}   // '',
-        arguments  => $hr->{arguments},
+        sessionId   => $hr->{sessionId}  // '',
+        toolCallId  => $hr->{toolCallId} // '',
+        toolName    => $hr->{toolName}   // '',
+        arguments   => $hr->{arguments},
+        requestId   => $hr->{requestId},
+        traceparent => $hr->{traceparent},
+        tracestate  => $hr->{tracestate},
     );
+}
+
+# Report progress for this tool call (experimental). The runtime shows the message
+# as a tool.execution_progress session event. Best-effort: failures (including
+# runtimes without session.tools.reportProgress) are ignored, and calls made after
+# the handler returned or the session was destroyed do nothing.
+sub report_progress {
+    my ($self, $message) = @_;
+    my $reporter = $self->_progress_reporter;
+    return unless $reporter && defined $message;
+    eval { $reporter->("$message"); 1 };
+    return;
 }
 
 # ============================================================================
@@ -505,6 +554,8 @@ has command => (is => 'ro', required => 1);
 has args    => (is => 'ro', default => sub { [] });
 has env     => (is => 'ro', default => sub { undef });
 has cwd     => (is => 'ro', default => sub { undef });
+# Tool search deferral: 'auto' or 'never' (see ToolDefer); undef uses the runtime default
+has defer_tools => (is => 'ro', default => sub { undef });
 
 sub TO_JSON {
     my ($self) = @_;
@@ -517,6 +568,7 @@ sub TO_JSON {
     $h{timeout} = $self->timeout if defined $self->timeout;
     $h{env}     = $self->env     if defined $self->env;
     $h{cwd}     = $self->cwd     if defined $self->cwd;
+    $h{deferTools} = $self->defer_tools if defined $self->defer_tools;
     return \%h;
 }
 
@@ -531,6 +583,8 @@ has type    => (is => 'ro', required => 1);
 has timeout => (is => 'ro', default => sub { undef });
 has url     => (is => 'ro', required => 1);
 has headers => (is => 'ro', default => sub { undef });
+# Tool search deferral: 'auto' or 'never' (see ToolDefer); undef uses the runtime default
+has defer_tools => (is => 'ro', default => sub { undef });
 
 sub TO_JSON {
     my ($self) = @_;
@@ -541,6 +595,7 @@ sub TO_JSON {
     );
     $h{timeout} = $self->timeout if defined $self->timeout;
     $h{headers} = $self->headers if defined $self->headers;
+    $h{deferTools} = $self->defer_tools if defined $self->defer_tools;
     return \%h;
 }
 
@@ -575,13 +630,70 @@ has requested_schema   => (is => 'ro', default => sub { undef });
 has mode               => (is => 'ro', default => sub { undef });
 has elicitation_source => (is => 'ro', default => sub { undef });
 has url                => (is => 'ro', default => sub { undef });
+# Pending elicitation request id, and the request's opaque _meta hashref when sent
+has request_id         => (is => 'ro', default => sub { undef });
+has meta               => (is => 'ro', default => sub { undef });
 
 # Result returned from an elicitation handler.
 package GitHub::Copilot::Types::ElicitationResult;
 use Moo;
 
+# 'accept', 'decline' or 'cancel'
 has action  => (is => 'ro', required => 1);
 has content => (is => 'ro', default => sub { undef });
+# Opaque _meta hashref sent back with the answer
+has meta    => (is => 'ro', default => sub { undef });
+
+sub TO_JSON {
+    my ($self) = @_;
+    my %h = (action => $self->action);
+    $h{content} = $self->content if defined $self->content;
+    $h{_meta}   = $self->meta    if defined $self->meta;
+    return \%h;
+}
+
+# ============================================================================
+# Host policy pre-check (experimental)
+# ============================================================================
+
+# HostPolicyPreCheckOptions - SessionConfig->host_policy_pre_check. on_request is
+# a code ref receiving (HostPolicyPreCheckRequest, { session_id }) and returning
+# 'approve' or 'defer', or a hashref { decision, policyRevision } (policyRevision
+# defaults to policy_revision). It must decide without prompting or side effects.
+package GitHub::Copilot::Types::HostPolicyPreCheckOptions;
+use Moo;
+
+# Host policy revision, an integer from 0 through 2**53 - 1
+has policy_revision => (is => 'ro', required => 1);
+has on_request      => (is => 'ro', required => 1);
+
+# HostPolicyPreCheckRequest - one non-prompting host-policy decision the runtime
+# requests before it invokes the Assisted Permissions judge.
+package GitHub::Copilot::Types::HostPolicyPreCheckRequest;
+use Moo;
+
+has session_id         => (is => 'ro', default => sub { undef });
+has request_id         => (is => 'ro', default => sub { undef });
+# Same shape as permission.requested data.permissionRequest (hashref)
+has permission_request => (is => 'ro', default => sub { undef });
+# Same shape as permission.requested data.promptRequest (hashref)
+has prompt_request     => (is => 'ro', default => sub { undef });
+has agent_mode         => (is => 'ro', default => sub { undef });
+# Live host policy revision whose decision the runtime will accept
+has policy_revision    => (is => 'ro', default => sub { undef });
+
+sub from_hashref {
+    my ($class, $h) = @_;
+    $h //= {};
+    return $class->new(
+        session_id         => $h->{sessionId},
+        request_id         => $h->{requestId},
+        permission_request => $h->{permissionRequest},
+        prompt_request     => $h->{promptRequest},
+        agent_mode         => $h->{agentMode},
+        policy_revision    => $h->{policyRevision},
+    );
+}
 
 # ============================================================================
 # SessionConfig - configuration for creating a session
@@ -737,6 +849,17 @@ has on_shell_authentication_request => (is => 'ro', default => sub { undef });
 has store_memory            => (is => 'ro', default => sub { undef });
 # Permission mode: 'manual', 'assisted' or 'allow-all' (see PermissionMode)
 has permission_mode         => (is => 'ro', default => sub { undef });
+# --- v3.2.0 options ---
+# Extension discovery sources: hashref with optional booleans user, project and
+# plugins (for example { plugins => 0 } excludes plugin extension processes)
+has extension_sources       => (is => 'ro', default => sub { undef });
+# Standalone extension.mjs / extension.cjs / extension.js modules trusted by the
+# host (arrayref of paths). Sent whenever supplied, including []; on resume an
+# empty arrayref removes previously supplied entries.
+has extension_paths         => (is => 'ro', default => sub { undef });
+# Host policy pre-check (experimental): a HostPolicyPreCheckOptions object or a
+# hashref { policy_revision, on_request }. Never sent in the session payload.
+has host_policy_pre_check   => (is => 'ro', default => sub { undef });
 
 # Serialize to session.create params; pass (resume => 1) for session.resume, which
 # omits create-only fields (name, trustWorkingDirectory, refreshCustomInstructions)
@@ -901,6 +1024,35 @@ sub to_wire {
     $payload{requestShellAuthentication} = \1 if defined $self->on_shell_authentication_request;
     $payload{hasMemoryStore}             = \1 if defined $self->store_memory;
     $payload{permissionMode} = $self->permission_mode if defined $self->permission_mode;
+
+    # Slash commands the session answers through command.execute events.
+    if (defined $self->commands) {
+        $payload{commands} = [
+            map {
+                my $command = $_;
+                my ($name, $description) = Scalar::Util::blessed($command)
+                    ? ($command->name, $command->description)
+                    : ($command->{name}, $command->{description});
+                { name => $name, description => $description // '' };
+            } @{ $self->commands }
+        ];
+    }
+
+    # --- v3.2.0 options (root-level keys) ---
+    if (defined $self->extension_sources) {
+        my $sources = $self->extension_sources;
+        $sources = $sources->TO_JSON if Scalar::Util::blessed($sources) && $sources->can('TO_JSON');
+        my %wire;
+        for my $key (qw(user project plugins)) {
+            $wire{$key} = $sources->{$key} ? \1 : \0
+                if ref($sources) eq 'HASH' && defined $sources->{$key};
+        }
+        $payload{extensionSources} = \%wire;
+    }
+    if (defined $self->extension_paths) {
+        my $paths = $self->extension_paths;
+        $payload{extensionPaths} = ref($paths) eq 'ARRAY' ? [ @$paths ] : [ $paths ];
+    }
 
     return \%payload;
 }
@@ -1781,6 +1933,28 @@ package GitHub::Copilot::Types::PermissionModeRefusalReason;
 
 use constant {
     MANAGED_POLICY => 'managed_policy',
+};
+
+# PermissionDecisionKind - protocol 4 permission handler result kinds. The legacy
+# 'approved' and 'denied-*' kinds stay accepted and are sent as APPROVE_ONCE and
+# REJECT. NO_RESULT leaves the request unanswered.
+package GitHub::Copilot::Types::PermissionDecisionKind;
+
+use constant {
+    APPROVE_ONCE         => 'approve-once',
+    APPROVE_FOR_SESSION  => 'approve-for-session',
+    APPROVE_FOR_LOCATION => 'approve-for-location',
+    REJECT               => 'reject',
+    USER_NOT_AVAILABLE   => 'user-not-available',
+    NO_RESULT            => 'no-result',
+};
+
+# HostPolicyPreCheckDecision - host policy pre-check decisions (experimental).
+package GitHub::Copilot::Types::HostPolicyPreCheckDecision;
+
+use constant {
+    APPROVE => 'approve',
+    DEFER   => 'defer',
 };
 
 # PermissionModeSetResult - result of Session->set_permission_mode. reason explains

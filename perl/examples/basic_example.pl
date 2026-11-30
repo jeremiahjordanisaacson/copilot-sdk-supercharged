@@ -91,7 +91,7 @@ my $session = $client->create_session(
         on_permission_request => sub {
             my ($request, $context) = @_;
             print "[Permission] Approving: $request->{kind}\n";
-            return { kind => 'approved' };
+            return { kind => 'approve-once' };
         },
     ),
 );
