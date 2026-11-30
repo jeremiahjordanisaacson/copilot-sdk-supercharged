@@ -57,7 +57,10 @@
 
   The handler function receives `(args invocation)` where:
     - `args`       is the parsed arguments map from the LLM
-    - `invocation` is a map with :session-id :tool-call-id :tool-name :arguments
+    - `invocation` is a map with :session-id :tool-call-id :tool-name
+                   :arguments :request-id and :report-progress, a
+                   (fn [message]) that reports progress for the running call
+                   (experimental, best-effort)
 
   The handler may return:
     - A string (wrapped as success)

@@ -153,41 +153,36 @@ Recipes for v2.0 SDK features in Clojure: per-session auth, SessionFs, commands,
 
 **Scenario:** Register commands and handle UI elicitation requests from the model.
 
+Each command `:handler` runs for the runtime's `command.execute` events of its name (a handler that throws reports the error; an unknown command is answered `Unknown command: <name>`). The `:on-elicitation-request` handler receives the elicitation context and returns `accept`, `decline`, or `cancel`; a handler that throws answers `cancel`.
+
 ```clojure
 (ns myapp.commands
-  (:require [copilot.sdk :as copilot]))
+  (:require [copilot.client :as client]
+            [copilot.session :as session]
+            [copilot.types :as types]))
 
-(defn elicitation-handler [request]
-  (println "Model asks:" (:message request))
-  (doseq [[idx option] (map-indexed vector (:options request []))]
-    (println (str "  " (inc idx) ") " option)))
-  (print "Your choice: ")
+(defn elicitation-handler [context]
+  (println "Model asks:" (:message context))
+  (print "Your answer: ")
   (flush)
-  (let [answer (read-line)]
-    {:response answer}))
+  (types/elicitation-result "accept" {:answer (read-line)}))
 
 (defn run []
-  (let [client (copilot/create-client {})]
-    (copilot/start! client)
-
+  (let [c (client/create-client)]
+    (client/start! c)
     (try
-      (let [commands [{:name "deploy"
-                       :description "Deploy the application to a target environment"
-                       :parameters [{:name "environment" :type "string" :required true}
-                                    {:name "version" :type "string" :required false}]}
-                      {:name "rollback"
-                       :description "Roll back the most recent deployment"
-                       :parameters [{:name "environment" :type "string" :required true}]}]
-            session (copilot/create-session client
-                      {:system-prompt "You are a deployment assistant."
-                       :commands commands
-                       :elicitation-handler elicitation-handler})
-            response (copilot/send-and-wait session
-                       {:message "/deploy"})]
-        (println "Response:" (:message response)))
-
+      (let [sess (client/create-session! c
+                   :commands [(types/command-definition
+                                "deploy" "Deploy the application to a target environment"
+                                (fn [{:keys [args]}] (println "Deploying to" args)))
+                              (types/command-definition
+                                "rollback" "Roll back the most recent deployment"
+                                (fn [_] (println "Rolling back")))]
+                   :on-elicitation-request elicitation-handler)
+            response (session/send-and-wait! sess {:prompt "/deploy production"})]
+        (println "Response:" (get-in response [:data :content])))
       (finally
-        (copilot/stop! client)))))
+        (client/stop! c)))))
 ```
 
 ## System Prompt Customization

@@ -98,6 +98,19 @@
   (a handler returning nil replies with an empty object)."
   ::null)
 
+(defn rpc-error
+  "Build an exception that a request handler can throw to answer with the
+  JSON-RPC error `code` and `message` (other exceptions answer -32603)."
+  [code message]
+  (ex-info message {::error-code code}))
+
+(defn- error-reply
+  "The JSON-RPC error object answering a request whose handler threw `e`."
+  [^Throwable e]
+  {:code    (or (::error-code (ex-data e)) -32603)
+   :message (or (not-empty (.getMessage e)) (.getName (class e)))
+   :data    nil})
+
 (defprotocol IJsonRpcClient
   "Protocol for a JSON-RPC 2.0 client."
   (start! [this] "Start the background reader loop.")
@@ -251,13 +264,11 @@
                                           (= result null-result) nil
                                           (nil? result)          {}
                                           :else                  result)}))
-            (catch Exception e
+            (catch Throwable e
               (write-message! out-stream write-lock
                               {:jsonrpc "2.0"
                                :id      (:id msg)
-                               :error   {:code    -32603
-                                          :message (.getMessage e)
-                                          :data    nil}}))))
+                               :error   (error-reply e)}))))
         ;; No handler registered
         (write-message! out-stream write-lock
                         {:jsonrpc "2.0"

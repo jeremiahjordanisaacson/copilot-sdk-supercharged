@@ -72,6 +72,126 @@ try {
 }
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Custom tools, permission prompts, elicitation, slash commands, and MCP OAuth use the protocol 4
+flow: the runtime broadcasts `external_tool.requested`, `permission.requested`,
+`elicitation.requested`, `command.execute`, and `mcp.oauth_required` session events, and the SDK
+runs your closure on a callback thread and answers with `session.tools.handlePendingToolCall`,
+`session.permissions.handlePendingPermissionRequest`, `session.ui.handlePendingElicitation`,
+`session.commands.handlePendingCommand`, or `session.mcp.oauth.handlePendingRequest`. A request
+for a tool this client did not register is left to the connection that owns it.
+
+### Tool progress (experimental)
+
+`ToolInvocation` (the second tool handler argument) carries the pending `requestId` and
+`reportProgress(message)`. The runtime turns each report into a `tool.execution_progress` session
+event with the call's `toolCallId` and the message as `progressMessage` (read it with
+`ToolExecutionProgressData.fromEvent(event)`). Reporting is best-effort: failures, including the
+method-not-found answer of runtimes without `session.tools.reportProgress` (such as CLI 1.0.113),
+are ignored and never fail the tool call, and calls made after the handler returned or the session
+disconnected do nothing.
+
+```groovy
+def encrypt = DefineTool.create('encrypt_string')
+    .description('Encrypts a string')
+    .parameters([type: 'object', properties: [input: [type: 'string']], required: ['input']])
+    .handler { args, ToolInvocation invocation ->
+        invocation.reportProgress('encrypting')
+        (args.input as String).toUpperCase()
+    }
+    .build()
+
+session.on(ToolExecutionProgressData.EVENT_TYPE) { SessionEvent event ->
+    println "progress: ${ToolExecutionProgressData.fromEvent(event).progressMessage}"
+}
+```
+
+`session.reportToolProgress(requestId, message)` is the raw `session.tools.reportProgress` wrapper;
+unlike `ToolInvocation.reportProgress` it throws on errors.
+
+### MCP tool deferral
+
+`MCPServerConfig.deferTools` (wire `deferTools`, sent only when set; see `McpDeferTools`) works for
+local/stdio and remote http/sse servers. `'never'` keeps the server's tools in the model's initial
+tool list even when tool search is enabled, `'auto'` lets the runtime defer them behind tool
+search, and null uses the runtime default. Map server configs can carry `deferTools` too.
+
+```groovy
+client.createSession(mcpServers: [
+    github: new MCPServerConfig(type: 'http', url: 'https://api.githubcopilot.com/mcp/', tools: ['*'],
+                                deferTools: McpDeferTools.NEVER)
+])
+```
+
+### Extension sources and host extension paths
+
+`extensionSources` selects the extension discovery sources (`ExtensionSources` or a map with
+`user`, `project`, and `plugins`; only the flags you set are sent, and `plugins: false` excludes
+plugin extension processes). `extensionPaths` supplies standalone `extension.mjs` /
+`extension.cjs` / `extension.js` modules trusted by the host; it is sent whenever you pass it,
+including an empty list (on resume an empty list removes previously supplied entries). Both are
+root-level session options. Neither enables extensions nor grants trust, relative paths resolve
+against the session working directory, warm resumes cannot change source overrides, and both
+require a supporting runtime.
+
+```groovy
+client.createSession(
+    extensionSources: new ExtensionSources(user: true, plugins: false),
+    extensionPaths: ['./tools/extension.mjs'])
+```
+
+### Host policy pre-check (experimental)
+
+`hostPolicyPreCheck` (`HostPolicyPreCheckOptions`, or a map with `policyRevision` and `onRequest`)
+registers a closure for the runtime's `hostPolicy.preCheck` requests. It is never sent in the
+session payload: after create/resume the SDK calls `session.permissions.getCapabilities` and, only
+when it reports `hostPolicyPreCheck: true`, `session.permissions.configure` with
+`[hostPolicyPreCheck: [enabled: true, policyRevision: n]]`. The closure receives a
+`HostPolicyPreCheckRequest` and must decide without prompting or side effects:
+`HostPolicyPreCheckDecision.APPROVE` lets the request proceed and `DEFER` hands it to the normal
+Assisted Permissions flow. A request for a session without a pre-check is answered with JSON-RPC
+error -32600 (`Host policy pre-check owner is unavailable`), and a call still running when the
+session disconnects is interrupted and answered with an error. Re-supply the option on resume;
+unsupported and remote runtimes ignore it.
+
+```groovy
+client.createSession(hostPolicyPreCheck: new HostPolicyPreCheckOptions(policyRevision: 3,
+    onRequest: { HostPolicyPreCheckRequest request ->
+        def kind = (request.permissionRequest as Map)?.kind
+        new HostPolicyPreCheckResult(kind == 'read' ? HostPolicyPreCheckDecision.APPROVE : HostPolicyPreCheckDecision.DEFER,
+                                     request.policyRevision)
+    }))
+```
+
+`session.getPermissionCapabilities()` (`PermissionsCapabilities`) and
+`session.configurePermissions(params)` (`PermissionsConfigureParams` or a map) are the raw
+`session.permissions.getCapabilities` and `session.permissions.configure` wrappers.
+
+### Runtime command catalog (experimental)
+
+`client.listCommands(...)` calls the server-scoped `commands.list` (not the session's
+`session.commands.list`). `includeUnavailable: true` also lists commands that are unavailable
+before session creation; `forgeAgentEnabled` is passed through. Each option is sent only when set.
+
+```groovy
+def catalog = client.listCommands(includeUnavailable: true)
+catalog.commands.each { println "/${it.name} (${it.kind}): ${it.description}" }
+```
+
+### Context board consolidation prompt (experimental)
+
+```groovy
+String prompt = client.getContextBoardConsolidationPrompt()   // contextBoard.getConsolidationPrompt
+```
+
+### Event `occurredAt`
+
+`SessionEvent` now exposes the full envelope (`id`, `timestamp`, `parentId`, `agentId`,
+`ephemeral`) plus `occurredAt`. On copies of events recorded later, such as a sub-agent's event
+forwarded to its parent, `timestamp` is when the copy was recorded and `occurredAt` is when the
+event originally happened; it is null on other events.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new `CopilotClient` methods below call
@@ -336,11 +456,40 @@ def session = client.createSession(
 
 ## Permission Handling
 
+The closure runs for each `permission.requested` event. Registering it sends
+`permissions.request: true`; without it the runtime denies custom tools. Return a protocol 4
+decision (`PermissionResultKind`): `approve-once`, `approve-for-session`, `approve-for-location`,
+`reject` (optional `feedback`), or `user-not-available`; `no-result` leaves the request unanswered.
+A map result keeps its other wire fields (for example `approval` and `locationKey` of
+`approve-for-location`). The legacy kinds `'approved'` and `'denied-...'` (for example
+`'denied-interactively-by-user'`) are still accepted and are sent as `approve-once` and `reject`.
+A closure that throws answers `user-not-available`. `PermissionRequest` carries `kind`,
+`toolCallId`, `details` (the full request), `requestId`, and, when sent, `promptRequest`,
+`agentMode`, `permissionMode`, `ownerSessionId`, `assistedApprovalAssessment`, and
+`programToolCallId`.
+
 ```groovy
 def session = client.createSession(
-    onPermissionRequest: { req, sessionId ->
-        println "Permission requested: ${req.kind}"
-        new PermissionRequestResult('approved')
+    onPermissionRequest: { PermissionRequest req, String sessionId ->
+        println "Permission requested: ${req.kind} (${req.requestId})"
+        new PermissionRequestResult(PermissionResultKind.APPROVE_ONCE)
+    }
+)
+```
+
+## Slash Commands, Elicitation, and MCP OAuth
+
+```groovy
+def session = client.createSession(
+    // Each handler answers the command.execute events of its name; an unknown command is
+    // answered "Unknown command: <name>" and a handler that throws reports its error.
+    commands: [new CommandDefinition('deploy', 'Deploy the app', { CommandContext ctx -> deploy(ctx.args) })],
+    // Return an ElicitationResult (accept, decline, or cancel); a closure that throws answers cancel.
+    onElicitationRequest: { ElicitationContext ctx -> new ElicitationResult('accept', [name: 'Mona']) },
+    // mcp.oauth_required: return [accessToken: ..., tokenType: ..., expiresIn: ...], or null to cancel.
+    // The SDK registers interest in these events (session.eventLog.registerInterest).
+    onMcpAuthRequest: { Map request, String sessionId ->
+        request.serverName == 'github' ? [accessToken: System.getenv('GH_TOKEN'), tokenType: 'Bearer'] : null
     }
 )
 ```
@@ -410,7 +559,7 @@ as named-argument maps to `createSession`; client options to the `CopilotClient`
 
 - **BYOK bearer token provider** — `new CopilotClient(bearerTokenProvider: { args -> ... })`; a closure receiving `ProviderTokenArgs`.
 - **HTTP request handler** — `new CopilotClient(requestHandler: { ... })`.
-- **MCP OAuth token handler** — `createSession(onMcpAuthRequest: { ... })`.
+- **MCP OAuth token handler**: `createSession(onMcpAuthRequest: { Map request, String sessionId -> [accessToken: ...] })`; answers `mcp.oauth_required` events.
 - **Session citations** — `createSession(enableCitations: true)`.
 - **Excluded built-in agents** — `createSession(excludedBuiltinAgents: [...])`.
 - **Session spending limits** — `createSession(sessionLimits: new SessionLimitsConfig(maxAiCredits: ...))`.
@@ -482,6 +631,8 @@ def client = new CopilotClient(
 | `extensionApprovalsGrant(sessionId, requestId)` | Persist a pending plugin extension approval (`permissions.extensionApprovals.grant`) |
 | `extensionApprovalsList(sessionId)` | List plugin extension approvals (`permissions.extensionApprovals.list`) |
 | `extensionApprovalsRevoke(extensionName, installationKey, sessionId)` | Revoke a plugin extension approval (`permissions.extensionApprovals.revoke`) |
+| `listCommands(includeUnavailable: ..., forgeAgentEnabled: ...)` | Runtime command catalog (`commands.list`, experimental) |
+| `getContextBoardConsolidationPrompt()` | Context board consolidation prompt (`contextBoard.getConsolidationPrompt`, experimental) |
 | `on(handler)` | Subscribe to lifecycle events |
 | `on(type, handler)` | Subscribe to specific lifecycle event |
 
@@ -502,6 +653,9 @@ def client = new CopilotClient(
 | `setPermissionMode(mode)` | Change the permission mode (`PermissionModeResult`) |
 | `getManagedSettings()` | Get the managed settings snapshot |
 | `recheckPolicyHelper()` | Re-run the Policy Helper and get the snapshot |
+| `getPermissionCapabilities()` | Permission capabilities (`session.permissions.getCapabilities`, experimental) |
+| `configurePermissions(params)` | Configure permissions (`session.permissions.configure`, experimental) |
+| `reportToolProgress(requestId, message)` | Raw `session.tools.reportProgress` (experimental; tools use `ToolInvocation.reportProgress`) |
 | `destroy()` | Detach from the session (state is kept for resume) |
 
 ### DefineTool

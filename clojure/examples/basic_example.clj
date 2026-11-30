@@ -120,8 +120,9 @@
                  :on-permission-request
                  (fn [request _invocation]
                    (println "Permission requested:" (:kind request))
-                   ;; Auto-approve all permissions
-                   {:kind "approved"})
+                   ;; Auto-approve all permissions (protocol 4 kind; the
+                   ;; legacy "approved" is still accepted)
+                   {:kind "approve-once"})
 
                  :on-user-input-request
                  (fn [request _invocation]

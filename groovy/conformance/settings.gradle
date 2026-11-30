@@ -1,0 +1,12 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *--------------------------------------------------------------------------------------------*/
+
+rootProject.name = 'groovy-conformance'
+
+// Build the SDK from this checkout (the parent directory) instead of a published artifact.
+includeBuild('..') {
+    dependencySubstitution {
+        substitute(module('io.github.jeremiahjordanisaacson:copilot-sdk-groovy')).using(project(':'))
+    }
+}

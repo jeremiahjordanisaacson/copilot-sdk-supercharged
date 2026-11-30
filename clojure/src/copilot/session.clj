@@ -9,7 +9,8 @@
   "A CopilotSession maintains conversation state, handles events, and manages
   tool execution.  Sessions are created via `copilot.client/create-session!`
   or resumed via `copilot.client/resume-session!`."
-  (:require [copilot.json-rpc :as rpc]
+  (:require [cheshire.core :as json]
+            [copilot.json-rpc :as rpc]
             [copilot.types :as types]))
 
 ;; ============================================================================
@@ -29,10 +30,19 @@
          :tool-handlers      {}       ;; {tool-name handler-fn}
          :permission-handler nil      ;; (fn [request invocation])
          :user-input-handler nil      ;; (fn [request invocation])
+         :elicitation-handler nil     ;; (fn [context]) -> elicitation result map
+         :command-handlers   {}       ;; {command-name (fn [command-context])}
+         :mcp-auth-handler   nil      ;; (fn [request invocation]) -> token map
+         :host-policy-pre-check nil   ;; (fn [request]) -> decision map
          :hooks              nil      ;; session-hooks map
          :session-fs-handler nil      ;; session filesystem provider map
          :shell-auth-handler nil      ;; (fn [request]) -> value string or nil
          :memory-store       nil      ;; (fn [memory])
+         ;; request-id -> claim token of an external tool call in flight
+         :pending-tools      (atom {})
+         ;; host policy pre-check workers in flight, cancelled on disconnect
+         :pending-pre-checks (atom #{})
+         :disconnected?      false
          :cleanup-fns        []}))    ;; run once when the session is closed
 
 ;; ============================================================================
@@ -60,9 +70,17 @@
   (fn []
     (swap! session-atom update-in [:typed-handlers event-type] disj handler)))
 
+(declare handle-broadcast-event!)
+
 (defn dispatch-event!
-  "Dispatch an event to all registered handlers.  Internal."
+  "Dispatch an event to all registered handlers.  Internal.
+
+  Protocol 4 broadcast requests (external_tool.requested,
+  permission.requested, elicitation.requested, command.execute,
+  mcp.oauth_required) are answered first; their handlers run on worker
+  threads, never on the transport's reader thread."
   [session-atom event]
+  (handle-broadcast-event! session-atom event)
   (let [state @session-atom
         event-type (:type event)]
     ;; Typed handlers
@@ -90,6 +108,67 @@
   [session-atom tool-name]
   (get-in @session-atom [:tool-handlers tool-name]))
 
+(defn register-commands!
+  "Register slash command handlers.
+
+  `commands` - vector of command maps (see `copilot.types/command-definition`);
+               each :handler is (fn [command-context]) and is run for the
+               command.execute events of its :name."
+  [session-atom commands]
+  (swap! session-atom assoc :command-handlers
+         (into {} (keep (fn [c] (when (:handler c) [(:name c) (:handler c)]))) commands)))
+
+(defn register-elicitation-handler!
+  "Register the elicitation handler (session option :on-elicitation-request).
+
+  `handler` - (fn [context] -> elicitation result map), where `context` is a
+              `copilot.types/elicitation-context` map plus :request-id and,
+              when sent, :_meta.  Return `copilot.types/elicitation-result`
+              ({:action \"accept\"|\"decline\"|\"cancel\" :content {...}})."
+  [session-atom handler]
+  (swap! session-atom assoc :elicitation-handler handler))
+
+(defn register-mcp-auth-handler!
+  "Register the MCP OAuth handler (session option :on-mcp-auth-request).
+
+  `handler` - (fn [request invocation]) for mcp.oauth_required events.
+              `request` is the event data (:requestId :serverName :serverUrl
+              :reason ...).  Return {:accessToken s :tokenType s :expiresIn n}
+              (or the kebab-case keys), {:kind \"runtimeRefresh\"} when the
+              request has :runtimeRefreshSupported, or nil / :cancelled to
+              cancel."
+  [session-atom handler]
+  (swap! session-atom assoc :mcp-auth-handler handler))
+
+(defn register-host-policy-pre-check!
+  "Register the host policy pre-check callback (experimental).  Internal --
+  use the :host-policy-pre-check session option."
+  [session-atom handler]
+  (swap! session-atom assoc :host-policy-pre-check handler))
+
+(defn run-host-policy-pre-check!
+  "Answer a hostPolicy.preCheck request with `handler` on a worker that is
+  cancelled when the session disconnects (the request is then answered with
+  an error).  Returns the wire result.  Internal."
+  [session-atom handler params]
+  (let [pending (:pending-pre-checks @session-atom)
+        worker  (future (types/host-policy-pre-check-result
+                         (handler (types/host-policy-pre-check-request params))
+                         (:policyRevision params)))]
+    (swap! pending conj worker)
+    (try
+      ;; A disconnect that raced the start must still cancel the call.
+      (when (:disconnected? @session-atom) (future-cancel worker))
+      (try
+        @worker
+        (catch java.util.concurrent.ExecutionException e
+          (throw (or (.getCause e) e)))
+        (catch java.util.concurrent.CancellationException _
+          (throw (ex-info "Host policy pre-check cancelled: the session disconnected"
+                          {:session-id (:session-id @session-atom)}))))
+      (finally
+        (swap! pending disj worker)))))
+
 ;; ============================================================================
 ;; Permission handling
 ;; ============================================================================
@@ -97,7 +176,20 @@
 (defn register-permission-handler!
   "Register a permission handler.
 
-  `handler` - (fn [request invocation] -> permission-result-map)"
+  `handler` - (fn [request invocation] -> permission-result-map), run for each
+              permission.requested event.  `request` is the runtime's
+              permission request (:kind \"custom-tool\", \"read\", \"write\",
+              \"shell\", \"url\", \"mcp\", ... plus kind-specific keys);
+              `invocation` has :session-id and :request-id, plus
+              :prompt-request, :agent-mode, :permission-mode,
+              :assisted-approval-assessment, :program-tool-call-id, and
+              :owner-session-id when the runtime sends them.  Return
+              {:kind k} with k one of \"approve-once\", \"approve-for-session\",
+              \"approve-for-location\", \"reject\" (optional :feedback), or
+              \"user-not-available\"; \"no-result\" leaves the request
+              unanswered.  The legacy kinds \"approved\" and \"denied-...\"
+              are sent as approve-once and reject.  A handler that throws
+              answers user-not-available."
   [session-atom handler]
   (swap! session-atom assoc :permission-handler handler))
 
@@ -254,6 +346,330 @@
             (catch Exception _ nil)))))))
 
 ;; ============================================================================
+;; Protocol 4 broadcast requests
+;; ============================================================================
+;;
+;; The runtime asks for custom tools, permission decisions, elicitation, slash
+;; commands, and MCP OAuth tokens with session events broadcast to every
+;; attached connection.  Each is answered with a session RPC.  A
+;; {:success false} answer means another connection answered first (or the
+;; request is gone); it is not an error.
+
+(defn- error-message
+  "A non-empty message describing a handler failure."
+  [^Throwable e]
+  (or (not-empty (.getMessage e)) (.getName (class e))))
+
+(defn- answer!
+  "Send a session RPC that answers a broadcast request.  Failures (lost
+  connection, {:success false}) are not raised: the request is settled by
+  another connection or no longer pending."
+  [session-atom method params]
+  (try
+    (rpc/request! (:rpc-client @session-atom) method params)
+    (catch Throwable _ nil)))
+
+(defn- tool-result-object?
+  "Check if a value looks like a ToolResultObject (duck-type check)."
+  [v]
+  (and (map? v)
+       (contains? v :textResultForLlm)
+       (string? (:textResultForLlm v))
+       (contains? v :resultType)))
+
+(defn- normalize-tool-result
+  "Normalize a tool handler's return value to a ToolResultObject map."
+  [result]
+  (cond
+    (nil? result)
+    {:textResultForLlm "Tool returned no result"
+     :resultType       "failure"
+     :error            "tool returned no result"
+     :toolTelemetry    {}}
+
+    (tool-result-object? result)
+    result
+
+    (string? result)
+    {:textResultForLlm result
+     :resultType       "success"
+     :toolTelemetry    {}}
+
+    :else
+    {:textResultForLlm (pr-str result)
+     :resultType       "success"
+     :toolTelemetry    {}}))
+
+(defn report-tool-progress!
+  "Send `session.tools.reportProgress` for the pending external tool call
+  `request-id` (experimental raw wrapper).  Throws on RPC errors; runtimes
+  without the method (CLI 1.0.113) answer method-not-found.  Tool handlers
+  should call the best-effort :report-progress fn of their invocation map
+  instead."
+  [session-atom request-id message]
+  (let [state @session-atom]
+    (rpc/request! (:rpc-client state) "session.tools.reportProgress"
+                  {:sessionId (:session-id state)
+                   :requestId request-id
+                   :message   message})
+    nil))
+
+(defn- release-external-tool!
+  "Stop tracking `request-id` when `token` still owns it.  Returns true when
+  it did."
+  [session-atom request-id token]
+  (let [[old _] (swap-vals! (:pending-tools @session-atom)
+                            (fn [m] (if (identical? token (get m request-id)) (dissoc m request-id) m)))]
+    (identical? token (get old request-id))))
+
+(defn- run-external-tool!
+  "Run a tool handler for an external_tool.requested event and answer with
+  session.tools.handlePendingToolCall.  The call is claimed before the
+  answer is sent, so an external_tool.completed that arrives before the
+  answer's response does not cancel it; a call completed elsewhere first is
+  not answered."
+  [session-atom handler data token]
+  (let [{:keys [requestId toolCallId toolName arguments]} data
+        session-id (:session-id @session-atom)
+        reporting? (atom true)
+        invocation (cond-> (assoc (types/tool-invocation session-id toolCallId toolName arguments)
+                                  :request-id requestId
+                                  :report-progress
+                                  (fn report-progress [message]
+                                    (when (and @reporting? (not (:disconnected? @session-atom)))
+                                      (try
+                                        (report-tool-progress! session-atom requestId message)
+                                        (catch Throwable _ nil)))
+                                    nil))
+                     (:traceparent data) (assoc :traceparent (:traceparent data))
+                     (:tracestate data)  (assoc :tracestate (:tracestate data)))
+        outcome    (try
+                     (let [result (handler arguments invocation)
+                           result (if (and (instance? clojure.lang.IPending result)
+                                           (instance? clojure.lang.IDeref result))
+                                    @result
+                                    result)
+                           wire   (normalize-tool-result result)]
+                       ;; A result that cannot be encoded as JSON would never reach the
+                       ;; runtime and leave the call unanswered, so answer with the error.
+                       (json/generate-string wire)
+                       {:result wire})
+                     (catch Throwable e
+                       {:error (error-message e)})
+                     (finally
+                       ;; The handler can keep its invocation; progress ends with the call.
+                       (reset! reporting? false)))]
+    (when (and (release-external-tool! session-atom requestId token)
+               (not (:disconnected? @session-atom)))
+      (answer! session-atom "session.tools.handlePendingToolCall"
+               (merge {:sessionId session-id :requestId requestId} outcome)))))
+
+(defn- start-external-tool!
+  "Track the request (ignoring duplicates) and run its handler on a worker."
+  [session-atom handler data]
+  (let [request-id (:requestId data)
+        token      (Object.)
+        [old _]    (swap-vals! (:pending-tools @session-atom)
+                               (fn [m] (if (contains? m request-id) m (assoc m request-id token))))]
+    (when-not (contains? old request-id)
+      (future
+        (try
+          (run-external-tool! session-atom handler data token)
+          (finally
+            (release-external-tool! session-atom request-id token)))))))
+
+(def ^:private legacy-permission-kinds
+  "Legacy permission result kinds and the protocol 4 decision each maps to.
+  The runtime fails a tool whose decision uses a legacy denial kind."
+  {"approved"                                                "approve-once"
+   "denied-by-rules"                                         "reject"
+   "denied-no-approval-rule-and-could-not-request-from-user" "reject"
+   "denied-interactively-by-user"                            "reject"
+   "denied-by-content-exclusion-policy"                      "reject"
+   "denied-by-permission-request-hook"                       "reject"})
+
+(defn- permission-answer
+  "The result (and decisionContext) of session.permissions.handlePendingPermissionRequest
+  for a permission handler's return value, or nil for \"no-result\" (do not
+  answer).  Legacy kinds map to approve-once / reject."
+  [result]
+  (let [result  (if (map? result) result {:kind result})
+        kind    (some-> (:kind result) name)
+        context (or (:decisionContext result) (:decision-context result))
+        legacy  (or (get legacy-permission-kinds kind)
+                    (when (and kind (.startsWith ^String kind "denied")) "reject"))]
+    (when-not (= "no-result" kind)
+      (cond-> {:result (cond
+                         (nil? kind)
+                         {:kind "user-not-available"}
+
+                         (= "reject" legacy)
+                         (cond-> {:kind "reject"}
+                           (string? (:feedback result)) (assoc :feedback (:feedback result)))
+
+                         legacy
+                         {:kind legacy}
+
+                         :else
+                         (assoc (dissoc result :decisionContext :decision-context) :kind kind))}
+        context (assoc :decisionContext context)))))
+
+(defn- respond-to-permission!
+  "Run the permission handler for a permission.requested event and answer
+  with session.permissions.handlePendingPermissionRequest (user-not-available
+  when the handler throws)."
+  [session-atom handler data]
+  (let [session-id (:session-id @session-atom)
+        request-id (:requestId data)
+        invocation (cond-> {:session-id session-id :request-id request-id}
+                     (contains? data :promptRequest)
+                     (assoc :prompt-request (:promptRequest data))
+                     (contains? data :assistedApprovalAssessment)
+                     (assoc :assisted-approval-assessment (:assistedApprovalAssessment data))
+                     (contains? data :programToolCallId)
+                     (assoc :program-tool-call-id (:programToolCallId data))
+                     (contains? data :agentMode)      (assoc :agent-mode (:agentMode data))
+                     (contains? data :permissionMode) (assoc :permission-mode (:permissionMode data))
+                     (contains? data :ownerSessionId) (assoc :owner-session-id (:ownerSessionId data)))
+        answer     (try
+                     (permission-answer (handler (:permissionRequest data) invocation))
+                     (catch Throwable _
+                       {:result {:kind "user-not-available"}}))]
+    (when (and answer (not (:disconnected? @session-atom)))
+      (answer! session-atom "session.permissions.handlePendingPermissionRequest"
+               (merge {:sessionId session-id :requestId request-id} answer)))))
+
+(defn- elicitation-answer
+  "The result of session.ui.handlePendingElicitation for an elicitation
+  handler's return value."
+  [result]
+  (if-let [action (some-> (:action result) name)]
+    (cond-> {:action action}
+      (some? (:content result))   (assoc :content (:content result))
+      (contains? result :_meta)   (assoc :_meta (:_meta result)))
+    {:action "cancel"}))
+
+(defn- respond-to-elicitation!
+  "Run the elicitation handler for an elicitation.requested event and answer
+  with session.ui.handlePendingElicitation ({:action \"cancel\"} when the
+  handler throws)."
+  [session-atom handler data]
+  (let [session-id (:session-id @session-atom)
+        request-id (:requestId data)
+        context    (cond-> (types/elicitation-context
+                            session-id (:message data)
+                            :requested-schema (:requestedSchema data)
+                            :mode (:mode data)
+                            :elicitation-source (:elicitationSource data)
+                            :url (:url data))
+                     true                    (assoc :request-id request-id)
+                     (contains? data :_meta) (assoc :_meta (:_meta data)))
+        [result context-out] (try
+                               (let [r (handler context)]
+                                 [(elicitation-answer r)
+                                  (when (map? r) (:decisionContext r))])
+                               (catch Throwable _
+                                 [{:action "cancel"} nil]))]
+    (when-not (:disconnected? @session-atom)
+      (answer! session-atom "session.ui.handlePendingElicitation"
+               (cond-> {:sessionId session-id :requestId request-id :result result}
+                 context-out (assoc :decisionContext context-out))))))
+
+(defn- execute-command!
+  "Run the registered handler for a command.execute event and answer with
+  session.commands.handlePendingCommand (with :error when it throws or no
+  handler is registered for the command name)."
+  [session-atom data]
+  (let [{:keys [requestId commandName command args]} data
+        state      @session-atom
+        session-id (:session-id state)
+        handler    (get-in state [:command-handlers commandName])
+        params     {:sessionId session-id :requestId requestId}]
+    (if-not handler
+      (answer! session-atom "session.commands.handlePendingCommand"
+               (assoc params :error (str "Unknown command: " commandName)))
+      (let [outcome (try
+                      (handler (types/command-context session-id command commandName args))
+                      nil
+                      (catch Throwable e
+                        {:error (error-message e)}))]
+        (when-not (:disconnected? @session-atom)
+          (answer! session-atom "session.commands.handlePendingCommand"
+                   (merge params outcome)))))))
+
+(defn- mcp-auth-answer
+  "The result of session.mcp.oauth.handlePendingRequest for an MCP auth
+  handler's return value."
+  [result request]
+  (let [result (if (map? result) result {:kind result})
+        kind   (some-> (:kind result) name)
+        token  (or (:accessToken result) (:access-token result))
+        type   (or (:tokenType result) (:token-type result))
+        expiry (or (:expiresIn result) (:expires-in result))]
+    (cond
+      (= "cancelled" kind)
+      {:kind "cancelled"}
+
+      (and (string? token) (seq token))
+      (cond-> {:kind "token" :accessToken token}
+        (string? type) (assoc :tokenType type)
+        (number? expiry) (assoc :expiresIn expiry))
+
+      (and (= "runtimeRefresh" kind) (true? (:runtimeRefreshSupported request)))
+      {:kind "runtimeRefresh"}
+
+      :else
+      {:kind "cancelled"})))
+
+(defn- respond-to-mcp-auth!
+  "Run the MCP auth handler for an mcp.oauth_required event and answer with
+  session.mcp.oauth.handlePendingRequest (cancelled when it throws)."
+  [session-atom handler data]
+  (let [session-id (:session-id @session-atom)
+        result     (try
+                     (mcp-auth-answer (handler data {:session-id session-id}) data)
+                     (catch Throwable _
+                       {:kind "cancelled"}))]
+    (when-not (:disconnected? @session-atom)
+      (answer! session-atom "session.mcp.oauth.handlePendingRequest"
+               {:sessionId session-id :requestId (:requestId data) :result result}))))
+
+(defn- handle-broadcast-event!
+  "Answer the broadcast request carried by `event`, if any.  Requests this
+  session cannot answer (a tool it does not own, no handler registered) are
+  left to the other connections."
+  [session-atom event]
+  (let [state @session-atom
+        data  (:data event)]
+    (when (and (map? data) (string? (:requestId data)) (not (:disconnected? state)))
+      (case (:type event)
+        "external_tool.requested"
+        (let [handler (get-in state [:tool-handlers (:toolName data)])]
+          (when (and handler (not (false? (:hasHandler data))))
+            (start-external-tool! session-atom handler data)))
+
+        "external_tool.completed"
+        (swap! (:pending-tools state) dissoc (:requestId data))
+
+        "permission.requested"
+        (when-let [handler (:permission-handler state)]
+          (when-not (true? (:resolvedByHook data))
+            (future (respond-to-permission! session-atom handler data))))
+
+        "elicitation.requested"
+        (when-let [handler (:elicitation-handler state)]
+          (future (respond-to-elicitation! session-atom handler data)))
+
+        "command.execute"
+        (future (execute-command! session-atom data))
+
+        "mcp.oauth_required"
+        (when-let [handler (:mcp-auth-handler state)]
+          (future (respond-to-mcp-auth! session-atom handler data)))
+
+        nil))))
+
+;; ============================================================================
 ;; Messaging
 ;; ============================================================================
 
@@ -385,6 +801,34 @@
                                  {:sessionId (:session-id state)})]
     response))
 
+(defn mark-disconnected!
+  "Release this session's local state without an RPC: run the cleanup fns,
+  forget pending tool calls, cancel in-flight host policy pre-checks, and
+  clear every handler, so later broadcast requests and tool progress reports
+  are ignored.  Internal; called by `destroy!`, `detach!`, and the client
+  when it stops."
+  [session-atom]
+  (swap! session-atom assoc :disconnected? true)
+  (run-cleanup! session-atom)
+  (some-> (:pending-tools @session-atom) (reset! {}))
+  (doseq [worker (some-> (:pending-pre-checks @session-atom) deref)]
+    (future-cancel worker))
+  (swap! session-atom assoc
+         :event-handlers #{}
+         :typed-handlers {}
+         :tool-handlers {}
+         :permission-handler nil
+         :user-input-handler nil
+         :elicitation-handler nil
+         :command-handlers {}
+         :mcp-auth-handler nil
+         :host-policy-pre-check nil
+         :hooks nil
+         :session-fs-handler nil
+         :shell-auth-handler nil
+         :memory-store nil)
+  nil)
+
 (defn destroy!
   "Destroy this session and release resources.
 
@@ -396,17 +840,7 @@
       (rpc/request! rpc-client "session.destroy"
                     {:sessionId (:session-id state)})
       (finally
-        (run-cleanup! session-atom)
-        (swap! session-atom assoc
-               :event-handlers #{}
-               :typed-handlers {}
-               :tool-handlers {}
-               :permission-handler nil
-               :user-input-handler nil
-               :hooks nil
-               :session-fs-handler nil
-               :shell-auth-handler nil
-               :memory-store nil)))
+        (mark-disconnected! session-atom)))
     nil))
 
 (defn detach!
@@ -417,17 +851,7 @@
   (let [state @session-atom]
     (rpc/request! (:rpc-client state) "session.detach"
                   {:sessionId (:session-id state)})
-    (run-cleanup! session-atom)
-    (swap! session-atom assoc
-           :event-handlers #{}
-           :typed-handlers {}
-           :tool-handlers {}
-           :permission-handler nil
-           :user-input-handler nil
-           :hooks nil
-           :session-fs-handler nil
-           :shell-auth-handler nil
-           :memory-store nil)
+    (mark-disconnected! session-atom)
     nil))
 
 (defn switch-auto-tier!
@@ -470,6 +894,31 @@
      (rpc/request! (:rpc-client state) "session.permissions.setMode"
                    {:sessionId (:session-id state)
                     :mode      (name mode)}))))
+
+(defn get-permission-capabilities!
+  "Get the session's permission capabilities
+  (`session.permissions.getCapabilities`, experimental).  Returns the raw
+  result {:assistedApproval bool :bypassPermissions bool
+  :hostPolicyPreCheck bool}; :hostPolicyPreCheck is absent on runtimes
+  without the host policy pre-check."
+  [session-atom]
+  (let [state @session-atom]
+    (rpc/request! (:rpc-client state) "session.permissions.getCapabilities"
+                  {:sessionId (:session-id state)})))
+
+(defn configure-permissions!
+  "Configure the session's permissions (`session.permissions.configure`,
+  experimental).  `params` is a PermissionsConfigureParams map with camelCase
+  wire keys, all optional, for example :hostPolicyPreCheck
+  {:enabled true :policyRevision 1}, :approveAllToolPermissionRequests,
+  :approveAllReadPermissionRequests, :assistedApprovalInstructions, and
+  :hostPolicyPermissionHandler (see `copilot.types/permissions-configure-params`).
+  Keys with nil values are not sent.  Returns the raw result {:success bool}."
+  [session-atom params]
+  (let [state @session-atom]
+    (rpc/request! (:rpc-client state) "session.permissions.configure"
+                  (assoc (into {} (remove (comp nil? val)) params)
+                         :sessionId (:session-id state)))))
 
 (defn abort!
   "Abort the currently processing message in this session."

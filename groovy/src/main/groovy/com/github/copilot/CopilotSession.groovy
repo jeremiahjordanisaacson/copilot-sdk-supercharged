@@ -6,11 +6,14 @@ package com.github.copilot
 import com.github.copilot.Types.*
 import groovy.json.JsonOutput
 import groovy.transform.CompileStatic
+import groovy.transform.PackageScope
 
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -65,13 +68,20 @@ class CopilotSession {
     private volatile Closure exitPlanModeHandler
     private volatile Closure shellAuthenticationHandler
     private volatile Closure memoryStoreHandler
+    private volatile Closure mcpAuthHandler
+    private volatile Closure hostPolicyPreCheckHandler
     private volatile Map<String, Object> hooks
     private volatile Runnable onDestroyed
+    /** Set once the session is destroyed or released; broadcast requests and tool progress are then ignored. */
+    private volatile boolean disconnected
     private final ConcurrentHashMap<String, CommandDefinition> commandHandlers = new ConcurrentHashMap<>()
     /** In-flight shell authentication prompts keyed by request ID. */
     private final ConcurrentHashMap<String, PendingCallback> pendingShellAuthentications = new ConcurrentHashMap<>()
     /** In-flight external tool calls keyed by request ID, cancelled on {@code external_tool.completed}. */
     private final ConcurrentHashMap<String, PendingCallback> pendingExternalTools = new ConcurrentHashMap<>()
+    /** In-flight host policy pre-checks, cancelled when the session disconnects. */
+    private final Set<PendingCallback> pendingHostPolicyPreChecks =
+        Collections.newSetFromMap(new ConcurrentHashMap<PendingCallback, Boolean>())
 
     CopilotSession(String sessionId, JsonRpcClient client, String workspacePath) {
         this.sessionId = sessionId
@@ -226,8 +236,21 @@ class CopilotSession {
             if (!JsonRpcClient.isMethodNotFound(e, 'session.detach')) throw e
             client.request('session.destroy', params)
         }
+        markDisconnected()
+    }
+
+    /**
+     * Releases this session's local state without an RPC: cancels pending callbacks, clears every
+     * handler (so later broadcast requests and tool progress reports are ignored), and runs the
+     * destroy callback. Internal; called by {@link #destroy} and by the client.
+     */
+    void markDisconnected() {
+        disconnected = true
         cancelPending(pendingShellAuthentications)
         cancelPending(pendingExternalTools)
+        for (PendingCallback pending : new ArrayList<PendingCallback>(pendingHostPolicyPreChecks)) {
+            pending.cancel()
+        }
         eventHandlers.clear()
         typedEventHandlers.clear()
         toolHandlers.clear()
@@ -237,11 +260,16 @@ class CopilotSession {
         exitPlanModeHandler = null
         shellAuthenticationHandler = null
         memoryStoreHandler = null
+        mcpAuthHandler = null
+        hostPolicyPreCheckHandler = null
         hooks = null
         Runnable callback = onDestroyed
         onDestroyed = null
         callback?.run()
     }
+
+    /** Whether the session was destroyed or released. */
+    boolean isDisconnected() { disconnected }
 
     /** Aborts the currently processing message. */
     void abort() throws Exception {
@@ -292,12 +320,54 @@ class CopilotSession {
             [sessionId: sessionId, mode: mode] as Map<String, Object>))
     }
 
+    /**
+     * Returns the session's permission capabilities ({@code session.permissions.getCapabilities},
+     * experimental).
+     *
+     * @return the capabilities; {@code hostPolicyPreCheck} is null on runtimes without the pre-check
+     */
+    PermissionsCapabilities getPermissionCapabilities() throws Exception {
+        PermissionsCapabilities.fromMap(client.request('session.permissions.getCapabilities',
+            [sessionId: sessionId] as Map<String, Object>))
+    }
+
+    /**
+     * Configures the session's permissions ({@code session.permissions.configure}, experimental).
+     *
+     * @param params a {@link PermissionsConfigureParams} or a map of the wire fields (for example
+     *               {@code [hostPolicyPreCheck: [enabled: true, policyRevision: 1]]}); null values are not sent
+     * @return the raw result ({@code success})
+     */
+    @SuppressWarnings('unchecked')
+    Map<String, Object> configurePermissions(Object params) throws Exception {
+        Map<String, Object> wire = [sessionId: sessionId] as Map<String, Object>
+        Map<String, Object> fields = params instanceof PermissionsConfigureParams
+            ? ((PermissionsConfigureParams) params).toMap()
+            : (Map<String, Object>) params
+        fields?.each { String key, Object value -> if (value != null && key != 'sessionId') wire.put(key, value) }
+        client.request('session.permissions.configure', wire)
+    }
+
+    /**
+     * Sends {@code session.tools.reportProgress} for a pending external tool call (experimental raw
+     * wrapper). Unlike {@link ToolInvocation#reportProgress}, which tool handlers should use, it
+     * throws on RPC errors; runtimes without the method (CLI 1.0.113) answer method-not-found.
+     *
+     * @param requestId the pending request ID ({@link ToolInvocation#requestId})
+     * @param message the progress message
+     */
+    void reportToolProgress(String requestId, String message) throws Exception {
+        client.request('session.tools.reportProgress',
+            [sessionId: sessionId, requestId: requestId, message: message] as Map<String, Object>)
+    }
+
     // --- Internal methods ---
 
     void registerTools(List<Tool> tools) {
         toolHandlers.clear()
         tools?.each { Tool tool ->
-            toolHandlers.put(tool.name, tool.handler)
+            // Declaration-only tools (no handler) are sent with hasHandler: false and left to other connections.
+            if (tool.handler != null) toolHandlers.put(tool.name, tool.handler)
         }
     }
 
@@ -335,6 +405,82 @@ class CopilotSession {
 
     void registerMemoryStore(Closure handler) {
         this.memoryStoreHandler = handler
+    }
+
+    /** Registers the MCP OAuth closure answering {@code mcp.oauth_required} events. */
+    void registerMcpAuthHandler(Closure handler) {
+        this.mcpAuthHandler = handler
+    }
+
+    /** Registers the host policy pre-check closure ({@link HostPolicyPreCheckOptions#onRequest}). */
+    void registerHostPolicyPreCheck(Closure handler) {
+        this.hostPolicyPreCheckHandler = handler
+    }
+
+    /** Whether a host policy pre-check closure is registered. */
+    boolean hasHostPolicyPreCheck() {
+        hostPolicyPreCheckHandler != null
+    }
+
+    /**
+     * Answers a {@code hostPolicy.preCheck} request with the registered closure. The closure runs on
+     * a callback thread that is interrupted when the session disconnects, which answers the request
+     * with an error.
+     *
+     * @return the wire result ({@code decision}, {@code policyRevision})
+     */
+    @SuppressWarnings('unchecked')
+    Map<String, Object> handleHostPolicyPreCheck(Map<String, Object> params) throws Exception {
+        Closure handler = hostPolicyPreCheckHandler
+        if (handler == null) {
+            throw new JsonRpcClient.ResponseError(-32600, 'Host policy pre-check owner is unavailable')
+        }
+        PendingCallback pending = new PendingCallback()
+        pendingHostPolicyPreChecks.add(pending)
+        try {
+            pending.task = CALLBACK_EXECUTOR.submit({
+                try {
+                    pending.result.complete(runHostPolicyPreCheck(handler, params))
+                } catch (Throwable t) {
+                    pending.result.completeExceptionally(t)
+                }
+            } as Runnable)
+            // A disconnect that raced the submit must still cancel the call.
+            if (disconnected) pending.cancel()
+            return (Map<String, Object>) pending.result.get()
+        } catch (CancellationException ignored) {
+            throw new IllegalStateException('Host policy pre-check cancelled: the session disconnected')
+        } catch (ExecutionException e) {
+            Throwable cause = e.cause ?: e
+            if (cause instanceof Exception) throw (Exception) cause
+            throw new RuntimeException(cause.message ?: cause.class.name, cause)
+        } finally {
+            pendingHostPolicyPreChecks.remove(pending)
+        }
+    }
+
+    /** Runs a pre-check closure and converts its answer to the wire result. Internal. */
+    @PackageScope
+    @SuppressWarnings('unchecked')
+    static Map<String, Object> runHostPolicyPreCheck(Closure handler, Map<String, Object> params) throws Exception {
+        HostPolicyPreCheckRequest request = HostPolicyPreCheckRequest.fromMap(params)
+        Object answer = handler.call(request)
+        String decision
+        Object revision = null
+        if (answer instanceof HostPolicyPreCheckResult) {
+            decision = ((HostPolicyPreCheckResult) answer).decision
+            revision = ((HostPolicyPreCheckResult) answer).policyRevision
+        } else if (answer instanceof Map) {
+            decision = ((Map<String, Object>) answer).get('decision')?.toString()
+            revision = ((Map<String, Object>) answer).get('policyRevision')
+        } else {
+            decision = answer?.toString()
+        }
+        if (decision != HostPolicyPreCheckDecision.APPROVE && decision != HostPolicyPreCheckDecision.DEFER) {
+            throw new IllegalStateException("Invalid host policy pre-check decision: ${decision} (expected 'approve' or 'defer')")
+        }
+        long policyRevision = revision instanceof Number ? ((Number) revision).longValue() : request.policyRevision
+        new HostPolicyPreCheckResult(decision, policyRevision).toMap()
     }
 
     /** Registers a callback run once after this session is successfully destroyed. */
@@ -493,36 +639,21 @@ class CopilotSession {
     @SuppressWarnings('unchecked')
     void dispatchEvent(Map<String, Object> eventMap) {
         String eventType = (String) eventMap.type
-        Map<String, Object> eventData = (Map<String, Object>) (eventMap.data ?: [:])
+        Map<String, Object> eventData = eventMap.data instanceof Map ? (Map<String, Object>) eventMap.data : [:] as Map<String, Object>
 
-        // Handle command.execute events (off the reader thread: the answer is another RPC)
-        if (eventType == 'command.execute') {
-            String requestId = (String) eventData.requestId
-            String commandName = (String) eventData.commandName
-            String command = (String) eventData.command
-            String args = (String) eventData.args
-            submitCallback { handleCommandExecute(requestId, commandName, command, args) }
-        }
-
-        // Handle elicitation.requested events
-        if (eventType == 'elicitation.requested' && elicitationHandler) {
-            String requestId = (String) eventData.requestId
-            String message = (String) eventData.message
-            Object requestedSchema = eventData.requestedSchema
-            String mode = (String) eventData.mode
-            String elicitationSource = (String) eventData.elicitationSource
-            String url = (String) eventData.url
-            Map<String, Object> meta = eventData._meta instanceof Map ? (Map<String, Object>) eventData._meta : null
-            submitCallback { handleElicitationRequest(requestId, message, requestedSchema, mode, elicitationSource, url, meta) }
-        }
-
+        // Broadcast requests are answered off the reader thread: each answer is another RPC.
         handleBroadcastEvent(eventType, eventData)
 
-        SessionEvent event = new SessionEvent().with {
-            type = eventType
-            data = eventData
-            it
-        }
+        SessionEvent event = new SessionEvent()
+        event.type = eventType
+        event.data = eventData
+        event.id = eventMap.id as String
+        event.timestamp = eventMap.timestamp as String
+        event.parentId = eventMap.parentId as String
+        event.agentId = eventMap.agentId as String
+        Object ephemeral = eventMap.ephemeral
+        event.ephemeral = ephemeral instanceof Boolean ? (Boolean) ephemeral : null
+        event.occurredAt = eventMap.occurredAt as String
         dispatchEvent(event)
     }
 
@@ -534,43 +665,60 @@ class CopilotSession {
         }
     }
 
+    private static String errorMessage(Throwable t) {
+        t.message ?: t.class.name
+    }
+
     /**
-     * Services the protocol 4 broadcast requests: {@code external_tool.requested} runs the
-     * registered tool handler and answers via {@code session.tools.handlePendingToolCall}
-     * ({@code external_tool.completed} cancels it), and {@code permission.requested} runs the
-     * permission handler and answers via {@code session.permissions.handlePendingPermissionRequest}.
+     * Services the protocol 4 broadcast requests. Each handler runs on a callback thread and is
+     * answered with a session RPC: {@code external_tool.requested} with
+     * {@code session.tools.handlePendingToolCall} ({@code external_tool.completed} stops tracking a
+     * call that was not answered yet), {@code permission.requested} with
+     * {@code session.permissions.handlePendingPermissionRequest}, {@code elicitation.requested} with
+     * {@code session.ui.handlePendingElicitation}, {@code command.execute} with
+     * {@code session.commands.handlePendingCommand}, and {@code mcp.oauth_required} with
+     * {@code session.mcp.oauth.handlePendingRequest}. Requests this session cannot answer (a tool
+     * it does not own, no handler registered) are left to the other connections.
      */
+    @SuppressWarnings('unchecked')
     private void handleBroadcastEvent(String eventType, Map<String, Object> data) {
+        Object rawRequestId = data.get('requestId')
+        if (disconnected || !(rawRequestId instanceof String)) return
+        String requestId = (String) rawRequestId
         if (eventType == 'external_tool.requested') {
-            Object requestId = data.get('requestId')
             Object toolName = data.get('toolName')
-            if (!(requestId instanceof String) || !(toolName instanceof String) || data.get('hasHandler') == false) return
+            if (!(toolName instanceof String) || data.get('hasHandler') == false) return
             Closure handler = toolHandlers.get((String) toolName)
-            if (handler == null) return
-            Object toolCallId = data.get('toolCallId')
-            startExternalTool((String) requestId, toolCallId instanceof String ? (String) toolCallId : null,
-                (String) toolName, data.get('arguments'), handler)
+            if (handler != null) startExternalTool(requestId, data, handler)
         } else if (eventType == 'external_tool.completed') {
-            Object requestId = data.get('requestId')
-            if (requestId instanceof String) {
-                PendingCallback pending = pendingExternalTools.remove((String) requestId)
-                pending?.cancel()
-            }
+            PendingCallback pending = pendingExternalTools.remove(requestId)
+            pending?.cancel()
         } else if (eventType == 'permission.requested') {
-            Object requestId = data.get('requestId')
-            if (!(requestId instanceof String) || data.get('resolvedByHook') == true || permissionHandler == null) return
-            String id = (String) requestId
-            Object permissionRequest = data.get('permissionRequest')
-            submitCallback { respondToPermissionRequest(id, permissionRequest) }
+            Closure handler = permissionHandler
+            if (handler == null || data.get('resolvedByHook') == true) return
+            submitCallback { respondToPermissionRequest(requestId, data, handler) }
+        } else if (eventType == 'elicitation.requested') {
+            Closure handler = elicitationHandler
+            if (handler == null) return
+            submitCallback { handleElicitationRequest(requestId, data, handler) }
+        } else if (eventType == 'command.execute') {
+            submitCallback {
+                handleCommandExecute(requestId, data.get('commandName') as String, data.get('command') as String,
+                    data.get('args') as String)
+            }
+        } else if (eventType == 'mcp.oauth_required') {
+            Closure handler = mcpAuthHandler
+            if (handler == null) return
+            submitCallback { respondToMcpAuthRequest(requestId, data, handler) }
         }
     }
 
-    private void startExternalTool(String requestId, String toolCallId, String toolName, Object arguments, Closure handler) {
+    private void startExternalTool(String requestId, Map<String, Object> data, Closure handler) {
         PendingCallback pending = new PendingCallback()
         if (pendingExternalTools.putIfAbsent(requestId, pending) != null) return
         try {
             pending.task = CALLBACK_EXECUTOR.submit({
-                runExternalTool(requestId, toolCallId, toolName, arguments, handler, pending)
+                runExternalTool(requestId, data, handler, pending)
             } as Runnable)
             // A completion that raced the submit must still interrupt the handler.
             if (pending.cancelled) pending.cancel()
@@ -579,31 +727,54 @@ class CopilotSession {
         }
     }
 
-    private void runExternalTool(String requestId, String toolCallId, String toolName, Object arguments,
-                                 Closure handler, PendingCallback pending) {
-        Map<String, Object> response = [sessionId: sessionId, requestId: requestId] as Map<String, Object>
+    /**
+     * Runs a tool handler and answers with {@code session.tools.handlePendingToolCall}. The call is
+     * claimed before the answer is sent, so an {@code external_tool.completed} that arrives before
+     * the answer's response does not cancel it; a call completed elsewhere first is not answered.
+     */
+    private void runExternalTool(String requestId, Map<String, Object> data, Closure handler, PendingCallback pending) {
         try {
             if (pending.cancelled) return
-            ToolInvocation invocation = new ToolInvocation(sessionId, toolCallId, toolName, arguments)
-            Object result = handler.maximumNumberOfParameters >= 2 ? handler.call(arguments, invocation) : handler.call(arguments)
+            Object toolCallId = data.get('toolCallId')
+            ToolInvocation invocation = new ToolInvocation(sessionId, toolCallId instanceof String ? (String) toolCallId : null,
+                data.get('toolName') as String, data.get('arguments'))
+            invocation.requestId = requestId
+            invocation.bindProgressReporter { String message ->
+                if (!disconnected) reportToolProgress(requestId, message)
+            }
+            Map<String, Object> answer = [sessionId: sessionId, requestId: requestId] as Map<String, Object>
+            try {
+                Object result
+                try {
+                    result = handler.maximumNumberOfParameters >= 2
+                        ? handler.call(invocation.arguments, invocation)
+                        : handler.call(invocation.arguments)
+                } finally {
+                    // A handler can keep its invocation; progress ends with the call.
+                    invocation.releaseProgressReporter()
+                }
+                Object wire = toExternalToolResult(result)
+                // A result that cannot be encoded as JSON would never reach the runtime and leave
+                // the call unanswered, so answer with the error instead.
+                JsonOutput.toJson(wire)
+                answer.result = wire
+            } catch (Throwable t) {
+                answer.error = errorMessage(t)
+            }
             if (!claimExternalTool(requestId, pending)) return
-            response.result = toExternalToolResult(result)
-        } catch (Exception e) {
-            if (!claimExternalTool(requestId, pending)) return
-            response.error = e.message ?: e.toString()
+            try {
+                client.request('session.tools.handlePendingToolCall', answer)
+            } catch (Exception ignored) {
+                // Connection lost or RPC error; a {success: false} answer is not an error either.
+            }
         } finally {
             pendingExternalTools.remove(requestId, pending)
-        }
-        try {
-            client.request('session.tools.handlePendingToolCall', response)
-        } catch (Exception ignored) {
-            // Connection lost or RPC error: nothing more to report.
         }
     }
 
     /** Claims the right to answer a request; fails once the call was cancelled or completed elsewhere. */
     private boolean claimExternalTool(String requestId, PendingCallback pending) {
-        !pending.cancelled && pendingExternalTools.remove(requestId, pending)
+        !disconnected && !pending.cancelled && pendingExternalTools.remove(requestId, pending)
     }
 
     @SuppressWarnings('unchecked')
@@ -622,96 +793,205 @@ class CopilotSession {
         JsonOutput.toJson(result)
     }
 
-    private void respondToPermissionRequest(String requestId, Object permissionRequest) {
-        Map<String, Object> response = [sessionId: sessionId, requestId: requestId] as Map<String, Object>
+    /**
+     * Runs the permission handler for a {@code permission.requested} event and answers with
+     * {@code session.permissions.handlePendingPermissionRequest} ({@code user-not-available} when
+     * the handler throws; no answer for {@code no-result}).
+     */
+    @SuppressWarnings('unchecked')
+    private void respondToPermissionRequest(String requestId, Map<String, Object> data, Closure handler) {
+        Map<String, Object> answer = [sessionId: sessionId, requestId: requestId] as Map<String, Object>
         try {
-            PermissionRequestResult result = handlePermissionRequest(permissionRequest)
-            if (result == null || result.kind == 'no-result') return
-            Map<String, Object> decision = [kind: result.kind] as Map<String, Object>
-            if (result.rules != null) decision.rules = result.rules
-            response.result = decision
-            if (result.decisionContext != null) response.decisionContext = result.decisionContext
+            PermissionRequest request = toPermissionRequest(data.get('permissionRequest'))
+            request.requestId = requestId
+            if (data.get('promptRequest') instanceof Map) request.promptRequest = (Map<String, Object>) data.get('promptRequest')
+            request.agentMode = data.get('agentMode') as String
+            request.permissionMode = data.get('permissionMode') as String
+            request.ownerSessionId = data.get('ownerSessionId') as String
+            if (data.get('assistedApprovalAssessment') instanceof Map) {
+                request.assistedApprovalAssessment = (Map<String, Object>) data.get('assistedApprovalAssessment')
+            }
+            request.programToolCallId = data.get('programToolCallId') as String
+            Object result = handler.maximumNumberOfParameters >= 2 ? handler.call(request, sessionId) : handler.call(request)
+            Map<String, Object> decision = toPermissionDecision(result)
+            if (decision == null) return
+            answer.result = decision
+            Object context = result instanceof PermissionRequestResult
+                ? ((PermissionRequestResult) result).decisionContext
+                : (result instanceof Map ? ((Map) result).get('decisionContext') : null)
+            if (context != null) answer.decisionContext = context
+        } catch (Throwable ignored) {
+            answer.remove('decisionContext')
+            answer.result = [kind: PermissionResultKind.USER_NOT_AVAILABLE] as Map<String, Object>
+        }
+        if (disconnected) return
+        try {
+            client.request('session.permissions.handlePendingPermissionRequest', answer)
         } catch (Exception ignored) {
-            response.result = [kind: 'user-not-available'] as Map<String, Object>
+            // Connection lost or RPC error; a {success: false} answer is not an error either.
+        }
+    }
+
+    @SuppressWarnings('unchecked')
+    private static PermissionRequest toPermissionRequest(Object request) {
+        PermissionRequest req = new PermissionRequest()
+        if (request instanceof Map) {
+            Map<String, Object> map = (Map<String, Object>) request
+            req.kind = map.get('kind') as String
+            req.toolCallId = map.get('toolCallId') as String
+            req.details = map
+        }
+        req
+    }
+
+    /** Legacy permission result kinds sent as {@code approve-once}; every {@code denied-...} kind is sent as {@code reject}. */
+    private static final Set<String> LEGACY_APPROVED_KINDS = Collections.unmodifiableSet(['approved'] as Set<String>)
+
+    /**
+     * The protocol 4 decision for a permission handler result, or null for {@code no-result}.
+     * Legacy kinds map to {@code approve-once} / {@code reject}; a map result keeps its other wire
+     * fields (for example {@code approval} and {@code locationKey} of {@code approve-for-location}).
+     */
+    @SuppressWarnings('unchecked')
+    private static Map<String, Object> toPermissionDecision(Object result) {
+        String kind
+        String feedback = null
+        Map<String, Object> fields = [:]
+        if (result instanceof PermissionRequestResult) {
+            kind = ((PermissionRequestResult) result).kind
+            feedback = ((PermissionRequestResult) result).feedback
+        } else if (result instanceof Map) {
+            Map<Object, Object> map = (Map<Object, Object>) result
+            kind = map.get('kind')?.toString()
+            Object text = map.get('feedback')
+            feedback = text instanceof CharSequence ? text.toString() : null
+            map.each { Object key, Object value ->
+                String name = String.valueOf(key)
+                if (value != null && name != 'kind' && name != 'decisionContext') fields.put(name, value)
+            }
+        } else {
+            kind = result?.toString()
+        }
+        if (kind == PermissionResultKind.NO_RESULT) return null
+        if (kind == null) return [kind: PermissionResultKind.USER_NOT_AVAILABLE] as Map<String, Object>
+        if (LEGACY_APPROVED_KINDS.contains(kind)) return [kind: PermissionResultKind.APPROVE_ONCE] as Map<String, Object>
+        if (kind == PermissionResultKind.REJECT || kind.startsWith('denied')) {
+            Map<String, Object> reject = [kind: PermissionResultKind.REJECT] as Map<String, Object>
+            if (feedback != null) reject.feedback = feedback
+            return reject
+        }
+        Map<String, Object> decision = [kind: kind] as Map<String, Object>
+        decision.putAll(fields)
+        decision
+    }
+
+    /**
+     * Runs the command handler for a {@code command.execute} event and answers with
+     * {@code session.commands.handlePendingCommand}: an {@code error} when the handler throws, and
+     * {@code Unknown command: <name>} when no handler is registered for the command.
+     */
+    private void handleCommandExecute(String requestId, String commandName, String command, String args) {
+        CommandDefinition cmd = commandName != null ? commandHandlers.get(commandName) : null
+        Map<String, Object> answer = [sessionId: sessionId, requestId: requestId] as Map<String, Object>
+        if (cmd == null || cmd.handler == null) {
+            answer.error = "Unknown command: ${commandName}".toString()
+        } else {
+            try {
+                CommandContext ctx = new CommandContext()
+                ctx.sessionId = this.sessionId
+                ctx.command = command
+                ctx.commandName = commandName
+                ctx.args = args
+                cmd.handler.call(ctx)
+            } catch (Throwable t) {
+                answer.error = errorMessage(t)
+            }
+            if (disconnected) return
         }
         try {
-            client.request('session.permissions.handlePendingPermissionRequest', response)
+            client.request('session.commands.handlePendingCommand', answer)
         } catch (Exception ignored) {
             // Connection lost or RPC error: nothing more to report.
         }
     }
 
-    private void handleCommandExecute(String requestId, String commandName, String command, String args) {
-        CommandDefinition cmd = commandHandlers.get(commandName)
-        if (!cmd || !cmd.handler) return
-
+    /**
+     * Runs the elicitation handler for an {@code elicitation.requested} event and answers with
+     * {@code session.ui.handlePendingElicitation} ({@code cancel} when the handler throws).
+     */
+    @SuppressWarnings('unchecked')
+    private void handleElicitationRequest(String requestId, Map<String, Object> data, Closure handler) {
+        Map<String, Object> resultMap
         try {
-            CommandContext ctx = new CommandContext().with {
-                it.sessionId = this.sessionId
-                it.command = command
-                it.commandName = commandName
-                it.args = args
-                it
-            }
-            cmd.handler.call(ctx)
-            client.request('session.commands.handlePendingCommand', [
-                sessionId: sessionId,
-                requestId: requestId
-            ])
-        } catch (Exception e) {
-            try {
-                client.request('session.commands.handlePendingCommand', [
-                    sessionId: sessionId,
-                    requestId: requestId,
-                    error    : e.message ?: e.toString()
-                ])
-            } catch (Exception ignored) {}
-        }
-    }
-
-    private void handleElicitationRequest(String requestId, String message, Object requestedSchema,
-                                          String mode, String elicitationSource, String url,
-                                          Map<String, Object> meta) {
-        if (!elicitationHandler) return
-
-        try {
-            ElicitationContext ctx = new ElicitationContext().with {
-                it.sessionId = this.sessionId
-                it.message = message
-                it.requestedSchema = requestedSchema
-                it.mode = mode
-                it.elicitationSource = elicitationSource
-                it.url = url
-                it.requestId = requestId
-                it.meta = meta
-                it
-            }
-            Object result = elicitationHandler.call(ctx)
-            Map<String, Object> resultMap
+            ElicitationContext ctx = new ElicitationContext()
+            ctx.sessionId = this.sessionId
+            ctx.message = data.get('message') as String
+            ctx.requestedSchema = data.get('requestedSchema')
+            ctx.mode = data.get('mode') as String
+            ctx.elicitationSource = data.get('elicitationSource') as String
+            ctx.url = data.get('url') as String
+            ctx.requestId = requestId
+            ctx.meta = data.get('_meta') instanceof Map ? (Map<String, Object>) data.get('_meta') : null
+            Object result = handler.call(ctx)
             if (result instanceof ElicitationResult) {
                 ElicitationResult er = (ElicitationResult) result
-                resultMap = [action: er.action] as Map<String, Object>
-                if (er.content) resultMap.content = er.content
+                resultMap = [action: er.action ?: 'cancel'] as Map<String, Object>
+                if (er.content != null) resultMap.content = er.content
                 if (er.meta != null) resultMap._meta = er.meta
-            } else if (result instanceof Map) {
+            } else if (result instanceof Map && ((Map) result).get('action') != null) {
                 resultMap = (Map<String, Object>) result
             } else {
                 resultMap = [action: 'cancel'] as Map<String, Object>
             }
-            client.request('session.ui.handlePendingElicitation', [
-                sessionId: sessionId,
-                requestId: requestId,
-                result   : resultMap
-            ])
-        } catch (Exception e) {
-            try {
-                client.request('session.ui.handlePendingElicitation', [
-                    sessionId: sessionId,
-                    requestId: requestId,
-                    result   : [action: 'cancel']
-                ])
-            } catch (Exception ignored) {}
+        } catch (Throwable ignored) {
+            resultMap = [action: 'cancel'] as Map<String, Object>
         }
+        if (disconnected) return
+        try {
+            client.request('session.ui.handlePendingElicitation',
+                [sessionId: sessionId, requestId: requestId, result: resultMap] as Map<String, Object>)
+        } catch (Exception ignored) {
+            // Connection lost or RPC error: nothing more to report.
+        }
+    }
+
+    /**
+     * Runs the MCP OAuth closure for an {@code mcp.oauth_required} event and answers with
+     * {@code session.mcp.oauth.handlePendingRequest} ({@code cancelled} when it throws or returns
+     * no token).
+     */
+    private void respondToMcpAuthRequest(String requestId, Map<String, Object> data, Closure handler) {
+        Map<String, Object> result
+        try {
+            Object answer = handler.maximumNumberOfParameters >= 2 ? handler.call(data, sessionId) : handler.call(data)
+            result = toMcpAuthResult(answer, data.get('runtimeRefreshSupported') == true)
+        } catch (Throwable ignored) {
+            result = [kind: 'cancelled'] as Map<String, Object>
+        }
+        if (disconnected) return
+        try {
+            client.request('session.mcp.oauth.handlePendingRequest',
+                [sessionId: sessionId, requestId: requestId, result: result] as Map<String, Object>)
+        } catch (Exception ignored) {
+            // Connection lost or RPC error: nothing more to report.
+        }
+    }
+
+    @SuppressWarnings('unchecked')
+    private static Map<String, Object> toMcpAuthResult(Object answer, boolean runtimeRefreshSupported) {
+        if (!(answer instanceof Map)) return [kind: 'cancelled'] as Map<String, Object>
+        Map<String, Object> map = (Map<String, Object>) answer
+        Object kind = map.get('kind')
+        Object token = map.get('accessToken')
+        if (kind == 'cancelled') return [kind: 'cancelled'] as Map<String, Object>
+        if (token instanceof CharSequence && token.toString()) {
+            Map<String, Object> wire = [kind: 'token', accessToken: token.toString()] as Map<String, Object>
+            if (map.get('tokenType') != null) wire.tokenType = map.get('tokenType').toString()
+            if (map.get('expiresIn') instanceof Number) wire.expiresIn = map.get('expiresIn')
+            return wire
+        }
+        if (kind == 'runtimeRefresh' && runtimeRefreshSupported) return [kind: 'runtimeRefresh'] as Map<String, Object>
+        [kind: 'cancelled'] as Map<String, Object>
     }
 
     @SuppressWarnings('unchecked')
@@ -719,19 +999,14 @@ class CopilotSession {
         if (permissionHandler == null) {
             return new PermissionRequestResult('denied-no-approval-rule-and-could-not-request-from-user')
         }
-        PermissionRequest req = new PermissionRequest()
-        if (request instanceof Map) {
-            Map<String, Object> map = (Map<String, Object>) request
-            req.kind = (String) map.kind
-            req.toolCallId = (String) map.toolCallId
-            req.details = map
-        }
+        PermissionRequest req = toPermissionRequest(request)
         Object result = permissionHandler.call(req, sessionId)
         if (result instanceof Map) {
             Map<String, Object> map = (Map<String, Object>) result
             PermissionRequestResult converted = new PermissionRequestResult(map.get('kind') as String)
             converted.rules = (List<Object>) map.get('rules')
             converted.decisionContext = (Map<String, Object>) map.get('decisionContext')
+            converted.feedback = map.get('feedback') as String
             return converted
         }
         if (result instanceof CharSequence) return new PermissionRequestResult(result.toString())

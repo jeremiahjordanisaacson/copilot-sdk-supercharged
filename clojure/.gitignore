@@ -1,0 +1,7 @@
+# Clojure CLI classpath cache
+.cpcache/
+# tools.build output
+target/
+# Conformance client build output (conformance/build.sh)
+conformance/classes/
+conformance/classpath.txt

@@ -67,7 +67,13 @@
     (some? idempotent) (assoc :idempotent idempotent)))
 
 (defn tool-invocation
-  "Construct a tool invocation context map."
+  "Construct a tool invocation context map.
+
+  The invocation passed to a tool handler also carries :request-id (the
+  runtime's pending request id) and :report-progress, a (fn [message]) that
+  reports progress for the running call (experimental).  Reporting is
+  best-effort: failures are ignored, and calls made after the handler
+  returned or the session disconnected do nothing."
   [session-id tool-call-id tool-name arguments]
   {:session-id   session-id
    :tool-call-id tool-call-id
@@ -155,7 +161,16 @@
     :default-provider (string; on resume an explicit nil clears it)
     :capi (see `capi-config`)
     :on-shell-authentication-request (fn [request] -> value string or nil)
-    :store-memory (fn [memory] ...)"
+    :store-memory (fn [memory] ...)
+
+  v3.2.0 keys:
+    :commands (vector of `command-definition` maps; each :handler runs for
+               the command.execute events of its :name)
+    :on-elicitation-request (fn [context] -> `elicitation-result`)
+    :extension-sources (see `extension-sources`; only the set keys are sent)
+    :extension-paths (vector of standalone extension module paths; sent
+                      whenever supplied, including [])
+    :host-policy-pre-check (experimental; see `host-policy-pre-check-options`)"
   [& {:as opts}]
   (or opts {}))
 
@@ -229,9 +244,12 @@
 
 (defn permission-result
   "Construct a permission result map.
-  `kind` is one of :approved :denied-by-rules
-   :denied-no-approval-rule-and-could-not-request-from-user
-   :denied-interactively-by-user
+  `kind` is one of :approve-once :approve-for-session :approve-for-location
+   :reject (optional :feedback) :user-not-available, or :no-result to leave
+   the request unanswered.  The legacy kinds :approved, :denied-by-rules,
+   :denied-no-approval-rule-and-could-not-request-from-user, and
+   :denied-interactively-by-user are still accepted and sent as
+   approve-once and reject.
   Optional :decision-context (opaque map emitted as decisionContext)."
   [kind & {:as extra}]
   (let [decision-context (:decision-context extra)
@@ -415,13 +433,19 @@
   `command` - command string
   `args`    - vector of argument strings
   `tools`   - vector of tool name strings (or [\"*\"] for all)
-  Optional: :type :timeout :env :cwd"
+  Optional: :type :timeout :env :cwd
+            :defer-tools - \"never\" keeps the server's tools in the model's
+                           initial tool list even when tool search is
+                           enabled; \"auto\" lets the runtime defer them
+                           behind tool search; unset uses the runtime
+                           default (see `mcp-defer-tools-modes`)"
   [command args tools & {:as opts}]
   (cond-> {:command command :args args :tools tools}
     (:type opts)    (assoc :type (name (:type opts)))
     (:timeout opts) (assoc :timeout (:timeout opts))
     (:env opts)     (assoc :env (:env opts))
-    (:cwd opts)     (assoc :cwd (:cwd opts))))
+    (:cwd opts)     (assoc :cwd (:cwd opts))
+    (:defer-tools opts) (assoc :deferTools (name (:defer-tools opts)))))
 
 (defn mcp-remote-server-config
   "Create a remote MCP server configuration.
@@ -429,11 +453,18 @@
   `type`  - :http or :sse
   `url`   - remote server URL
   `tools` - vector of tool name strings
-  Optional: :timeout :headers"
+  Optional: :timeout :headers
+            :defer-tools - \"auto\" or \"never\" (see `mcp-local-server-config`)"
   [type url tools & {:as opts}]
   (cond-> {:type (name type) :url url :tools tools}
     (:timeout opts) (assoc :timeout (:timeout opts))
-    (:headers opts) (assoc :headers (:headers opts))))
+    (:headers opts) (assoc :headers (:headers opts))
+    (:defer-tools opts) (assoc :deferTools (name (:defer-tools opts)))))
+
+(def mcp-defer-tools-modes
+  "Values of an MCP server's :defer-tools option (wire deferTools)."
+  {:auto  "auto"
+   :never "never"})
 
 ;; ============================================================================
 ;; Custom agent configuration
@@ -1255,6 +1286,109 @@
    :login            (:login m)
    :status-message   (:statusMessage m)})
 
+;; ============================================================================
+;; v3.2.0 constructors (tool progress, MCP deferral, extension sources,
+;; host policy pre-check)
+;; ============================================================================
+
+(defn extension-sources
+  "Construct the :extension-sources session option (wire extensionSources):
+  which extension discovery sources the runtime uses.  Optional booleans
+  :user, :project, and :plugins; only the keys you pass are sent, for example
+  (extension-sources :plugins false) excludes plugin extension processes.
+  It neither enables extensions nor grants trust, and warm resumes cannot
+  change source overrides."
+  [& {:keys [user project plugins]}]
+  (cond-> {}
+    (some? user)    (assoc :user user)
+    (some? project) (assoc :project project)
+    (some? plugins) (assoc :plugins plugins)))
+
+(defn host-policy-pre-check-options
+  "Construct the :host-policy-pre-check session option (experimental).
+
+  `policy-revision` - host policy revision, an integer from 0 to 2^53-1
+  `on-request`      - (fn [request] -> {:decision \"approve\"|\"defer\"
+                                        :policy-revision n})
+                      or just the decision string; `request` is a
+                      `host-policy-pre-check-request` map.  The fn must
+                      decide without prompting or side effects: \"approve\"
+                      lets the request proceed, \"defer\" hands it to the
+                      normal Assisted Permissions flow.
+
+  After create/resume the SDK enables the pre-check when the runtime reports
+  the capability.  It is never sent in the session payload; re-supply it on
+  resume.  Unsupported and remote runtimes ignore it."
+  [policy-revision on-request]
+  {:policy-revision policy-revision :on-request on-request})
+
+(defn host-policy-pre-check-request
+  "Parse a hostPolicy.preCheck request (experimental) into the map passed to
+  the :on-request fn: :session-id :request-id :permission-request
+  :prompt-request :policy-revision and, when sent, :agent-mode.
+  :permission-request and :prompt-request have the shapes of
+  permission.requested's :permissionRequest and :promptRequest."
+  [m]
+  (cond-> {:session-id         (:sessionId m)
+           :request-id         (:requestId m)
+           :permission-request (:permissionRequest m)
+           :prompt-request     (:promptRequest m)
+           :policy-revision    (:policyRevision m)}
+    (some? (:agentMode m)) (assoc :agent-mode (:agentMode m))))
+
+(defn host-policy-pre-check-result
+  "The hostPolicy.preCheck answer {:decision :policyRevision} for the
+  :on-request fn's return value: a map with :decision and :policy-revision
+  (or :policyRevision), or a bare decision string or keyword, answered with
+  `request-revision`.  Throws for a decision other than approve or defer."
+  [result request-revision]
+  (let [result   (if (map? result) result {:decision result})
+        decision (some-> (:decision result) name)]
+    (when-not (#{"approve" "defer"} decision)
+      (throw (ex-info (str "Invalid host policy pre-check decision: " (pr-str (:decision result))
+                           " (expected \"approve\" or \"defer\")")
+                      {:decision (:decision result)})))
+    {:decision       decision
+     :policyRevision (or (:policy-revision result) (:policyRevision result) request-revision)}))
+
+(defn permissions-configure-params
+  "Construct PermissionsConfigureParams for
+  `copilot.session/configure-permissions!` (experimental).  Every key is
+  optional and only the keys you pass are sent:
+    :host-policy-pre-check {:enabled bool :policy-revision n}
+    :approve-all-tool-permission-requests bool
+    :approve-all-read-permission-requests bool
+    :assisted-approval-instructions string
+    :host-policy-permission-handler bool"
+  [& {:keys [host-policy-pre-check approve-all-tool-permission-requests
+             approve-all-read-permission-requests assisted-approval-instructions
+             host-policy-permission-handler]}]
+  (cond-> {}
+    (some? host-policy-pre-check)
+    (assoc :hostPolicyPreCheck {:enabled        (boolean (:enabled host-policy-pre-check))
+                                :policyRevision (:policy-revision host-policy-pre-check)})
+    (some? approve-all-tool-permission-requests)
+    (assoc :approveAllToolPermissionRequests approve-all-tool-permission-requests)
+    (some? approve-all-read-permission-requests)
+    (assoc :approveAllReadPermissionRequests approve-all-read-permission-requests)
+    (some? assisted-approval-instructions)
+    (assoc :assistedApprovalInstructions assisted-approval-instructions)
+    (some? host-policy-permission-handler)
+    (assoc :hostPolicyPermissionHandler host-policy-permission-handler)))
+
+(def tool-execution-progress-event
+  "Event type of the runtime's tool progress events.  Their :data has
+  :toolCallId and :progressMessage (the message reported verbatim)."
+  "tool.execution_progress")
+
+(defn event-occurred-at
+  "The event envelope's :occurredAt (ISO 8601 string), or nil.  It is set on
+  copies of events recorded later, such as a sub-agent's event forwarded to
+  its parent: :timestamp is when the copy was recorded and :occurredAt when
+  the event originally happened."
+  [event]
+  (:occurredAt event))
+
 ;; ---------------------------------------------------------------------------
 ;; Session Event Envelope
 ;; ---------------------------------------------------------------------------
@@ -1262,6 +1396,8 @@
 ;;   :type      - event type string (e.g. "assistant.message")
 ;;   :id        - unique event UUID
 ;;   :timestamp - ISO 8601 timestamp
+;;   :occurredAt - ISO 8601 time the event originally happened, on copies
+;;                 recorded later (or nil); see `event-occurred-at`
 ;;   :parentId  - UUID of preceding event (or nil)
 ;;   :agentId   - sub-agent identifier (or nil for root agent)
 ;;   :ephemeral - boolean, true if transient
