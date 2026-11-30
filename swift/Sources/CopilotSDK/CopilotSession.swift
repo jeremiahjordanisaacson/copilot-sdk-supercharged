@@ -30,7 +30,7 @@ public actor CopilotSession {
     public let sessionId: String
 
     /// Path to the session workspace directory when infinite sessions are enabled.
-    public let workspacePath: String?
+    public private(set) var workspacePath: String?
 
     private let rpcClient: JsonRpcClient
     private var eventHandlers: [UUID: SessionEventHandler] = [:]
@@ -42,7 +42,16 @@ public actor CopilotSession {
     private var exitPlanModeHandler: ExitPlanModeHandler?
     private var shellAuthenticationHandler: ShellAuthenticationHandler?
     private var memoryStoreHandler: MemoryStoreHandler?
+    private var elicitationHandler: ElicitationHandler?
+    private var commandHandlers: [String: CommandHandler] = [:]
+    private var mcpAuthHandler: McpAuthHandler?
+    private var hostPolicyPreCheckHandler: HostPolicyPreCheckHandler?
     private var pendingShellAuthentications: [String: ShellAuthenticationGate] = [:]
+    /// External tool calls this session is running, keyed by request id, until answered.
+    private var pendingExternalTools: [String: PendingExternalTool] = [:]
+    private var pendingHostPolicyPreChecks: [UUID: Task<HostPolicyPreCheckResult, Error>] = [:]
+    /// Delivers events to `dispatchEvent` one at a time, in arrival order.
+    private nonisolated let eventContinuation: AsyncStream<SessionEvent>.Continuation
     private var onClose: (@Sendable () async -> Void)?
     private var isClosed = false
 
@@ -57,11 +66,29 @@ public actor CopilotSession {
         self.sessionId = sessionId
         self.rpcClient = rpcClient
         self.workspacePath = workspacePath
+        var continuation: AsyncStream<SessionEvent>.Continuation?
+        let events = AsyncStream<SessionEvent> { continuation = $0 }
+        self.eventContinuation = continuation!
+        Task { [weak self] in
+            for await event in events {
+                guard let session = self else { break }
+                await session.dispatchEvent(event)
+            }
+        }
+    }
+
+    deinit {
+        eventContinuation.finish()
     }
 
     /// Sets the callback invoked once when the session is detached or destroyed.
     func setOnClose(_ handler: @escaping @Sendable () async -> Void) {
         onClose = handler
+    }
+
+    /// Records the workspace path reported by `session.create` / `session.resume`.
+    func setWorkspacePath(_ path: String?) {
+        workspacePath = path
     }
 
     // MARK: - Send Message
@@ -236,10 +263,36 @@ public actor CopilotSession {
         }
     }
 
+    /// Subscribes to tool progress (`tool.execution_progress` events), which the runtime
+    /// emits for each `ToolInvocation.reportProgress(_:)` call. Experimental.
+    ///
+    /// - Parameter handler: Receives each progress report in order.
+    /// - Returns: An ID that can be used to unsubscribe via `removeEventHandler`.
+    @discardableResult
+    public func onToolProgress(
+        _ handler: @escaping @Sendable (ToolExecutionProgressData) -> Void
+    ) -> UUID {
+        return on(SessionEventTypes.toolExecutionProgress) { event in
+            if let data = ToolExecutionProgressData.from(event) {
+                handler(data)
+            }
+        }
+    }
+
     // MARK: - Event Dispatch (Internal)
 
-    /// Dispatches an event to all registered handlers.
+    /// Queues an event for in-order dispatch without waiting for the handlers, so the
+    /// transport keeps reading while they run.
+    nonisolated func enqueueEvent(_ event: SessionEvent) {
+        eventContinuation.yield(event)
+    }
+
+    /// Dispatches an event to all registered handlers. Requests the runtime broadcasts as
+    /// events (external tools, permissions, elicitation, commands, MCP OAuth) are answered
+    /// first, on tasks of their own.
     func dispatchEvent(_ event: SessionEvent) {
+        handleBroadcastEvent(event)
+
         // Dispatch to typed handlers
         if let typed = typedEventHandlers[event.type] {
             for handler in typed.values {
@@ -251,6 +304,316 @@ public actor CopilotSession {
         for handler in eventHandlers.values {
             handler(event)
         }
+    }
+
+    // MARK: - Broadcast Requests (Internal)
+    //
+    // SDK protocol 4 runtimes never send `tool.call` or `permission.request` requests: tool
+    // calls, permission prompts, elicitations, slash commands and MCP OAuth prompts reach
+    // every attached client as session events, and the client that owns the handler answers
+    // with the matching `session.*.handlePending*` RPC.
+
+    private func handleBroadcastEvent(_ event: SessionEvent) {
+        if isClosed { return }
+        let data = event.data
+        switch event.type {
+        case "external_tool.requested":
+            // Tools this client does not own belong to another connection: never answer them.
+            if let hasHandler = data["hasHandler"] as? Bool, !hasHandler { return }
+            guard let requestId = data["requestId"] as? String,
+                let toolName = data["toolName"] as? String,
+                let handler = toolHandlers[toolName],
+                pendingExternalTools[requestId] == nil
+            else { return }
+            let call = ExternalToolCall(
+                requestId: requestId,
+                toolName: toolName,
+                toolCallId: data["toolCallId"] as? String ?? "",
+                arguments: data["arguments"]
+            )
+            let pending = PendingExternalTool()
+            pendingExternalTools[requestId] = pending
+            pending.task = Task { await self.runExternalTool(call, handler: handler, pending: pending) }
+
+        case "external_tool.completed":
+            // The runtime settled a call this client has not answered yet: stop it.
+            guard let requestId = data["requestId"] as? String,
+                let pending = pendingExternalTools.removeValue(forKey: requestId)
+            else { return }
+            pending.task?.cancel()
+
+        case "permission.requested":
+            if data["resolvedByHook"] as? Bool == true { return }
+            guard let handler = permissionHandler, let requestId = data["requestId"] as? String
+            else { return }
+            let permissionRequest = data["permissionRequest"] as? [String: Any] ?? [:]
+            let request = PermissionRequest(
+                kind: permissionRequest["kind"] as? String ?? "unknown",
+                toolCallId: permissionRequest["toolCallId"] as? String,
+                rawData: permissionRequest,
+                requestId: requestId,
+                promptRequest: data["promptRequest"] as? [String: Any],
+                agentMode: data["agentMode"] as? String,
+                permissionMode: data["permissionMode"] as? String,
+                ownerSessionId: data["ownerSessionId"] as? String,
+                programToolCallId: data["programToolCallId"] as? String,
+                assistedApprovalAssessment: data["assistedApprovalAssessment"] as? [String: Any]
+            )
+            Task { await self.runPermissionHandler(handler, request: request, requestId: requestId) }
+
+        case "elicitation.requested":
+            guard let handler = elicitationHandler, let requestId = data["requestId"] as? String
+            else { return }
+            let context = ElicitationContext(
+                sessionId: sessionId,
+                message: data["message"] as? String ?? "",
+                requestedSchema: (data["requestedSchema"] as? [String: Any])?.mapValues {
+                    AnyCodable($0)
+                },
+                mode: data["mode"] as? String,
+                elicitationSource: data["elicitationSource"] as? String,
+                url: data["url"] as? String,
+                requestId: requestId,
+                meta: (data["_meta"] as? [String: Any])?.mapValues { AnyCodable($0) }
+            )
+            Task { await self.runElicitationHandler(handler, context: context, requestId: requestId) }
+
+        case "command.execute":
+            guard let requestId = data["requestId"] as? String else { return }
+            let context = CommandContext(
+                sessionId: sessionId,
+                command: data["command"] as? String ?? "",
+                commandName: data["commandName"] as? String ?? "",
+                args: data["args"] as? String ?? ""
+            )
+            let handler = commandHandlers[context.commandName]
+            Task { await self.runCommandHandler(handler, context: context, requestId: requestId) }
+
+        case "mcp.oauth_required":
+            guard let handler = mcpAuthHandler, let requestId = data["requestId"] as? String
+            else { return }
+            Task { await self.runMcpAuthHandler(handler, requestId: requestId) }
+
+        default:
+            break
+        }
+    }
+
+    /// Takes ownership of an external tool call so this invocation alone answers it. Done
+    /// before the answer is sent: the runtime can broadcast `external_tool.completed` for the
+    /// request before the answer's own response arrives.
+    private func claimExternalTool(_ requestId: String, _ pending: PendingExternalTool) -> Bool {
+        guard !isClosed, pendingExternalTools[requestId] === pending else { return false }
+        pendingExternalTools.removeValue(forKey: requestId)
+        return true
+    }
+
+    /// Runs a tool handler for `external_tool.requested` and answers with
+    /// `session.tools.handlePendingToolCall` (`result`, or `error` when the handler throws).
+    /// A `{success: false}` answer (another client answered first) is not an error.
+    private func runExternalTool(
+        _ call: ExternalToolCall, handler: ToolHandler, pending: PendingExternalTool
+    ) async {
+        let requestId = call.requestId
+        defer {
+            if pendingExternalTools[requestId] === pending {
+                pendingExternalTools.removeValue(forKey: requestId)
+            }
+        }
+        let reporter = ToolProgressReporter { [weak self] message in
+            await self?.sendToolProgress(requestId: requestId, message: message)
+        }
+        let invocation = ToolInvocation(
+            sessionId: sessionId,
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            arguments: call.arguments,
+            requestId: requestId,
+            progressReporter: reporter
+        )
+
+        var claimed = false
+        var errorMessage: String
+        do {
+            let rawResult: Any?
+            do {
+                rawResult = try await handler(call.arguments, invocation)
+            } catch {
+                reporter.disable()
+                throw error
+            }
+            reporter.disable()
+            guard let result = encodeToDictionary(Self.normalizeToolResult(rawResult)) else {
+                throw CopilotError.operationFailed("failed to serialize the tool result")
+            }
+            guard claimExternalTool(requestId, pending) else { return }
+            claimed = true
+            _ = try await rpcClient.sendRequest(
+                method: "session.tools.handlePendingToolCall",
+                params: ["sessionId": sessionId, "requestId": requestId, "result": result])
+            return
+        } catch {
+            errorMessage = Self.errorMessage(error)
+        }
+
+        if claimed {
+            // The result never reached the runtime, which still waits on the call.
+            if isClosed { return }
+        } else if !claimExternalTool(requestId, pending) {
+            return
+        }
+        // Handler errors are initial answers: retry a failed delivery once, but never retry
+        // the fallback after a failed result delivery.
+        for attempt in 0..<(claimed ? 1 : 2) {
+            do {
+                _ = try await rpcClient.sendRequest(
+                    method: "session.tools.handlePendingToolCall",
+                    params: ["sessionId": sessionId, "requestId": requestId, "error": errorMessage])
+                return
+            } catch {
+                if claimed || attempt > 0 || isClosed { return }
+                errorMessage = Self.errorMessage(error)
+            }
+        }
+    }
+
+    /// Best-effort `session.tools.reportProgress`; failures never reach the tool handler.
+    private func sendToolProgress(requestId: String, message: String) async {
+        if isClosed { return }
+        _ = try? await rpcClient.sendRequest(
+            method: "session.tools.reportProgress",
+            params: ["sessionId": sessionId, "requestId": requestId, "message": message])
+    }
+
+    /// Runs the permission handler for `permission.requested` and answers with
+    /// `session.permissions.handlePendingPermissionRequest`. A handler error answers
+    /// `user-not-available`; `no-result` leaves the request unanswered.
+    private func runPermissionHandler(
+        _ handler: PermissionHandler, request: PermissionRequest, requestId: String
+    ) async {
+        do {
+            let decision = try await handler(request, sessionId)
+            guard let result = decision.toWireResult(), !isClosed else { return }
+            _ = try await rpcClient.sendRequest(
+                method: "session.permissions.handlePendingPermissionRequest",
+                params: ["sessionId": sessionId, "requestId": requestId, "result": result])
+        } catch {
+            if isClosed { return }
+            _ = try? await rpcClient.sendRequest(
+                method: "session.permissions.handlePendingPermissionRequest",
+                params: [
+                    "sessionId": sessionId, "requestId": requestId,
+                    "result": ["kind": "user-not-available"],
+                ])
+        }
+    }
+
+    /// Runs the elicitation handler for `elicitation.requested` and answers with
+    /// `session.ui.handlePendingElicitation`; a handler error answers `cancel`.
+    private func runElicitationHandler(
+        _ handler: ElicitationHandler, context: ElicitationContext, requestId: String
+    ) async {
+        do {
+            let answer = try await handler(context)
+            var result: [String: Any] = ["action": answer.action]
+            if let content = answer.content { result["content"] = content.mapValues { $0.value } }
+            if let meta = answer.meta { result["_meta"] = meta.mapValues { $0.value } }
+            if isClosed { return }
+            _ = try await rpcClient.sendRequest(
+                method: "session.ui.handlePendingElicitation",
+                params: ["sessionId": sessionId, "requestId": requestId, "result": result])
+        } catch {
+            if isClosed { return }
+            _ = try? await rpcClient.sendRequest(
+                method: "session.ui.handlePendingElicitation",
+                params: [
+                    "sessionId": sessionId, "requestId": requestId,
+                    "result": ["action": "cancel"],
+                ])
+        }
+    }
+
+    /// Runs the slash command handler for `command.execute` and answers with
+    /// `session.commands.handlePendingCommand` (with `error` when it fails or is unknown).
+    private func runCommandHandler(
+        _ handler: CommandHandler?, context: CommandContext, requestId: String
+    ) async {
+        guard let handler = handler else {
+            _ = try? await rpcClient.sendRequest(
+                method: "session.commands.handlePendingCommand",
+                params: [
+                    "sessionId": sessionId, "requestId": requestId,
+                    "error": "Unknown command: \(context.commandName)",
+                ])
+            return
+        }
+        do {
+            try await handler(context)
+            if isClosed { return }
+            _ = try await rpcClient.sendRequest(
+                method: "session.commands.handlePendingCommand",
+                params: ["sessionId": sessionId, "requestId": requestId])
+        } catch {
+            if isClosed { return }
+            _ = try? await rpcClient.sendRequest(
+                method: "session.commands.handlePendingCommand",
+                params: [
+                    "sessionId": sessionId, "requestId": requestId,
+                    "error": Self.errorMessage(error),
+                ])
+        }
+    }
+
+    /// Runs `SessionConfig.onMcpAuthRequest` for `mcp.oauth_required` and answers with
+    /// `session.mcp.oauth.handlePendingRequest`: the token, or `cancelled` when the handler
+    /// throws or returns an empty token.
+    private func runMcpAuthHandler(_ handler: McpAuthHandler, requestId: String) async {
+        var result: [String: Any] = ["kind": "cancelled"]
+        if let token = try? await handler(ProviderTokenArgs(sessionId: sessionId)), !token.isEmpty {
+            result = ["kind": "token", "accessToken": token]
+        }
+        if isClosed { return }
+        _ = try? await rpcClient.sendRequest(
+            method: "session.mcp.oauth.handlePendingRequest",
+            params: ["sessionId": sessionId, "requestId": requestId, "result": result])
+    }
+
+    /// A non-empty description of `error` for `error` answers.
+    static func errorMessage(_ error: Error) -> String {
+        let message: String
+        if let rpcError = error as? JsonRpcError {
+            message = rpcError.message
+        } else {
+            message = error.localizedDescription
+        }
+        return message.isEmpty ? "Error" : message
+    }
+
+    /// Converts a tool handler's return value to the tool result object sent to the runtime.
+    static func normalizeToolResult(_ result: Any?) -> ToolResultObject {
+        guard let result = result else {
+            return ToolResultObject(
+                textResultForLlm: "Tool returned no result",
+                resultType: .failure,
+                error: "tool returned no result"
+            )
+        }
+        if let resultObj = result as? ToolResultObject {
+            return resultObj
+        }
+        if let toolResult = result as? ToolResult {
+            return toolResult.toResultObject()
+        }
+        if let str = result as? String {
+            return ToolResultObject(textResultForLlm: str, resultType: .success)
+        }
+        if JSONSerialization.isValidJSONObject(result),
+            let data = try? JSONSerialization.data(withJSONObject: result, options: []),
+            let str = String(data: data, encoding: .utf8)
+        {
+            return ToolResultObject(textResultForLlm: str, resultType: .success)
+        }
+        return ToolResultObject(textResultForLlm: String(describing: result), resultType: .success)
     }
 
     // MARK: - Tool Registration (Internal)
@@ -275,25 +638,51 @@ public actor CopilotSession {
         permissionHandler = handler
     }
 
-    /// Handles a permission request from the server.
-    func handlePermissionRequest(_ requestData: [String: Any]) async throws
-        -> PermissionRequestResult
+    // MARK: - Elicitation, Commands and MCP OAuth (Internal)
+
+    /// Registers the elicitation handler (`elicitation.requested`).
+    func registerElicitationHandler(_ handler: ElicitationHandler?) {
+        elicitationHandler = handler
+    }
+
+    /// Registers slash command handlers keyed by command name (`command.execute`).
+    func registerCommands(_ commands: [CommandDefinition]) {
+        commandHandlers.removeAll()
+        for command in commands {
+            commandHandlers[command.name] = command.handler
+        }
+    }
+
+    /// Registers the MCP OAuth handler (`mcp.oauth_required`).
+    func registerMcpAuthHandler(_ handler: McpAuthHandler?) {
+        mcpAuthHandler = handler
+    }
+
+    // MARK: - Host Policy Pre-Check (Internal)
+
+    /// Registers the `hostPolicy.preCheck` callback.
+    func registerHostPolicyPreCheck(_ handler: HostPolicyPreCheckHandler?) {
+        hostPolicyPreCheckHandler = handler
+    }
+
+    /// Whether a `hostPolicy.preCheck` callback is registered.
+    func hasHostPolicyPreCheck() -> Bool {
+        hostPolicyPreCheckHandler != nil && !isClosed
+    }
+
+    /// Answers a `hostPolicy.preCheck` request with the registered callback. Closing the
+    /// session cancels the callback.
+    func handleHostPolicyPreCheck(_ request: HostPolicyPreCheckRequest) async throws
+        -> HostPolicyPreCheckResult
     {
-        guard let handler = permissionHandler else {
-            return .denied
+        guard let handler = hostPolicyPreCheckHandler, !isClosed else {
+            throw JsonRpcError(code: -32600, message: "Host policy pre-check owner is unavailable")
         }
-
-        let request = PermissionRequest(
-            kind: requestData["kind"] as? String ?? "unknown",
-            toolCallId: requestData["toolCallId"] as? String,
-            rawData: requestData
-        )
-
-        do {
-            return try await handler(request, sessionId)
-        } catch {
-            return .denied
-        }
+        let id = UUID()
+        let task = Task { try await handler(request) }
+        pendingHostPolicyPreChecks[id] = task
+        defer { pendingHostPolicyPreChecks.removeValue(forKey: id) }
+        return try await task.value
     }
 
     // MARK: - User Input Handler (Internal)
@@ -587,6 +976,23 @@ public actor CopilotSession {
     /// Clears local state, resolves pending prompts, and notifies the owning client.
     private func releaseResources() async {
         if isClosed { return }
+        clearLocalState()
+        let close = onClose
+        onClose = nil
+        await close?()
+    }
+
+    /// Closes the session locally without notifying the client, for a session whose
+    /// `session.create` / `session.resume` failed.
+    func discard() {
+        if isClosed { return }
+        clearLocalState()
+        onClose = nil
+    }
+
+    /// Marks the session closed, drops every handler, and stops pending callbacks: running
+    /// tool handlers are cancelled and never answered, and progress reports stop.
+    private func clearLocalState() {
         isClosed = true
         eventHandlers.removeAll()
         typedEventHandlers.removeAll()
@@ -597,13 +1003,23 @@ public actor CopilotSession {
         exitPlanModeHandler = nil
         shellAuthenticationHandler = nil
         memoryStoreHandler = nil
+        elicitationHandler = nil
+        commandHandlers.removeAll()
+        mcpAuthHandler = nil
+        hostPolicyPreCheckHandler = nil
         for gate in pendingShellAuthentications.values {
             gate.cancel()
         }
         pendingShellAuthentications.removeAll()
-        let close = onClose
-        onClose = nil
-        await close?()
+        for pending in pendingExternalTools.values {
+            pending.task?.cancel()
+        }
+        pendingExternalTools.removeAll()
+        for task in pendingHostPolicyPreChecks.values {
+            task.cancel()
+        }
+        pendingHostPolicyPreChecks.removeAll()
+        eventContinuation.finish()
     }
 
     // MARK: - Abort
@@ -617,6 +1033,52 @@ public actor CopilotSession {
             method: "session.abort",
             params: ["sessionId": sessionId]
         )
+    }
+
+    // MARK: - Tools, Permissions and Commands RPCs
+
+    /// Reports progress for a pending external tool call (`session.tools.reportProgress`).
+    /// Tool handlers normally use `ToolInvocation.reportProgress(_:)`, which never throws;
+    /// this raw wrapper reports failures, including `JsonRpcError.isMethodNotFound` on
+    /// runtimes without the method. Experimental.
+    ///
+    /// - Parameters:
+    ///   - requestId: The `requestId` of the `external_tool.requested` event.
+    ///   - message: Progress text, emitted verbatim as `tool.execution_progress`.
+    public func reportToolProgress(requestId: String, message: String) async throws {
+        _ = try await rpcClient.sendRequest(
+            method: "session.tools.reportProgress",
+            params: ["sessionId": sessionId, "requestId": requestId, "message": message])
+    }
+
+    /// Returns the session's permission capabilities (`session.permissions.getCapabilities`).
+    /// Experimental.
+    public func getPermissionCapabilities() async throws -> PermissionsCapabilities {
+        let result = try await rpcClient.sendRequest(
+            method: "session.permissions.getCapabilities", params: ["sessionId": sessionId])
+        return PermissionsCapabilities.from(result)
+    }
+
+    /// Applies a patch of permission policy fields (`session.permissions.configure`); unset
+    /// fields stay unchanged. Experimental.
+    ///
+    /// - Returns: The runtime's `success` flag.
+    @discardableResult
+    public func configurePermissions(_ params: PermissionsConfigureParams) async throws -> Bool {
+        return try await configurePermissions(params.toWireFormat())
+    }
+
+    /// Applies raw `session.permissions.configure` parameters (any `PermissionsConfigureParams`
+    /// field of the runtime schema, for example `rules`, `paths`, or `urls`). Experimental.
+    ///
+    /// - Returns: The runtime's `success` flag.
+    @discardableResult
+    public func configurePermissions(_ params: [String: Any]) async throws -> Bool {
+        var wire = params
+        wire["sessionId"] = sessionId
+        let result = try await rpcClient.sendRequest(
+            method: "session.permissions.configure", params: wire)
+        return result["success"] as? Bool ?? false
     }
 
     // MARK: - Model, Policy, and Permission Controls
@@ -665,6 +1127,20 @@ public actor CopilotSession {
             reason: result["reason"] as? String
         )
     }
+}
+
+/// An external tool call this session is running; the task is cancelled when the runtime
+/// settles the call first or the session closes.
+private final class PendingExternalTool: @unchecked Sendable {
+    var task: Task<Void, Never>?
+}
+
+/// The `external_tool.requested` fields a tool handler needs.
+private struct ExternalToolCall: @unchecked Sendable {
+    let requestId: String
+    let toolName: String
+    let toolCallId: String
+    let arguments: Any?
 }
 
 /// Resolves a pending shell authentication request exactly once, whether the handler

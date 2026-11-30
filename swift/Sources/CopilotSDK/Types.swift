@@ -89,12 +89,67 @@ public struct ToolInvocation: Sendable {
     public let toolCallId: String
     public let toolName: String
     public let arguments: Any? // The decoded JSON arguments
+    /// Runtime request id of this call (the `requestId` of the `external_tool.requested`
+    /// event), the key `session.tools.handlePendingToolCall` answers. Nil for invocations
+    /// created outside the SDK. Experimental.
+    public let requestId: String?
+    let progressReporter: ToolProgressReporter?
 
     public init(sessionId: String, toolCallId: String, toolName: String, arguments: Any?) {
+        self.init(
+            sessionId: sessionId, toolCallId: toolCallId, toolName: toolName,
+            arguments: arguments, requestId: nil, progressReporter: nil)
+    }
+
+    init(
+        sessionId: String, toolCallId: String, toolName: String, arguments: Any?,
+        requestId: String?, progressReporter: ToolProgressReporter?
+    ) {
         self.sessionId = sessionId
         self.toolCallId = toolCallId
         self.toolName = toolName
         self.arguments = arguments
+        self.requestId = requestId
+        self.progressReporter = progressReporter
+    }
+
+    /// Reports progress for this call while its handler runs (`session.tools.reportProgress`).
+    /// The runtime emits a `tool.execution_progress` session event with this call's
+    /// `toolCallId` and `message` verbatim (`progressMessage`). Experimental.
+    ///
+    /// Best effort: delivery failures (including runtimes that do not implement the method)
+    /// are ignored and never fail the tool call. After the handler returns or throws, after
+    /// the session is closed, and for invocations created outside the SDK, this does nothing.
+    public func reportProgress(_ message: String) async {
+        await progressReporter?.report(message)
+    }
+}
+
+/// Sends progress for one tool call until it is disabled when the handler finishes.
+final class ToolProgressReporter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var send: (@Sendable (String) async -> Void)?
+
+    init(send: @escaping @Sendable (String) async -> Void) {
+        self.send = send
+    }
+
+    func report(_ message: String) async {
+        guard let send = currentSend() else { return }
+        await send(message)
+    }
+
+    /// Makes every later `report` a no-op.
+    func disable() {
+        lock.lock()
+        send = nil
+        lock.unlock()
+    }
+
+    private func currentSend() -> (@Sendable (String) async -> Void)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return send
     }
 }
 
@@ -133,8 +188,10 @@ public struct Tool: Sendable {
     }
 
     /// Converts the tool definition to a dictionary suitable for sending over JSON-RPC.
+    /// Every `Tool` carries a handler, so it is declared with `hasHandler: true`: the runtime
+    /// then broadcasts its calls as `external_tool.requested` events for this client to answer.
     func toWireFormat() -> [String: Any] {
-        var dict: [String: Any] = ["name": name]
+        var dict: [String: Any] = ["name": name, "hasHandler": true]
         if let description = description {
             dict["description"] = description
         }
@@ -246,42 +303,125 @@ public struct SystemMessageConfig: Codable, Sendable {
 
 // MARK: - Permission Types
 
-/// A permission request from the server.
+/// A permission request from the server (the `permission.requested` session event).
 public struct PermissionRequest: Sendable {
+    /// Request kind, for example `custom-tool`, `read`, `write`, `shell`, `url`, or `mcp`.
     public let kind: String
     public let toolCallId: String?
+    /// The full `permissionRequest` object, including kind-specific fields.
     public let rawData: [String: Any]
+    /// Runtime id of the pending request (answered with
+    /// `session.permissions.handlePendingPermissionRequest`). Nil when created manually.
+    public let requestId: String?
+    /// The user-facing gate (`promptRequest`), when the runtime sent one.
+    public let promptRequest: [String: Any]?
+    /// Agent mode captured for the request (for example `"interactive"`), when sent.
+    public let agentMode: String?
+    /// Permission mode of the session when the request was made, when sent.
+    public let permissionMode: String?
+    /// Session that owns the request (differs for sub-agent requests), when sent.
+    public let ownerSessionId: String?
+    /// Tool call id inside a program tool run, when the request came from one.
+    public let programToolCallId: String?
+    /// Assisted-approval assessment (`assistedApprovalAssessment`), when sent.
+    public let assistedApprovalAssessment: [String: Any]?
 
-    public init(kind: String, toolCallId: String? = nil, rawData: [String: Any] = [:]) {
+    public init(
+        kind: String,
+        toolCallId: String? = nil,
+        rawData: [String: Any] = [:],
+        requestId: String? = nil,
+        promptRequest: [String: Any]? = nil,
+        agentMode: String? = nil,
+        permissionMode: String? = nil,
+        ownerSessionId: String? = nil,
+        programToolCallId: String? = nil,
+        assistedApprovalAssessment: [String: Any]? = nil
+    ) {
         self.kind = kind
         self.toolCallId = toolCallId
         self.rawData = rawData
+        self.requestId = requestId
+        self.promptRequest = promptRequest
+        self.agentMode = agentMode
+        self.permissionMode = permissionMode
+        self.ownerSessionId = ownerSessionId
+        self.programToolCallId = programToolCallId
+        self.assistedApprovalAssessment = assistedApprovalAssessment
     }
 }
 
 /// The result of a permission decision.
+///
+/// SDK protocol 4 decision kinds: `approve-once`, `approve-for-session`,
+/// `approve-for-location` (needs approval details this type does not model), `reject`
+/// (with optional `feedback`), and `user-not-available`. `no-result` leaves the request
+/// unanswered (another client may answer it). The legacy kinds stay accepted and are mapped
+/// on the wire: `approved` becomes `approve-once` and every `denied-*` kind becomes `reject`.
 public struct PermissionRequestResult: Codable, Sendable {
     public let kind: String
+    /// Legacy rules field; not sent under SDK protocol 4.
     public let rules: [AnyCodable]?
+    /// Optional explanation sent with a `reject` decision.
+    public let feedback: String?
 
-    public init(kind: String, rules: [AnyCodable]? = nil) {
+    public init(kind: String, rules: [AnyCodable]? = nil, feedback: String? = nil) {
         self.kind = kind
         self.rules = rules
+        self.feedback = feedback
     }
 
-    /// Convenience: approved.
+    /// Approve this request only (`approve-once`).
+    public static let approveOnce = PermissionRequestResult(kind: "approve-once")
+
+    /// Approve and remember for the rest of the session (`approve-for-session`).
+    public static let approveForSession = PermissionRequestResult(kind: "approve-for-session")
+
+    /// Reject the request (`reject`). Use `PermissionRequestResult(kind: "reject", feedback:)`
+    /// to explain why.
+    public static let reject = PermissionRequestResult(kind: "reject")
+
+    /// No user is available to decide (`user-not-available`).
+    public static let userNotAvailable = PermissionRequestResult(kind: "user-not-available")
+
+    /// Leave the request unanswered (`no-result`), for example so another client answers it.
+    public static let noResult = PermissionRequestResult(kind: "no-result")
+
+    /// Convenience: approved. Legacy alias, sent as `approve-once`.
     public static let approved = PermissionRequestResult(kind: "approved")
 
-    /// Convenience: denied by rules.
+    /// Convenience: denied by rules. Legacy alias, sent as `reject`.
     public static let deniedByRules = PermissionRequestResult(kind: "denied-by-rules")
 
     /// Convenience: denied because no approval rule and could not request from user.
+    /// Legacy alias, sent as `reject`.
     public static let denied = PermissionRequestResult(
         kind: "denied-no-approval-rule-and-could-not-request-from-user"
     )
 
-    /// Convenience: denied interactively by user.
+    /// Convenience: denied interactively by user. Legacy alias, sent as `reject`.
     public static let deniedByUser = PermissionRequestResult(kind: "denied-interactively-by-user")
+
+    /// The `result` of `session.permissions.handlePendingPermissionRequest`, or nil for
+    /// `no-result`. Legacy kinds are mapped because the runtime fails the tool for them.
+    func toWireResult() -> [String: Any]? {
+        let wireKind: String
+        switch kind {
+        case "no-result":
+            return nil
+        case "approved":
+            wireKind = "approve-once"
+        case "approved-for-session":
+            wireKind = "approve-for-session"
+        default:
+            wireKind = kind.hasPrefix("denied") ? "reject" : kind
+        }
+        var result: [String: Any] = ["kind": wireKind]
+        if wireKind == "reject", let feedback = feedback {
+            result["feedback"] = feedback
+        }
+        return result
+    }
 }
 
 /// Handler for permission requests.
@@ -742,6 +882,11 @@ public struct MCPServerConfig: Codable, Sendable {
     public var cwd: String?
     public var url: String?
     public var headers: [String: String]?
+    /// Whether this server's tools may be deferred behind tool search (`deferTools`):
+    /// `ToolDefer.never` keeps them in the model's initial tool list even when tool search is
+    /// enabled, `ToolDefer.auto` lets the runtime defer them, and nil (the default) uses the
+    /// runtime default.
+    public var deferTools: String?
 
     /// Creates a local/stdio MCP server configuration.
     public static func local(
@@ -750,11 +895,12 @@ public struct MCPServerConfig: Codable, Sendable {
         tools: [String] = ["*"],
         env: [String: String]? = nil,
         cwd: String? = nil,
-        timeout: Int? = nil
+        timeout: Int? = nil,
+        deferTools: String? = nil
     ) -> MCPServerConfig {
         MCPServerConfig(
             tools: tools, type: "local", timeout: timeout,
-            command: command, args: args, env: env, cwd: cwd
+            command: command, args: args, env: env, cwd: cwd, deferTools: deferTools
         )
     }
 
@@ -763,11 +909,12 @@ public struct MCPServerConfig: Codable, Sendable {
         url: String,
         tools: [String] = ["*"],
         headers: [String: String]? = nil,
-        timeout: Int? = nil
+        timeout: Int? = nil,
+        deferTools: String? = nil
     ) -> MCPServerConfig {
         MCPServerConfig(
             tools: tools, type: "http", timeout: timeout,
-            url: url, headers: headers
+            url: url, headers: headers, deferTools: deferTools
         )
     }
 
@@ -776,11 +923,12 @@ public struct MCPServerConfig: Codable, Sendable {
         url: String,
         tools: [String] = ["*"],
         headers: [String: String]? = nil,
-        timeout: Int? = nil
+        timeout: Int? = nil,
+        deferTools: String? = nil
     ) -> MCPServerConfig {
         MCPServerConfig(
             tools: tools, type: "sse", timeout: timeout,
-            url: url, headers: headers
+            url: url, headers: headers, deferTools: deferTools
         )
     }
 }
@@ -985,6 +1133,10 @@ public struct ElicitationContext: Sendable {
     public var elicitationSource: String?
     /// URL to open in the user's browser (url mode only).
     public var url: String?
+    /// Runtime id of the pending request (`elicitation.requested` `requestId`).
+    public var requestId: String?
+    /// Protocol metadata (`_meta`) sent with the request, when present.
+    public var meta: [String: AnyCodable]?
 
     public init(
         sessionId: String,
@@ -992,7 +1144,9 @@ public struct ElicitationContext: Sendable {
         requestedSchema: [String: AnyCodable]? = nil,
         mode: String? = nil,
         elicitationSource: String? = nil,
-        url: String? = nil
+        url: String? = nil,
+        requestId: String? = nil,
+        meta: [String: AnyCodable]? = nil
     ) {
         self.sessionId = sessionId
         self.message = message
@@ -1000,6 +1154,8 @@ public struct ElicitationContext: Sendable {
         self.mode = mode
         self.elicitationSource = elicitationSource
         self.url = url
+        self.requestId = requestId
+        self.meta = meta
     }
 }
 
@@ -1009,10 +1165,15 @@ public struct ElicitationResult: Sendable {
     public var action: String
     /// Form values submitted by the user (present when action is "accept").
     public var content: [String: AnyCodable]?
+    /// Protocol metadata (`_meta`) returned with the answer, when set.
+    public var meta: [String: AnyCodable]?
 
-    public init(action: String, content: [String: AnyCodable]? = nil) {
+    public init(
+        action: String, content: [String: AnyCodable]? = nil, meta: [String: AnyCodable]? = nil
+    ) {
         self.action = action
         self.content = content
+        self.meta = meta
     }
 }
 
@@ -1181,6 +1342,23 @@ public struct SessionConfig: Sendable {
     /// When set, the client sends `interaction.requestShellAuthentication`.
     public var onShellAuthenticationRequest: ShellAuthenticationHandler?
 
+    // --- v3.2.0 session options (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5 parity) ---
+    /// Extension discovery sources (`extensionSources`); for example `plugins: false`
+    /// excludes plugin extension processes. Only the set keys are sent. Does not enable
+    /// extensions or grant trust; warm resumes cannot change source overrides. Requires a
+    /// supporting runtime.
+    public var extensionSources: ExtensionSources?
+    /// Standalone `extension.mjs`, `extension.cjs` or `extension.js` modules supplied and
+    /// trusted by the host (`extensionPaths`). Sent whenever set, including an empty list;
+    /// relative paths resolve against the session working directory. Does not enable
+    /// extensions or grant trust. Requires a supporting runtime.
+    public var extensionPaths: [String]?
+    /// Non-prompting host policy callback the runtime may call before the Assisted
+    /// Permissions judge (`hostPolicy.preCheck`). Configured with
+    /// `session.permissions.configure` after creation when the runtime reports the
+    /// capability; never sent in the `session.create` payload. Experimental.
+    public var hostPolicyPreCheck: HostPolicyPreCheckOptions?
+
     public init(
         sessionId: String? = nil,
         model: String? = nil,
@@ -1242,7 +1420,10 @@ public struct SessionConfig: Sendable {
         models: [ProviderModelConfig]? = nil,
         defaultProvider: String? = nil,
         capi: CapiSessionOptions? = nil,
-        onShellAuthenticationRequest: ShellAuthenticationHandler? = nil
+        onShellAuthenticationRequest: ShellAuthenticationHandler? = nil,
+        extensionSources: ExtensionSources? = nil,
+        extensionPaths: [String]? = nil,
+        hostPolicyPreCheck: HostPolicyPreCheckOptions? = nil
     ) {
         self.sessionId = sessionId
         self.model = model
@@ -1305,6 +1486,9 @@ public struct SessionConfig: Sendable {
         self.defaultProvider = defaultProvider
         self.capi = capi
         self.onShellAuthenticationRequest = onShellAuthenticationRequest
+        self.extensionSources = extensionSources
+        self.extensionPaths = extensionPaths
+        self.hostPolicyPreCheck = hostPolicyPreCheck
     }
 }
 
@@ -1392,6 +1576,17 @@ public struct ResumeSessionConfig: Sendable {
     /// When set, the client sends `interaction.requestShellAuthentication`.
     public var onShellAuthenticationRequest: ShellAuthenticationHandler?
 
+    // --- v3.2.0 resume options (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5 parity) ---
+    /// Extension discovery sources (`extensionSources`); only the set keys are sent. Warm
+    /// resumes cannot change source overrides. Requires a supporting runtime.
+    public var extensionSources: ExtensionSources?
+    /// Host-trusted standalone extension modules (`extensionPaths`). Sent whenever set: an
+    /// empty list removes previously supplied entries. Requires a supporting runtime.
+    public var extensionPaths: [String]?
+    /// Non-prompting host policy callback (`hostPolicy.preCheck`); re-supply it on every
+    /// resume. Experimental.
+    public var hostPolicyPreCheck: HostPolicyPreCheckOptions?
+
     public init(
         model: String? = nil,
         reasoningEffort: ReasoningEffort? = nil,
@@ -1438,7 +1633,10 @@ public struct ResumeSessionConfig: Sendable {
         clearDefaultProvider: Bool? = nil,
         capi: CapiSessionOptions? = nil,
         suppressResumeEvent: Bool? = nil,
-        onShellAuthenticationRequest: ShellAuthenticationHandler? = nil
+        onShellAuthenticationRequest: ShellAuthenticationHandler? = nil,
+        extensionSources: ExtensionSources? = nil,
+        extensionPaths: [String]? = nil,
+        hostPolicyPreCheck: HostPolicyPreCheckOptions? = nil
     ) {
         self.model = model
         self.reasoningEffort = reasoningEffort
@@ -1486,6 +1684,9 @@ public struct ResumeSessionConfig: Sendable {
         self.capi = capi
         self.suppressResumeEvent = suppressResumeEvent
         self.onShellAuthenticationRequest = onShellAuthenticationRequest
+        self.extensionSources = extensionSources
+        self.extensionPaths = extensionPaths
+        self.hostPolicyPreCheck = hostPolicyPreCheck
     }
 }
 
@@ -1694,10 +1895,14 @@ public struct SessionEvent: Sendable {
     public let ephemeral: Bool?
     public let type: String
     public let data: [String: Any]
+    /// When the event originally happened (ISO 8601), if the runtime sent it. Copies of
+    /// events recorded later (for example a sub-agent's event forwarded to its parent) carry
+    /// the copy's recording time in `timestamp` and the original time here.
+    public let occurredAt: String?
 
     public init(
         id: String, timestamp: String, parentId: String?, agentId: String? = nil, ephemeral: Bool?,
-        type: String, data: [String: Any]
+        type: String, data: [String: Any], occurredAt: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -1706,6 +1911,7 @@ public struct SessionEvent: Sendable {
         self.ephemeral = ephemeral
         self.type = type
         self.data = data
+        self.occurredAt = occurredAt
     }
 
     /// Parses a SessionEvent from a raw dictionary.
@@ -1723,7 +1929,8 @@ public struct SessionEvent: Sendable {
             agentId: dict["agentId"] as? String,
             ephemeral: dict["ephemeral"] as? Bool,
             type: type,
-            data: data
+            data: data,
+            occurredAt: dict["occurredAt"] as? String
         )
     }
 }
@@ -2509,6 +2716,9 @@ public struct NetworkConfig: Sendable {
 public struct SessionEventTypes {
     /// Live, append-only shell output of a running tool (`tool.shell_output`); not persisted.
     public static let toolShellOutput = "tool.shell_output"
+    /// Progress reported by a tool handler (`tool.execution_progress`, data `toolCallId` and
+    /// `progressMessage`).
+    public static let toolExecutionProgress = "tool.execution_progress"
     /// Removed upstream; still tolerated when received.
     public static let toolExecutionPartialResult = "tool.execution_partial_result"
 }
@@ -2782,6 +2992,398 @@ public struct PermissionsExtensionApprovalsRevokeResult: Sendable {
 
     public init(revoked: Bool) {
         self.revoked = revoked
+    }
+}
+
+// MARK: - v3.2.0 Types (Microsoft Copilot SDK 2.0.3-preview.1 to preview.5 parity)
+
+/// Extension discovery sources for `SessionConfig.extensionSources` and
+/// `ResumeSessionConfig.extensionSources` (`extensionSources`). Only the set keys are sent;
+/// for example `plugins: false` excludes plugin extension processes. Selecting sources does
+/// not enable extensions or grant trust.
+public struct ExtensionSources: Sendable {
+    /// User-level extensions.
+    public var user: Bool?
+    /// Project-level extensions.
+    public var project: Bool?
+    /// Extensions contributed by plugins.
+    public var plugins: Bool?
+
+    public init(user: Bool? = nil, project: Bool? = nil, plugins: Bool? = nil) {
+        self.user = user
+        self.project = project
+        self.plugins = plugins
+    }
+
+    func toWireFormat() -> [String: Any] {
+        var wire: [String: Any] = [:]
+        if let user = user { wire["user"] = user }
+        if let project = project { wire["project"] = project }
+        if let plugins = plugins { wire["plugins"] = plugins }
+        return wire
+    }
+}
+
+/// A `hostPolicy.preCheck` request: one permission request the runtime asks the host to
+/// settle by policy, without prompting, before the Assisted Permissions judge runs.
+/// Experimental.
+public struct HostPolicyPreCheckRequest: @unchecked Sendable {
+    /// Session whose connection declared the pre-check.
+    public let sessionId: String
+    /// Runtime correlation id of the permission request.
+    public let requestId: String
+    /// The permission request being evaluated (same shape as
+    /// `permission.requested` `permissionRequest`).
+    public let permissionRequest: Any?
+    /// The user-facing gate the host may settle (same shape as
+    /// `permission.requested` `promptRequest`).
+    public let promptRequest: Any?
+    /// Agent mode captured for the request, when available.
+    public let agentMode: String?
+    /// Live host policy revision whose decision the runtime will accept.
+    public let policyRevision: Int64
+
+    public init(
+        sessionId: String,
+        requestId: String,
+        permissionRequest: Any? = nil,
+        promptRequest: Any? = nil,
+        agentMode: String? = nil,
+        policyRevision: Int64
+    ) {
+        self.sessionId = sessionId
+        self.requestId = requestId
+        self.permissionRequest = permissionRequest
+        self.promptRequest = promptRequest
+        self.agentMode = agentMode
+        self.policyRevision = policyRevision
+    }
+
+    static func from(_ params: [String: Any]) -> HostPolicyPreCheckRequest {
+        HostPolicyPreCheckRequest(
+            sessionId: params["sessionId"] as? String ?? "",
+            requestId: params["requestId"] as? String ?? "",
+            permissionRequest: params["permissionRequest"],
+            promptRequest: params["promptRequest"],
+            agentMode: params["agentMode"] as? String,
+            policyRevision: jsonInt64(params["policyRevision"]) ?? 0
+        )
+    }
+}
+
+/// Reads a JSON integer as `Int64`; JSON numbers bridge to different types per platform.
+func jsonInt64(_ value: Any?) -> Int64? {
+    switch value {
+    case let number as Int64:
+        return number
+    case let number as Int:
+        return Int64(number)
+    case let number as NSNumber:
+        return number.int64Value
+    case let number as Double:
+        return Int64(exactly: number)
+    default:
+        return nil
+    }
+}
+
+/// Decision of a host policy pre-check.
+public enum HostPolicyPreCheckDecision: String, Sendable {
+    /// Host policy approves the request; it proceeds without the Assisted Permissions judge.
+    case approve
+    /// Hand the request to the normal Assisted Permissions flow.
+    case `defer`
+}
+
+/// Answer of a `HostPolicyPreCheckHandler` (`HostPolicyPreCheckResult`).
+public struct HostPolicyPreCheckResult: Sendable {
+    public var decision: HostPolicyPreCheckDecision
+    /// The policy revision used to decide; the runtime accepts only the declared revision.
+    public var policyRevision: Int64
+
+    public init(decision: HostPolicyPreCheckDecision, policyRevision: Int64) {
+        self.decision = decision
+        self.policyRevision = policyRevision
+    }
+
+    func toWireFormat() -> [String: Any] {
+        ["decision": decision.rawValue, "policyRevision": NSNumber(value: policyRevision)]
+    }
+}
+
+/// Decides a `hostPolicy.preCheck` request. It must decide without prompting and without
+/// side effects. Experimental.
+public typealias HostPolicyPreCheckHandler = @Sendable (HostPolicyPreCheckRequest) async throws
+    -> HostPolicyPreCheckResult
+
+/// Host policy pre-check for `SessionConfig.hostPolicyPreCheck` and
+/// `ResumeSessionConfig.hostPolicyPreCheck`. After create or resume the client calls
+/// `session.permissions.getCapabilities` and, only when the runtime reports
+/// `hostPolicyPreCheck: true`, declares the callback with `session.permissions.configure`.
+/// `"approve"` lets the request proceed, `"defer"` hands it to the normal Assisted
+/// Permissions flow. Re-supply it on resume; unsupported and remote runtimes ignore it.
+/// Experimental.
+public struct HostPolicyPreCheckOptions: Sendable {
+    /// Host policy revision, from 0 through 2^53 - 1.
+    public var policyRevision: Int64
+    /// Decides each request without prompting or side effects.
+    public var onRequest: HostPolicyPreCheckHandler
+
+    public init(policyRevision: Int64, onRequest: @escaping HostPolicyPreCheckHandler) {
+        self.policyRevision = policyRevision
+        self.onRequest = onRequest
+    }
+}
+
+/// Result of `CopilotSession.getPermissionCapabilities()`
+/// (`session.permissions.getCapabilities`).
+public struct PermissionsCapabilities: Sendable {
+    /// Whether LLM-assisted approval is enabled for this session.
+    public let assistedApproval: Bool
+    /// Whether managed policy currently permits unconditional approval.
+    public let bypassPermissions: Bool
+    /// Whether the session supports `hostPolicy.preCheck`; nil when the runtime does not
+    /// report it.
+    public let hostPolicyPreCheck: Bool?
+
+    public init(assistedApproval: Bool, bypassPermissions: Bool, hostPolicyPreCheck: Bool? = nil) {
+        self.assistedApproval = assistedApproval
+        self.bypassPermissions = bypassPermissions
+        self.hostPolicyPreCheck = hostPolicyPreCheck
+    }
+
+    static func from(_ dict: [String: Any]) -> PermissionsCapabilities {
+        PermissionsCapabilities(
+            assistedApproval: dict["assistedApproval"] as? Bool ?? false,
+            bypassPermissions: dict["bypassPermissions"] as? Bool ?? false,
+            hostPolicyPreCheck: dict["hostPolicyPreCheck"] as? Bool
+        )
+    }
+}
+
+/// `hostPolicyPreCheck` member of `PermissionsConfigureParams`.
+public struct PermissionsConfigureHostPolicyPreCheck: Sendable {
+    /// Whether this connection declares the host policy pre-check.
+    public var enabled: Bool
+    /// Host policy revision, from 0 through 2^53 - 1.
+    public var policyRevision: Int64
+
+    public init(enabled: Bool, policyRevision: Int64) {
+        self.enabled = enabled
+        self.policyRevision = policyRevision
+    }
+}
+
+/// Parameters of `CopilotSession.configurePermissions(_:)` (`session.permissions.configure`).
+/// Every field is optional; only set fields are sent and unset fields stay unchanged.
+public struct PermissionsConfigureParams: Sendable {
+    /// Auto-approve tool permission requests without prompting.
+    public var approveAllToolPermissionRequests: Bool?
+    /// Auto-approve path and URL read permission requests.
+    public var approveAllReadPermissionRequests: Bool?
+    /// Instructions appended to the assisted-approval judge's system prompt; an empty or
+    /// whitespace-only string clears them.
+    public var assistedApprovalInstructions: String?
+    /// Declares that this connection's permission handler applies non-human host policy
+    /// during unattended Assisted Autopilot.
+    public var hostPolicyPermissionHandler: Bool?
+    /// Declares the non-prompting host policy pre-check (`hostPolicy.preCheck`).
+    public var hostPolicyPreCheck: PermissionsConfigureHostPolicyPreCheck?
+
+    public init(
+        approveAllToolPermissionRequests: Bool? = nil,
+        approveAllReadPermissionRequests: Bool? = nil,
+        assistedApprovalInstructions: String? = nil,
+        hostPolicyPermissionHandler: Bool? = nil,
+        hostPolicyPreCheck: PermissionsConfigureHostPolicyPreCheck? = nil
+    ) {
+        self.approveAllToolPermissionRequests = approveAllToolPermissionRequests
+        self.approveAllReadPermissionRequests = approveAllReadPermissionRequests
+        self.assistedApprovalInstructions = assistedApprovalInstructions
+        self.hostPolicyPermissionHandler = hostPolicyPermissionHandler
+        self.hostPolicyPreCheck = hostPolicyPreCheck
+    }
+
+    func toWireFormat() -> [String: Any] {
+        var wire: [String: Any] = [:]
+        if let value = approveAllToolPermissionRequests {
+            wire["approveAllToolPermissionRequests"] = value
+        }
+        if let value = approveAllReadPermissionRequests {
+            wire["approveAllReadPermissionRequests"] = value
+        }
+        if let value = assistedApprovalInstructions { wire["assistedApprovalInstructions"] = value }
+        if let value = hostPolicyPermissionHandler { wire["hostPolicyPermissionHandler"] = value }
+        if let value = hostPolicyPreCheck {
+            wire["hostPolicyPreCheck"] = [
+                "enabled": value.enabled, "policyRevision": NSNumber(value: value.policyRevision),
+            ] as [String: Any]
+        }
+        return wire
+    }
+}
+
+/// A literal choice a slash command input accepts.
+public struct SlashCommandInputChoice: Sendable {
+    public let name: String
+    public let description: String
+
+    public init(name: String, description: String) {
+        self.name = name
+        self.description = description
+    }
+}
+
+/// Input hint of a slash command.
+public struct SlashCommandInput: Sendable {
+    /// Hint shown when no input has been provided.
+    public let hint: String
+    public let choices: [SlashCommandInputChoice]?
+    /// Whether the command requires non-empty input.
+    public let required: Bool?
+    /// Completion hint, for example `"directory"`.
+    public let completion: String?
+    /// Whether the whole text after the command name is one argument.
+    public let preserveMultilineInput: Bool?
+
+    public init(
+        hint: String,
+        choices: [SlashCommandInputChoice]? = nil,
+        required: Bool? = nil,
+        completion: String? = nil,
+        preserveMultilineInput: Bool? = nil
+    ) {
+        self.hint = hint
+        self.choices = choices
+        self.required = required
+        self.completion = completion
+        self.preserveMultilineInput = preserveMultilineInput
+    }
+
+    static func from(_ dict: [String: Any]) -> SlashCommandInput {
+        SlashCommandInput(
+            hint: dict["hint"] as? String ?? "",
+            choices: (dict["choices"] as? [[String: Any]])?.map {
+                SlashCommandInputChoice(
+                    name: $0["name"] as? String ?? "",
+                    description: $0["description"] as? String ?? "")
+            },
+            required: dict["required"] as? Bool,
+            completion: dict["completion"] as? String,
+            preserveMultilineInput: dict["preserveMultilineInput"] as? Bool
+        )
+    }
+}
+
+/// Slash command metadata from the runtime command catalog (`commands.list`).
+public struct SlashCommandInfo: Sendable {
+    /// Canonical name without a leading slash.
+    public let name: String
+    public let description: String
+    /// `"runtime"` (built-in), skill-backed, or client-owned.
+    public let kind: String
+    /// Whether the command may run while an agent turn is active.
+    public let allowDuringAgentExecution: Bool
+    /// Display name, including the leading slash.
+    public let displayName: String?
+    /// Command source, such as runtime, skill, or protocol-client.
+    public let source: String?
+    public let aliases: [String]?
+    public let input: SlashCommandInput?
+    public let stopsQueueProcessing: Bool?
+    public let availableAtSessionStart: Bool?
+    /// Nested terminal argument grammar, serialized as ArgsSpec JSON.
+    public let cliArgsJson: String?
+    public let skillName: String?
+    public let pluginName: String?
+    public let experimental: Bool?
+    /// Whether the command may be the target of `/every` and `/after` schedules.
+    public let schedulable: Bool?
+
+    public init(
+        name: String,
+        description: String,
+        kind: String,
+        allowDuringAgentExecution: Bool,
+        displayName: String? = nil,
+        source: String? = nil,
+        aliases: [String]? = nil,
+        input: SlashCommandInput? = nil,
+        stopsQueueProcessing: Bool? = nil,
+        availableAtSessionStart: Bool? = nil,
+        cliArgsJson: String? = nil,
+        skillName: String? = nil,
+        pluginName: String? = nil,
+        experimental: Bool? = nil,
+        schedulable: Bool? = nil
+    ) {
+        self.name = name
+        self.description = description
+        self.kind = kind
+        self.allowDuringAgentExecution = allowDuringAgentExecution
+        self.displayName = displayName
+        self.source = source
+        self.aliases = aliases
+        self.input = input
+        self.stopsQueueProcessing = stopsQueueProcessing
+        self.availableAtSessionStart = availableAtSessionStart
+        self.cliArgsJson = cliArgsJson
+        self.skillName = skillName
+        self.pluginName = pluginName
+        self.experimental = experimental
+        self.schedulable = schedulable
+    }
+
+    static func from(_ dict: [String: Any]) -> SlashCommandInfo {
+        SlashCommandInfo(
+            name: dict["name"] as? String ?? "",
+            description: dict["description"] as? String ?? "",
+            kind: dict["kind"] as? String ?? "",
+            allowDuringAgentExecution: dict["allowDuringAgentExecution"] as? Bool ?? false,
+            displayName: dict["displayName"] as? String,
+            source: dict["source"] as? String,
+            aliases: dict["aliases"] as? [String],
+            input: (dict["input"] as? [String: Any]).map { SlashCommandInput.from($0) },
+            stopsQueueProcessing: dict["stopsQueueProcessing"] as? Bool,
+            availableAtSessionStart: dict["availableAtSessionStart"] as? Bool,
+            cliArgsJson: dict["cliArgsJson"] as? String,
+            skillName: dict["skillName"] as? String,
+            pluginName: dict["pluginName"] as? String,
+            experimental: dict["experimental"] as? Bool,
+            schedulable: dict["schedulable"] as? Bool
+        )
+    }
+}
+
+/// Result of `CopilotClient.listCommands(includeUnavailable:forgeAgentEnabled:)`
+/// (`commands.list`, the runtime command catalog). Experimental.
+public struct CommandList: Sendable {
+    public let commands: [SlashCommandInfo]
+
+    public init(commands: [SlashCommandInfo]) {
+        self.commands = commands
+    }
+}
+
+/// Data of a `tool.execution_progress` event, emitted by the runtime for each
+/// `ToolInvocation.reportProgress(_:)` call.
+public struct ToolExecutionProgressData: Sendable {
+    public let toolCallId: String
+    /// The reported message, verbatim.
+    public let progressMessage: String
+
+    public init(toolCallId: String, progressMessage: String) {
+        self.toolCallId = toolCallId
+        self.progressMessage = progressMessage
+    }
+
+    /// Parses the data of a `tool.execution_progress` event; nil for other event types.
+    public static func from(_ event: SessionEvent) -> ToolExecutionProgressData? {
+        guard event.type == SessionEventTypes.toolExecutionProgress else { return nil }
+        return ToolExecutionProgressData(
+            toolCallId: event.data["toolCallId"] as? String ?? "",
+            progressMessage: event.data["progressMessage"] as? String ?? ""
+        )
     }
 }
 

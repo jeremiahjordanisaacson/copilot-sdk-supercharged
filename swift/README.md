@@ -58,6 +58,127 @@ try await session.destroy()
 await client.stop()
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5. Features marked
+experimental may change. Runtimes that predate a feature answer its RPC with a JSON-RPC
+method-not-found error, thrown as `JsonRpcError`.
+
+### Tool progress (experimental)
+
+A tool handler reports progress while it runs with `ToolInvocation.reportProgress(_:)`. The SDK
+sends `session.tools.reportProgress` with the call's `requestId` (`invocation.requestId`, the id
+of the `external_tool.requested` event) and the runtime emits a `tool.execution_progress` event
+with the call's `toolCallId` and the message verbatim as `progressMessage`. Reporting is best
+effort: it never throws and never fails the tool call, including on runtimes without the method
+(Copilot CLI 1.0.113 answers method-not-found). After the handler returns or throws, or after
+the session is closed, it does nothing.
+
+```swift
+let indexTool = defineTool(name: "index_repository", description: "Index the repository") { invocation in
+    await invocation.reportProgress("Scanning files")
+    // ... long-running work ...
+    await invocation.reportProgress("Building the index")
+    return "Indexed the repository"
+}
+
+let session = try await client.createSession(SessionConfig(
+    tools: [indexTool],
+    onPermissionRequest: { _, _ in .approveOnce }
+))
+await session.onToolProgress { progress in
+    print("\(progress.toolCallId): \(progress.progressMessage)")
+}
+```
+
+`session.reportToolProgress(requestId:message:)` is the raw RPC wrapper; unlike
+`reportProgress(_:)` it throws, for example method-not-found on older runtimes.
+
+### MCP tool deferral
+
+`MCPServerConfig.local(...)`, `.http(...)` and `.sse(...)` take `deferTools:`. `ToolDefer.never`
+keeps the server's tools in the model's initial tool list even when tool search is enabled,
+`ToolDefer.auto` lets the runtime defer them, and nil (the default) sends nothing and uses the
+runtime default.
+
+```swift
+let session = try await client.createSession(SessionConfig(
+    mcpServers: [
+        "tickets": .http(url: "https://mcp.example.com", deferTools: ToolDefer.never),
+        "docs": .local(command: "docs-mcp", deferTools: ToolDefer.auto),
+    ]
+))
+```
+
+### Extension sources and extension paths
+
+`SessionConfig` and `ResumeSessionConfig` take `extensionSources` (`ExtensionSources(user:project:plugins:)`;
+only the set keys are sent, so `ExtensionSources(plugins: false)` excludes plugin extension
+processes) and `extensionPaths`, standalone `extension.mjs`, `extension.cjs` or `extension.js`
+modules supplied and trusted by the host. `extensionPaths` is sent whenever it is set, including
+an empty array (on resume an empty array removes previously supplied entries); nil sends
+nothing. Relative paths resolve against the session working directory. Selecting sources does
+not enable extensions or grant trust, and warm resumes cannot change source overrides.
+
+```swift
+var config = SessionConfig(model: "claude-sonnet-4.5")
+config.extensionSources = ExtensionSources(plugins: false)
+config.extensionPaths = ["./tools/extension.mjs"]
+let session = try await client.createSession(config)
+```
+
+### Host policy pre-check (experimental)
+
+`hostPolicyPreCheck` (`HostPolicyPreCheckOptions(policyRevision:onRequest:)`) lets the host
+settle permission requests by policy, without prompting, before the Assisted Permissions judge
+runs. It is never sent in the `session.create` / `session.resume` payload: after the session
+opens, the client calls `session.permissions.getCapabilities` and, only when the runtime reports
+`hostPolicyPreCheck: true`, declares it with `session.permissions.configure`. The runtime then
+sends `hostPolicy.preCheck` requests; answer `.approve` to let the request proceed or `.defer`
+to hand it to the normal flow, with the declared `policyRevision`. Re-supply it on resume.
+
+```swift
+var config = SessionConfig(onPermissionRequest: { _, _ in .reject })
+config.hostPolicyPreCheck = HostPolicyPreCheckOptions(policyRevision: 7) { request in
+    let kind = (request.permissionRequest as? [String: Any])?["kind"] as? String
+    return HostPolicyPreCheckResult(
+        decision: kind == "read" ? .approve : .defer,
+        policyRevision: request.policyRevision
+    )
+}
+```
+
+`session.getPermissionCapabilities()` and `session.configurePermissions(_:)` (a
+`PermissionsConfigureParams` value or a dictionary patch) expose the underlying RPCs.
+
+### Runtime command catalog (experimental)
+
+`client.listCommands(includeUnavailable:forgeAgentEnabled:)` calls the server-scoped
+`commands.list` and returns the runtime's built-in slash command catalog as a `CommandList`
+of `SlashCommandInfo` (`name`, `description`, `kind`, `allowDuringAgentExecution`, `aliases`,
+`input`, ...). Pass `includeUnavailable: true` to include commands that are unavailable before a
+session exists; both arguments are sent only when set. This is not the list of the session's
+own `commands`.
+
+```swift
+let catalog = try await client.listCommands(includeUnavailable: true)
+for command in catalog.commands {
+    print("/\(command.name): \(command.description)")
+}
+```
+
+### Context board consolidation prompt (experimental)
+
+`client.getContextBoardConsolidationPrompt()` returns the runtime-owned instructions for an
+agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+Copilot CLI 1.0.113 does not implement it and answers method-not-found.
+
+### Event `occurredAt`
+
+`SessionEvent.occurredAt` is when the event originally happened (ISO 8601), when the runtime
+sends it. Copies of events recorded later, for example a sub-agent's event forwarded to its
+parent, carry the copy's recording time in `timestamp` and the original time in `occurredAt`.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call
@@ -494,22 +615,39 @@ let session = try await client.createSession(SessionConfig(
 ))
 ```
 
+Under SDK protocol 4 the runtime announces each call of your tool as an `external_tool.requested`
+session event. The SDK runs the handler and answers with `session.tools.handlePendingToolCall`:
+the returned value as the result, or the thrown error's message as the call's `error`. Calls of
+tools this client did not register belong to another connection and are left alone.
+
 ### Permissions
 
-Handle permission requests when the agent needs to perform sensitive operations:
+Handle permission requests when the agent needs to perform sensitive operations. Prompts arrive
+as `permission.requested` session events and the SDK answers with
+`session.permissions.handlePendingPermissionRequest`:
 
 ```swift
 let session = try await client.createSession(SessionConfig(
     onPermissionRequest: { request, sessionId in
         print("Permission requested: \(request.kind)")
-        // Approve all read operations, deny everything else
+        // Approve read operations once, reject everything else
         if request.kind == "read" {
-            return .approved
+            return .approveOnce
         }
-        return .deniedByUser
+        return .reject
     }
 ))
 ```
+
+Return a protocol 4 decision: `.approveOnce`, `.approveForSession`, `.reject` (or
+`PermissionRequestResult(kind: "reject", feedback: "Use the staging database")`, whose feedback
+is shown to the model), `.userNotAvailable`, or `.noResult` to leave the request for another
+client. A handler that throws answers `user-not-available`. The legacy values keep working and
+are mapped on the wire: `.approved` is sent as `approve-once`; `.denied`, `.deniedByRules` and
+`.deniedByUser` are sent as `reject`. Besides `kind`, the request carries `requestId`,
+`toolCallId`, `rawData` (the full `permissionRequest` object), `promptRequest`, `agentMode`,
+`permissionMode`, `ownerSessionId`, `programToolCallId` and `assistedApprovalAssessment` when
+the runtime sends them.
 
 ### User Input (ask_user)
 
@@ -702,6 +840,12 @@ Content-Length: 123\r\n
 | `session.model.switchAutoTier` | Change the Auto routing tier |
 | `session.managedSettings.recheckPolicyHelper` | Re-run the managed-settings Policy Helper |
 | `session.permissions.setMode` | Set the permission mode |
+| `session.permissions.getCapabilities` | Permission capabilities (`getPermissionCapabilities()`) |
+| `session.permissions.configure` | Patch permission policy fields (`configurePermissions(_:)`, host policy pre-check) |
+| `session.tools.reportProgress` | Tool progress (`ToolInvocation.reportProgress(_:)`, experimental) |
+| `session.eventLog.registerInterest` | Ask for `mcp.oauth_required` events (sent when `onMcpAuthRequest` is set) |
+| `commands.list` | Runtime slash command catalog (`listCommands(includeUnavailable:forgeAgentEnabled:)`, experimental) |
+| `contextBoard.getConsolidationPrompt` | Context board consolidation instructions (`getContextBoardConsolidationPrompt()`, experimental) |
 | `session.list` | List all sessions |
 | `session.delete` | Delete a session from disk |
 | `session.getLastId` | Get most recent session ID |
@@ -719,15 +863,32 @@ Content-Length: 123\r\n
 
 | Method | Description |
 |--------|-------------|
-| `tool.call` | Invoke a registered tool |
-| `permission.request` | Request permission for an operation |
 | `userInput.request` | Request user input (ask_user) |
 | `hooks.invoke` | Invoke a session hook |
 | `exitPlanMode.request` | Ask whether to leave plan mode |
 | `gitHubToken.getToken` | Get a token from a session's `gitHubTokenProvider` |
 | `shellAuthentication.request` / `shellAuthentication.cancel` | Answer or cancel a shell prompt |
 | `memoryStore.store` | Store a memory with `MemoryConfiguration.storeMemory` |
+| `hostPolicy.preCheck` | Settle a permission request by host policy (`hostPolicyPreCheck`) |
 | `network.resolveProxy` / `network.authenticateNegotiate` / `network.authenticateBasic` | Network callbacks |
+
+### Session Events Answered by the SDK
+
+Under SDK protocol 4 the runtime never sends `tool.call` or `permission.request` requests.
+Tool calls, permission prompts, elicitations, slash commands and MCP OAuth prompts arrive as
+broadcast `session.event` notifications; the SDK runs the matching handler and answers with a
+session RPC:
+
+| Event | Handler | Answer |
+|-------|---------|--------|
+| `external_tool.requested` | the `Tool` handler | `session.tools.handlePendingToolCall` |
+| `permission.requested` | `onPermissionRequest` | `session.permissions.handlePendingPermissionRequest` |
+| `elicitation.requested` | `onElicitationRequest` | `session.ui.handlePendingElicitation` |
+| `command.execute` | the `CommandDefinition` handler | `session.commands.handlePendingCommand` |
+| `mcp.oauth_required` | `onMcpAuthRequest` | `session.mcp.oauth.handlePendingRequest` |
+
+`external_tool.completed` tells the SDK that the runtime settled a call (for example another
+client answered it first), so a handler that finishes later sends nothing.
 
 ## Running the Example
 

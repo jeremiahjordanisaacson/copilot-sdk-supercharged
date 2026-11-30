@@ -86,6 +86,29 @@ typedef void (^CPSessionEventHandler)(CPSessionEvent *event);
 - (void)recheckPolicyHelperWithCompletion:(void (^)(NSDictionary<NSString *, id> * _Nullable result,
                                                     NSError * _Nullable error))completion;
 
+#pragma mark - Tools and Permissions RPCs (experimental)
+
+/// Reports progress for a pending external tool call (`session.tools.reportProgress`). Tool
+/// handlers normally use `-[CPToolInvocation reportProgress:]`, which never fails; this raw
+/// wrapper reports errors, including method-not-found on runtimes without the method.
+/// `requestId` is the `requestId` of the `external_tool.requested` event.
+- (void)reportToolProgressForRequest:(NSString *)requestId
+                             message:(NSString *)message
+                          completion:(void (^)(NSError * _Nullable error))completion;
+
+/// Returns the session's permission capabilities (`session.permissions.getCapabilities`).
+- (void)getPermissionCapabilitiesWithCompletion:(void (^)(CPPermissionsCapabilities * _Nullable capabilities,
+                                                          NSError * _Nullable error))completion;
+
+/// Applies a patch of permission policy fields (`session.permissions.configure`). Every
+/// `PermissionsConfigureParams` field is optional and only the given keys are sent, for example
+/// `@{@"hostPolicyPreCheck": @{@"enabled": @YES, @"policyRevision": @1}}`,
+/// `approveAllToolPermissionRequests`, `approveAllReadPermissionRequests`,
+/// `assistedApprovalInstructions`, or `hostPolicyPermissionHandler`. The completion receives
+/// the runtime's `success` flag.
+- (void)configurePermissions:(NSDictionary<NSString *, id> *)params
+                  completion:(void (^)(BOOL success, NSError * _Nullable error))completion;
+
 @end
 
 NS_ASSUME_NONNULL_END

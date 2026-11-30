@@ -62,6 +62,8 @@ Then run:
 pod install
 ```
 
+The podspec's `source` is this repository at the release tag `v<version>` (paths `objc/src`), so a podspec taken from a release (`pod 'CopilotObjCSDK', :podspec => '<URL of objc/CopilotSDK.podspec at that tag>'`) fetches that release's sources.
+
 ### Manual Integration
 
 Copy the files from `src/` into your Xcode project:
@@ -118,6 +120,93 @@ CPCopilotClient *client = [[CPCopilotClient alloc] initWithOptions:opts];
     }];
 }];
 ```
+
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5. Features marked experimental may change. Runtimes that predate a feature answer its RPC with a JSON-RPC method-not-found error, delivered as an `NSError` in `CPJsonRpcErrorDomain`.
+
+### Tool progress (experimental)
+
+A tool handler reports progress while it runs with `-[CPToolInvocation reportProgress:]` (fire and forget) or `-reportProgress:completion:`, whose completion runs once the runtime has answered the report (call the handler's `done` from it so the report arrives before the result). The SDK sends `session.tools.reportProgress` with the call's `requestId` (`invocation.requestId`, the id of the `external_tool.requested` event), and the runtime emits a `tool.execution_progress` event with the call's `toolCallId` and the message verbatim as `progressMessage`. Reporting is best effort: it never fails the tool call and the completion never receives an error, including on runtimes without the method (Copilot CLI 1.0.113 answers method-not-found). After the handler calls `done`, after the session is detached, or after the client stops, nothing is sent.
+
+```objc
+NSDictionary *indexTool = CPDefineSimpleTool(@"index_repository", @"Index the repository",
+    ^(CPToolInvocation *invocation, void (^done)(CPToolResult *)) {
+        [invocation reportProgress:@"Scanning files"];
+        // ... long-running work ...
+        [invocation reportProgress:@"Building the index" completion:^{
+            done([CPToolResult successWithText:@"Indexed the repository"]);
+        }];
+    });
+
+[session onEventType:CPEventTypeToolExecutionProgress handler:^(CPSessionEvent *event) {
+    NSLog(@"%@: %@", event.toolCallId, event.progressMessage);
+}];
+```
+
+`-[CPCopilotSession reportToolProgressForRequest:message:completion:]` is the raw RPC wrapper; unlike `reportProgress:` it reports errors, for example method-not-found on older runtimes.
+
+### MCP tool deferral
+
+Add `CPMcpServerDeferToolsKey` (`deferTools`) to an MCP server dictionary in `CPSessionConfig.mcpServers`, local and remote servers alike. `CPToolDeferNever` keeps the server's tools in the model's initial tool list even when tool search is enabled, `CPToolDeferAuto` lets the runtime defer them, and leaving the key out uses the runtime default.
+
+```objc
+config.mcpServers = @{
+    @"tickets": @{@"type": @"http", @"url": @"https://mcp.example.com", @"tools": @[@"*"],
+                  CPMcpServerDeferToolsKey: CPToolDeferNever},
+    @"docs": @{@"type": @"local", @"command": @"docs-mcp", @"tools": @[@"*"],
+               CPMcpServerDeferToolsKey: CPToolDeferAuto},
+};
+```
+
+### Extension sources and extension paths
+
+`CPSessionConfig.extensionSources` (`CPExtensionSources` with `user`, `project`, `plugins`) sends only the set keys, so `plugins = @NO` excludes plugin extension processes. `extensionPaths` lists standalone `extension.mjs`, `extension.cjs` or `extension.js` modules supplied and trusted by the host; it is sent whenever set, including an empty array (on resume an empty array removes previously supplied entries), and nil sends nothing. Relative paths resolve against the session working directory. Selecting sources does not enable extensions or grant trust, and warm resumes cannot change source overrides.
+
+```objc
+CPExtensionSources *sources = [[CPExtensionSources alloc] init];
+sources.plugins = @NO;
+config.extensionSources = sources;
+config.extensionPaths = @[@"./tools/extension.mjs"];
+```
+
+### Host policy pre-check (experimental)
+
+`CPSessionConfig.hostPolicyPreCheck` (`CPHostPolicyPreCheckOptions` with `policyRevision` and `onRequest`) lets the host settle permission requests by policy, without prompting, before the Assisted Permissions judge runs. It is never sent in the `session.create` / `session.resume` payload: after the session opens, the client calls `session.permissions.getCapabilities` and, only when the runtime reports `hostPolicyPreCheck: true`, declares it with `session.permissions.configure`. The runtime then sends `hostPolicy.preCheck` requests; complete with `CPHostPolicyPreCheckDecisionApprove` to let the request proceed or `CPHostPolicyPreCheckDecisionDefer` to hand it to the normal flow, with the declared revision. Re-supply it on resume.
+
+```objc
+CPHostPolicyPreCheckOptions *policy = [[CPHostPolicyPreCheckOptions alloc] init];
+policy.policyRevision = 7;
+policy.onRequest = ^(CPHostPolicyPreCheckRequest *request,
+                     void (^completion)(CPHostPolicyPreCheckResult *result, NSError *error)) {
+    NSDictionary *permission = [request.permissionRequest isKindOfClass:[NSDictionary class]] ? request.permissionRequest : nil;
+    NSString *decision = [permission[@"kind"] isEqual:@"read"] ? CPHostPolicyPreCheckDecisionApprove
+                                                               : CPHostPolicyPreCheckDecisionDefer;
+    completion([CPHostPolicyPreCheckResult resultWithDecision:decision policyRevision:request.policyRevision], nil);
+};
+config.hostPolicyPreCheck = policy;
+```
+
+`-getPermissionCapabilitiesWithCompletion:` and `-configurePermissions:completion:` on `CPCopilotSession` expose the underlying RPCs.
+
+### Runtime command catalog (experimental)
+
+`-[CPCopilotClient listCommandsIncludingUnavailable:forgeAgentEnabled:completion:]` calls the server-scoped `commands.list` and returns the runtime's built-in slash command catalog (`name`, `description`, `kind`, `allowDuringAgentExecution`, `aliases`, `input`, ...). Pass `@YES` to include commands that are unavailable before a session exists; nil arguments are not sent. This is not the list of the session's own `commands`.
+
+```objc
+[client listCommandsIncludingUnavailable:@YES forgeAgentEnabled:nil
+                              completion:^(NSArray<NSDictionary *> *commands, NSError *error) {
+    for (NSDictionary *command in commands) NSLog(@"/%@: %@", command[@"name"], command[@"description"]);
+}];
+```
+
+### Context board consolidation prompt (experimental)
+
+`-[CPCopilotClient getContextBoardConsolidationPromptWithCompletion:]` returns the runtime-owned instructions for an agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`). Copilot CLI 1.0.113 does not implement it and answers method-not-found.
+
+### Event `occurredAt`
+
+`CPSessionEvent.occurredAt` is when the event originally happened (ISO 8601), when the runtime sends it. Copies of events recorded later, for example a sub-agent's event forwarded to its parent, carry the copy's recording time in `timestamp` and the original time in `occurredAt`.
 
 ## What's New in v3.1.0
 
@@ -401,6 +490,8 @@ The main client manages the CLI process lifecycle and session creation.
 | `extensionApprovalsGrantForSession:requestId:completion:` | Persist a pending plugin extension approval (`permissions.extensionApprovals.grant`, CLI 1.0.116+) |
 | `extensionApprovalsListForSession:completion:` | List plugin extension approvals (`permissions.extensionApprovals.list`, CLI 1.0.116+) |
 | `extensionApprovalsRevoke:installationKey:sessionId:completion:` | Revoke a plugin extension approval (`permissions.extensionApprovals.revoke`, CLI 1.0.116+) |
+| `listCommandsIncludingUnavailable:forgeAgentEnabled:completion:` | Runtime slash command catalog (`commands.list`, experimental) |
+| `getContextBoardConsolidationPromptWithCompletion:` | Context board consolidation instructions (`contextBoard.getConsolidationPrompt`, experimental) |
 
 ### CPCopilotClientOptions
 
@@ -440,6 +531,9 @@ A conversation session created via the client.
 | `setPermissionMode:completion:` | Set the permission mode; returns `CPPermissionModeResult` |
 | `getManagedSettingsWithCompletion:` | Effective managed settings snapshot |
 | `recheckPolicyHelperWithCompletion:` | Re-run the managed-settings Policy Helper |
+| `reportToolProgressForRequest:message:completion:` | Raw `session.tools.reportProgress` (experimental; reports errors) |
+| `getPermissionCapabilitiesWithCompletion:` | Permission capabilities (`session.permissions.getCapabilities`) |
+| `configurePermissions:completion:` | Patch permission policy fields (`session.permissions.configure`) |
 
 ### CPSessionConfig
 
@@ -453,8 +547,14 @@ A conversation session created via the client.
 | `tools` | `NSArray*` | `nil` | Array of tool definitions |
 | `systemMessage` | `NSDictionary*` | `nil` | System message config |
 | `githubToken` | `NSString*` | `nil` | Session-level GitHub token |
-| `permissionHandler` | `CPPermissionHandler` | `nil` | Permission request handler |
+| `permissionHandler` | `CPPermissionHandler` | `nil` | Permission request handler (`CPPermissionKind` decisions) |
+| `onPermissionRequest` | `CPPermissionRequestHandler` | `nil` | Protocol 4 permission handler (`CPPermissionDecision`); takes precedence over `permissionHandler` |
 | `userInputHandler` | `CPUserInputHandler` | `nil` | ask_user handler (`userInput.request`); enables the ask_user tool |
+| `elicitationHandler` | `CPElicitationHandler` | `nil` | Answers `elicitation.requested` events; enables elicitation |
+| `commands` | `NSArray*` | `nil` | Slash commands created with `CPDefineCommand` (`command.execute` events) |
+| `extensionSources` | `CPExtensionSources*` | `nil` | Extension discovery sources; only the set keys are sent |
+| `extensionPaths` | `NSArray<NSString*>*` | `nil` | Host-supplied extension modules; sent whenever set, including `@[]` |
+| `hostPolicyPreCheck` | `CPHostPolicyPreCheckOptions*` | `nil` | Host policy pre-check callback (experimental) |
 
 ### CPMessageOptions
 
@@ -484,6 +584,7 @@ Events are delivered via blocks registered with `onEvent:` or `onEventType:handl
 | `session.compaction_start` | Infinite session compaction started |
 | `session.compaction_complete` | Compaction finished |
 | `tool.shell_output` | Live shell output (`event.shellOutput`); not persisted |
+| `tool.execution_progress` | Tool progress (`CPEventTypeToolExecutionProgress`, `event.toolCallId`, `event.progressMessage`) |
 
 ## Defining Tools
 
@@ -526,6 +627,8 @@ NSDictionary *timeTool = CPDefineSimpleTool(
 CPSessionConfig *config = [[CPSessionConfig alloc] init];
 config.tools = @[tool, timeTool];
 ```
+
+Under SDK protocol 4 the runtime announces each call of your tool as an `external_tool.requested` session event. The SDK runs the handler on a global queue and answers with `session.tools.handlePendingToolCall`: the `CPToolResult` as the result, or an error when the handler raises or completes with nil. Calls of tools this client did not define belong to another connection and are left alone, and a call the runtime already settled (`external_tool.completed`) is never answered.
 
 ## Streaming
 
@@ -593,23 +696,26 @@ Sessions support persistence through infinite sessions (enabled by default):
 
 ## Permission Handling
 
-Handle permission requests from the Copilot server:
+Permission prompts arrive as `permission.requested` session events, and the SDK answers with `session.permissions.handlePendingPermissionRequest`. Setting a handler sends `permissions.request: true`; without one, the runtime denies custom tools without asking. Answer with an SDK protocol 4 decision through `onPermissionRequest`:
 
 ```objc
 CPSessionConfig *config = [[CPSessionConfig alloc] init];
-config.permissionHandler = ^(NSDictionary *request, NSString *sessionId,
-                              void (^completion)(CPPermissionKind kind)) {
-    NSString *permKind = request[@"kind"];
-    NSLog(@"Permission requested: %@ for session %@", permKind, sessionId);
+config.onPermissionRequest = ^(CPPermissionRequest *request,
+                               void (^completion)(CPPermissionDecision *decision)) {
+    NSLog(@"Permission requested: %@ (request %@)", request.kind, request.requestId);
 
-    // Auto-approve read operations, deny others
-    if ([permKind isEqualToString:@"read"]) {
-        completion(CPPermissionKindApproved);
+    // Approve read operations once, reject others
+    if ([request.kind isEqualToString:@"read"]) {
+        completion([CPPermissionDecision approveOnce]);
     } else {
-        completion(CPPermissionKindDeniedByUser);
+        completion([CPPermissionDecision rejectWithFeedback:@"Only reads are allowed"]);
     }
 };
 ```
+
+The decisions are `approveOnce`, `approveForSession`, `reject` / `rejectWithFeedback:` (the feedback is shown to the model), `userNotAvailable`, and `noResult` (leave the request for another client). Completing with nil, or a handler that raises, answers `user-not-available`. `CPPermissionRequest` also carries `toolCallId`, the full `permissionRequest` dictionary, `promptRequest`, `agentMode`, `permissionMode`, `ownerSessionId`, `programToolCallId`, and `assistedApprovalAssessment` when the runtime sends them.
+
+The original `permissionHandler` keeps working and receives the `permissionRequest` dictionary. Its `CPPermissionKind` values are mapped to protocol 4 decisions: `CPPermissionKindApproved` is sent as `approve-once`, the legacy `CPPermissionKindDeniedByRules`, `CPPermissionKindDeniedNoRule` and `CPPermissionKindDeniedByUser` as `reject`, the newer `CPPermissionKindApproveForSession`, `CPPermissionKindReject` and `CPPermissionKindUserNotAvailable` as `approve-for-session`, `reject` and `user-not-available`, and `CPPermissionKindNoResult` leaves the request unanswered.
 
 ## System Messages
 
@@ -712,6 +818,9 @@ objc/
     CPSdkProtocolVersion.h     - Protocol version constant
   tests/
     CPClientTests.m            - XCTest unit tests
+    CPProtocolDispatchTests.m  - SDK protocol 4 dispatch tests against a scripted runtime
+  conformance/
+    main.m, build.sh, client.sh - Protocol conformance client (see conformance/README.md)
   examples/
     BasicExample.m             - Complete working example
   cookbook/
@@ -736,6 +845,8 @@ swift test
 # Or via Xcode
 # Open Package.swift, select the test target, and run (Cmd+U)
 ```
+
+The protocol conformance client runs the shared scenarios against a real Copilot CLI; see [conformance/README.md](conformance/README.md).
 
 ## Building the Example
 

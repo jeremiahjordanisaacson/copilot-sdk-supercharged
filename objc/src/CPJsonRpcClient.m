@@ -85,16 +85,32 @@ BOOL CPJsonRpcIsMethodNotFoundError(NSError * _Nullable error) {
     dispatch_async(self.sendQueue, ^{
         NSString *requestId = [NSString stringWithFormat:@"%ld", (long)self.nextId++];
 
-        @synchronized (self.pendingRequests) {
-            self.pendingRequests[requestId] = completion;
-        }
-
         NSMutableDictionary *message = [NSMutableDictionary dictionary];
         message[@"jsonrpc"] = kCPJsonRpcVersion;
         message[@"id"] = requestId;
         message[@"method"] = method;
         if (params) {
             message[@"params"] = params;
+        }
+
+        NSString *failure = nil;
+        if (!self.running) {
+            failure = @"Client not connected";
+        } else if (![NSJSONSerialization isValidJSONObject:message]) {
+            failure = [NSString stringWithFormat:@"%@ parameters are not JSON", method];
+        }
+        if (failure) {
+            NSError *error = [NSError errorWithDomain:kCPJsonRpcErrorDomain
+                                                 code:-1
+                                             userInfo:@{NSLocalizedDescriptionKey: failure}];
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                completion(nil, error);
+            });
+            return;
+        }
+
+        @synchronized (self.pendingRequests) {
+            self.pendingRequests[requestId] = completion;
         }
 
         [self writeMessage:message];
@@ -115,7 +131,9 @@ BOOL CPJsonRpcIsMethodNotFoundError(NSError * _Nullable error) {
     });
 }
 
-- (void)sendResponse:(NSString *)requestId
+/// Answers a server request. `requestId` is the request's own `id` value (a number or a
+/// string), echoed unchanged as JSON-RPC requires.
+- (void)sendResponse:(id)requestId
               result:(nullable NSDictionary<NSString *, id> *)result
                error:(nullable NSDictionary<NSString *, id> *)error {
     dispatch_async(self.sendQueue, ^{
@@ -135,6 +153,11 @@ BOOL CPJsonRpcIsMethodNotFoundError(NSError * _Nullable error) {
 #pragma mark - Wire Format
 
 - (void)writeMessage:(NSDictionary *)message {
+    // NSJSONSerialization raises (rather than failing) for objects that are not JSON.
+    if (![NSJSONSerialization isValidJSONObject:message]) {
+        NSLog(@"[CPJsonRpc] Dropped a message that is not JSON: %@", message[@"method"] ?: message[@"id"]);
+        return;
+    }
     NSError *serError = nil;
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:message options:0 error:&serError];
     if (!bodyData) {
@@ -176,6 +199,23 @@ BOOL CPJsonRpcIsMethodNotFoundError(NSError * _Nullable error) {
             [self.readBuffer appendData:chunk];
             [self processBuffer];
         }
+    }
+    // The stream ended: requests still waiting can no longer be answered.
+    self.running = NO;
+    [self failPendingRequestsWithMessage:@"Connection closed"];
+}
+
+- (void)failPendingRequestsWithMessage:(NSString *)message {
+    NSArray *handlers = nil;
+    @synchronized (self.pendingRequests) {
+        handlers = self.pendingRequests.allValues;
+        [self.pendingRequests removeAllObjects];
+    }
+    NSError *error = [NSError errorWithDomain:kCPJsonRpcErrorDomain
+                                         code:-1
+                                     userInfo:@{NSLocalizedDescriptionKey: message}];
+    for (void (^handler)(NSDictionary *, NSError *) in handlers) {
+        handler(nil, error);
     }
 }
 
@@ -288,12 +328,15 @@ BOOL CPJsonRpcIsMethodNotFoundError(NSError * _Nullable error) {
         }
 
         if (reqHandler) {
-            NSString *idStr = [NSString stringWithFormat:@"%@", msgId];
-            reqHandler(params, ^(NSDictionary * _Nullable result, NSDictionary * _Nullable error) {
-                [self sendResponse:idStr result:result error:error];
+            // Handlers run off the read queue: one that waits for another response (read by
+            // this queue) must not block reading.
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                reqHandler(params, ^(NSDictionary * _Nullable result, NSDictionary * _Nullable error) {
+                    [self sendResponse:msgId result:result error:error];
+                });
             });
         } else {
-            [self sendResponse:[NSString stringWithFormat:@"%@", msgId]
+            [self sendResponse:msgId
                         result:nil
                          error:@{@"code": @(-32601), @"message": @"Method not found"}];
         }

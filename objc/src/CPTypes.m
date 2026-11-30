@@ -70,6 +70,15 @@ NSString * const CPNetworkScopeRuntime = @"runtime";
 
 NSString * const CPPolicyHelperFailureErrorKey = @"CPPolicyHelperFailure";
 
+NSString * const CPMcpServerDeferToolsKey = @"deferTools";
+NSString * const CPEventTypeToolExecutionProgress = @"tool.execution_progress";
+NSString * const CPHostPolicyPreCheckDecisionApprove = @"approve";
+NSString * const CPHostPolicyPreCheckDecisionDefer = @"defer";
+
+static NSDictionary *CPDictionaryOrNil(id value) {
+    return [value isKindOfClass:[NSDictionary class]] ? value : nil;
+}
+
 #pragma mark - CPProviderTokenArgs
 
 @implementation CPProviderTokenArgs
@@ -509,6 +518,13 @@ NSString * const CPPolicyHelperFailureErrorKey = @"CPPolicyHelperFailure";
 
 #pragma mark - CPToolInvocation
 
+@interface CPToolInvocation ()
+@property (nonatomic, copy, readwrite, nullable) NSString *requestId;
+/// Sends `session.tools.reportProgress` until the handler finishes and runs `done` (when
+/// non-nil) once the report is settled; nil disables progress.
+@property (nonatomic, copy, nullable) void (^progressSender)(NSString *message, void (^ _Nullable done)(void));
+@end
+
 @implementation CPToolInvocation
 
 - (instancetype)initWithSessionId:(NSString *)sessionId
@@ -523,6 +539,42 @@ NSString * const CPPolicyHelperFailureErrorKey = @"CPPolicyHelperFailure";
         _arguments = [arguments copy];
     }
     return self;
+}
+
+- (instancetype)initWithSessionId:(NSString *)sessionId
+                       toolCallId:(NSString *)toolCallId
+                         toolName:(NSString *)toolName
+                        arguments:(nullable NSDictionary<NSString *, id> *)arguments
+                        requestId:(NSString *)requestId
+                   progressSender:(void (^)(NSString *message, void (^ _Nullable done)(void)))progressSender {
+    self = [self initWithSessionId:sessionId toolCallId:toolCallId toolName:toolName arguments:arguments];
+    if (self) {
+        _requestId = [requestId copy];
+        _progressSender = [progressSender copy];
+    }
+    return self;
+}
+
+- (void)reportProgress:(NSString *)message {
+    [self reportProgress:message completion:nil];
+}
+
+- (void)reportProgress:(NSString *)message completion:(nullable void (^)(void))completion {
+    void (^sender)(NSString *, void (^)(void)) = nil;
+    @synchronized (self) {
+        sender = self.progressSender;
+    }
+    if (sender && [message isKindOfClass:[NSString class]]) {
+        sender(message, completion);
+    } else if (completion) {
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), completion);
+    }
+}
+
+- (void)disableProgressReporting {
+    @synchronized (self) {
+        self.progressSender = nil;
+    }
 }
 
 @end
@@ -1069,6 +1121,7 @@ NSString * const CPPolicyHelperFailureErrorKey = @"CPPolicyHelperFailure";
         _parentId = [CPStringOrNil(envelope[@"parentId"]) copy];
         _agentId = [CPStringOrNil(envelope[@"agentId"]) copy];
         _ephemeral = [CPNumberOrNil(envelope[@"ephemeral"]) boolValue];
+        _occurredAt = [CPStringOrNil(envelope[@"occurredAt"]) copy];
         id data = envelope[@"data"];
         [self applyData:[data isKindOfClass:[NSDictionary class]] ? data : nil];
     }
@@ -1083,6 +1136,7 @@ NSString * const CPPolicyHelperFailureErrorKey = @"CPPolicyHelperFailure";
     _message = [CPStringOrNil(data[@"message"]) copy];
     _toolName = [CPStringOrNil(data[@"toolName"]) copy];
     _toolCallId = [CPStringOrNil(data[@"toolCallId"]) copy];
+    _progressMessage = [CPStringOrNil(data[@"progressMessage"]) copy];
     if ([_type isEqualToString:CPEventTypeToolShellOutput]) {
         _shellOutput = [[CPToolShellOutputData alloc] initWithDictionary:data];
     }
@@ -1178,7 +1232,8 @@ NSString * const CPPolicyHelperFailureErrorKey = @"CPPolicyHelperFailure";
 #pragma mark - CPSessionConfig
 
 /// Tool definitions as sent on the wire: SDK-private keys (such as the `_handler` block
-/// added by `CPDefineTool`) are dropped.
+/// added by `CPDefineTool`) are dropped, and tools with a handler are declared with
+/// `hasHandler: true` so the runtime broadcasts their calls as `external_tool.requested`.
 static NSArray *CPWireToolDefinitions(NSArray *tools) {
     NSMutableArray *definitions = [NSMutableArray arrayWithCapacity:tools.count];
     for (id tool in tools) {
@@ -1189,7 +1244,22 @@ static NSArray *CPWireToolDefinitions(NSArray *tools) {
                 definition[key] = obj;
             }
         }];
+        if (((NSDictionary *)tool)[@"_handler"]) definition[@"hasHandler"] = @YES;
         [definitions addObject:definition];
+    }
+    return definitions;
+}
+
+/// Slash commands as declared in `interaction.commands`: `{name, description}` (description
+/// defaults to ""); the handlers added by `CPDefineCommand` stay in the client.
+static NSArray *CPWireCommandDefinitions(NSArray *commands) {
+    NSMutableArray *definitions = [NSMutableArray arrayWithCapacity:commands.count];
+    for (id command in commands) {
+        if (![command isKindOfClass:[NSDictionary class]]) continue;
+        NSString *name = CPStringOrNil(((NSDictionary *)command)[@"name"]);
+        if (!name) continue;
+        NSString *description = CPStringOrNil(((NSDictionary *)command)[@"description"]) ?: @"";
+        [definitions addObject:@{@"name": name, @"description": description}];
     }
     return definitions;
 }
@@ -1215,11 +1285,12 @@ static NSArray *CPWireToolDefinitions(NSArray *tools) {
     if (self.includeSubAgentStreamingEvents) dict[@"includeSubAgentStreamingEvents"] = @YES;
     if (self.enableConfigDiscovery) dict[@"enableConfigDiscovery"] = @YES;
     if (self.mcpServers) dict[@"mcpServers"] = self.mcpServers;
-    if (self.commands) dict[@"commands"] = self.commands;
+    if (self.commands) dict[@"commands"] = CPWireCommandDefinitions(self.commands);
     if (self.systemMessage) dict[@"systemMessage"] = self.systemMessage;
     if (self.githubToken) dict[@"gitHubToken"] = self.githubToken;
     if (self.instructionDirectories) dict[@"instructionDirectories"] = self.instructionDirectories;
-    if (self.permissionHandler) dict[@"requestPermission"] = @YES;
+    if (self.permissionHandler || self.onPermissionRequest) dict[@"requestPermission"] = @YES;
+    if (self.elicitationHandler) dict[@"requestElicitation"] = @YES;
     if (self.exitPlanModeHandler) dict[@"requestExitPlanMode"] = @YES;
     if (self.enableSessionTelemetry) dict[@"enableSessionTelemetry"] = @YES;
 
@@ -1307,7 +1378,154 @@ static NSArray *CPWireToolDefinitions(NSArray *tools) {
     // --- v3.1.0 session options ---
     if (self.userInputHandler) dict[@"requestUserInput"] = @YES;
 
+    // --- v3.2.0 session options (root keys; hostPolicyPreCheck is never sent) ---
+    if (self.extensionSources) dict[@"extensionSources"] = [self.extensionSources toDictionary];
+    if (self.extensionPaths) dict[@"extensionPaths"] = self.extensionPaths;
+
     return [dict copy];
+}
+
+@end
+
+#pragma mark - v3.2.0 Types
+
+@implementation CPPermissionRequest
+
+- (instancetype)initWithSessionId:(NSString *)sessionId eventData:(NSDictionary<NSString *, id> *)data {
+    self = [super init];
+    if (self) {
+        NSDictionary *permissionRequest = CPDictionaryOrNil(data[@"permissionRequest"]) ?: @{};
+        _sessionId = [sessionId copy];
+        _requestId = [(CPStringOrNil(data[@"requestId"]) ?: @"") copy];
+        _kind = [(CPStringOrNil(permissionRequest[@"kind"]) ?: @"unknown") copy];
+        _toolCallId = [CPStringOrNil(permissionRequest[@"toolCallId"]) copy];
+        _permissionRequest = [permissionRequest copy];
+        _promptRequest = [CPDictionaryOrNil(data[@"promptRequest"]) copy];
+        _agentMode = [CPStringOrNil(data[@"agentMode"]) copy];
+        _permissionMode = [CPStringOrNil(data[@"permissionMode"]) copy];
+        _ownerSessionId = [CPStringOrNil(data[@"ownerSessionId"]) copy];
+        _programToolCallId = [CPStringOrNil(data[@"programToolCallId"]) copy];
+        _assistedApprovalAssessment = [CPDictionaryOrNil(data[@"assistedApprovalAssessment"]) copy];
+    }
+    return self;
+}
+
+@end
+
+@interface CPPermissionDecision ()
+- (instancetype)initWithKind:(NSString *)kind feedback:(nullable NSString *)feedback;
+@end
+
+@implementation CPPermissionDecision
+
+- (instancetype)initWithKind:(NSString *)kind feedback:(nullable NSString *)feedback {
+    self = [super init];
+    if (self) {
+        _kind = [kind copy];
+        _feedback = [feedback copy];
+    }
+    return self;
+}
+
++ (instancetype)approveOnce {
+    return [[self alloc] initWithKind:@"approve-once" feedback:nil];
+}
+
++ (instancetype)approveForSession {
+    return [[self alloc] initWithKind:@"approve-for-session" feedback:nil];
+}
+
++ (instancetype)reject {
+    return [[self alloc] initWithKind:@"reject" feedback:nil];
+}
+
++ (instancetype)rejectWithFeedback:(nullable NSString *)feedback {
+    return [[self alloc] initWithKind:@"reject" feedback:feedback];
+}
+
++ (instancetype)userNotAvailable {
+    return [[self alloc] initWithKind:@"user-not-available" feedback:nil];
+}
+
++ (instancetype)noResult {
+    return [[self alloc] initWithKind:@"no-result" feedback:nil];
+}
+
+@end
+
+@implementation CPExtensionSources
+
+- (NSDictionary<NSString *, id> *)toDictionary {
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    if (self.user) dict[@"user"] = @(self.user.boolValue);
+    if (self.project) dict[@"project"] = @(self.project.boolValue);
+    if (self.plugins) dict[@"plugins"] = @(self.plugins.boolValue);
+    return [dict copy];
+}
+
+@end
+
+@implementation CPHostPolicyPreCheckRequest
+
+- (instancetype)initWithDictionary:(NSDictionary<NSString *, id> *)dict {
+    self = [super init];
+    if (self) {
+        _sessionId = [(CPStringOrNil(dict[@"sessionId"]) ?: @"") copy];
+        _requestId = [(CPStringOrNil(dict[@"requestId"]) ?: @"") copy];
+        _permissionRequest = dict[@"permissionRequest"];
+        _promptRequest = dict[@"promptRequest"];
+        _agentMode = [CPStringOrNil(dict[@"agentMode"]) copy];
+        _policyRevision = [CPNumberOrNil(dict[@"policyRevision"]) longLongValue];
+    }
+    return self;
+}
+
+@end
+
+@implementation CPHostPolicyPreCheckResult
+
++ (instancetype)resultWithDecision:(NSString *)decision policyRevision:(int64_t)policyRevision {
+    CPHostPolicyPreCheckResult *result = [[self alloc] init];
+    result.decision = decision;
+    result.policyRevision = policyRevision;
+    return result;
+}
+
+- (NSDictionary<NSString *, id> *)toDictionary {
+    return @{@"decision": self.decision ?: CPHostPolicyPreCheckDecisionDefer,
+             @"policyRevision": @(self.policyRevision)};
+}
+
+@end
+
+@implementation CPHostPolicyPreCheckOptions
+@end
+
+@implementation CPPermissionsCapabilities
+
+- (instancetype)initWithDictionary:(NSDictionary<NSString *, id> *)dict {
+    self = [super init];
+    if (self) {
+        _assistedApproval = [CPNumberOrNil(dict[@"assistedApproval"]) boolValue];
+        _bypassPermissions = [CPNumberOrNil(dict[@"bypassPermissions"]) boolValue];
+        _hostPolicyPreCheck = CPNumberOrNil(dict[@"hostPolicyPreCheck"]);
+    }
+    return self;
+}
+
+@end
+
+@implementation CPCommandContext
+
+- (instancetype)initWithSessionId:(NSString *)sessionId eventData:(NSDictionary<NSString *, id> *)data {
+    self = [super init];
+    if (self) {
+        _sessionId = [sessionId copy];
+        _command = [(CPStringOrNil(data[@"command"]) ?: @"") copy];
+        _commandName = [(CPStringOrNil(data[@"commandName"]) ?: @"") copy];
+        _args = [(CPStringOrNil(data[@"args"]) ?: @"") copy];
+    }
+    return self;
 }
 
 @end

@@ -207,7 +207,10 @@ public actor CopilotClient {
 
         var params: [String: Any] = [:]
         if let model = config.model { params["model"] = model }
-        if let sid = config.sessionId { params["sessionId"] = sid }
+        // A client-chosen id lets the session be registered before `session.create` is sent,
+        // so events and requests that arrive while it is being created are routed to it.
+        let requestedSessionId = config.sessionId ?? UUID().uuidString.lowercased()
+        params["sessionId"] = requestedSessionId
         if let name = config.name { params["name"] = name }
         if let re = config.reasoningEffort { params["reasoningEffort"] = re.rawValue }
         if let tools = config.tools { params["tools"] = tools.map { $0.toWireFormat() } }
@@ -223,6 +226,8 @@ public actor CopilotClient {
         params["requestUserInput"] = config.onUserInputRequest != nil
         params["hooks"] = config.hooks?.hasAnyHandler ?? false
         params["requestExitPlanMode"] = config.onExitPlanMode != nil
+        if config.onElicitationRequest != nil { params["requestElicitation"] = true }
+        if let commands = config.commands { params["commands"] = commandsWireFormat(commands) }
         if config.onShellAuthenticationRequest != nil {
             params["requestShellAuthentication"] = true
         }
@@ -338,46 +343,30 @@ public actor CopilotClient {
         if let registrationId = registrationId {
             params["gitHubTokenProviderRegistrationId"] = registrationId
         }
+        if let sources = config.extensionSources {
+            params["extensionSources"] = sources.toWireFormat()
+        }
+        if let paths = config.extensionPaths { params["extensionPaths"] = paths }
 
         await injectTraceContext(&params)
 
         let payload = groupForMode(params, isResume: false)
-        let response = try await sendSessionRequest(
-            method: "session.create", payload: payload, rpc: rpc,
-            registrationId: registrationId, tokenProvider: config.gitHubTokenProvider)
-
-        guard let sessionId = response["sessionId"] as? String else {
-            if let registrationId = registrationId {
-                gitHubTokenProviders.removeValue(forKey: registrationId)
-            }
-            throw CopilotError.invalidResponse("Missing sessionId in session.create response")
-        }
-        let workspacePath = response["workspacePath"] as? String
-
-        let session = await makeSession(
-            sessionId: sessionId, rpc: rpc, workspacePath: workspacePath,
-            registrationId: registrationId)
-
-        if let tools = config.tools {
-            await session.registerTools(tools)
-        }
-        if let handler = config.onPermissionRequest {
-            await session.registerPermissionHandler(handler)
-        }
-        if let handler = config.onUserInputRequest {
-            await session.registerUserInputHandler(handler)
-        }
-        if let hooks = config.hooks {
-            await session.registerHooks(hooks)
-        }
-        if let handler = config.onExitPlanMode {
-            await session.registerExitPlanModeHandler(handler)
-        }
-        await session.registerShellAuthenticationHandler(config.onShellAuthenticationRequest)
-        await session.registerMemoryStore(config.memory?.storeMemory)
-
-        sessions[sessionId] = session
-        return session
+        return try await openSession(
+            method: "session.create", sessionId: requestedSessionId, payload: payload, rpc: rpc,
+            registrationId: registrationId, tokenProvider: config.gitHubTokenProvider,
+            handlers: SessionHandlerOptions(
+                tools: config.tools,
+                onPermissionRequest: config.onPermissionRequest,
+                onUserInputRequest: config.onUserInputRequest,
+                hooks: config.hooks,
+                onExitPlanMode: config.onExitPlanMode,
+                onShellAuthenticationRequest: config.onShellAuthenticationRequest,
+                storeMemory: config.memory?.storeMemory,
+                onElicitationRequest: config.onElicitationRequest,
+                commands: config.commands,
+                onMcpAuthRequest: config.onMcpAuthRequest,
+                hostPolicyPreCheck: config.hostPolicyPreCheck
+            ))
     }
 
     // MARK: - Resume Session
@@ -421,6 +410,8 @@ public actor CopilotClient {
         params["requestUserInput"] = config.onUserInputRequest != nil
         params["hooks"] = config.hooks?.hasAnyHandler ?? false
         params["requestExitPlanMode"] = config.onExitPlanMode != nil
+        if config.onElicitationRequest != nil { params["requestElicitation"] = true }
+        if let commands = config.commands { params["commands"] = commandsWireFormat(commands) }
         if config.onShellAuthenticationRequest != nil {
             params["requestShellAuthentication"] = true
         }
@@ -494,46 +485,31 @@ public actor CopilotClient {
         if let registrationId = registrationId {
             params["gitHubTokenProviderRegistrationId"] = registrationId
         }
+        if let sources = config.extensionSources {
+            params["extensionSources"] = sources.toWireFormat()
+        }
+        // Sent whenever supplied: an empty list removes previously supplied entries.
+        if let paths = config.extensionPaths { params["extensionPaths"] = paths }
 
         await injectTraceContext(&params)
 
         let payload = groupForMode(params, isResume: true)
-        let response = try await sendSessionRequest(
-            method: "session.resume", payload: payload, rpc: rpc,
-            registrationId: registrationId, tokenProvider: config.gitHubTokenProvider)
-
-        guard let resumedSessionId = response["sessionId"] as? String else {
-            if let registrationId = registrationId {
-                gitHubTokenProviders.removeValue(forKey: registrationId)
-            }
-            throw CopilotError.invalidResponse("Missing sessionId in session.resume response")
-        }
-        let workspacePath = response["workspacePath"] as? String
-
-        let session = await makeSession(
-            sessionId: resumedSessionId, rpc: rpc, workspacePath: workspacePath,
-            registrationId: registrationId)
-
-        if let tools = config.tools {
-            await session.registerTools(tools)
-        }
-        if let handler = config.onPermissionRequest {
-            await session.registerPermissionHandler(handler)
-        }
-        if let handler = config.onUserInputRequest {
-            await session.registerUserInputHandler(handler)
-        }
-        if let hooks = config.hooks {
-            await session.registerHooks(hooks)
-        }
-        if let handler = config.onExitPlanMode {
-            await session.registerExitPlanModeHandler(handler)
-        }
-        await session.registerShellAuthenticationHandler(config.onShellAuthenticationRequest)
-        await session.registerMemoryStore(config.memory?.storeMemory)
-
-        sessions[resumedSessionId] = session
-        return session
+        return try await openSession(
+            method: "session.resume", sessionId: sessionId, payload: payload, rpc: rpc,
+            registrationId: registrationId, tokenProvider: config.gitHubTokenProvider,
+            handlers: SessionHandlerOptions(
+                tools: config.tools,
+                onPermissionRequest: config.onPermissionRequest,
+                onUserInputRequest: config.onUserInputRequest,
+                hooks: config.hooks,
+                onExitPlanMode: config.onExitPlanMode,
+                onShellAuthenticationRequest: config.onShellAuthenticationRequest,
+                storeMemory: config.memory?.storeMemory,
+                onElicitationRequest: config.onElicitationRequest,
+                commands: config.commands,
+                onMcpAuthRequest: nil,
+                hostPolicyPreCheck: config.hostPolicyPreCheck
+            ))
     }
 
     // MARK: - Ping
@@ -701,6 +677,47 @@ public actor CopilotClient {
             throw CopilotError.notConnected
         }
         _ = try await rpc.sendRequest(method: "managedSettings.clearCache", params: [:])
+    }
+
+    // MARK: - Runtime Command Catalog and Context Board
+
+    /// Lists the runtime's built-in slash command catalog (`commands.list`, server scoped).
+    /// Not to be confused with the session's commands. Experimental.
+    ///
+    /// - Parameters:
+    ///   - includeUnavailable: Include commands unavailable before session creation (the
+    ///     runtime default is false). Sent only when set.
+    ///   - forgeAgentEnabled: Show Forge chronicle choices (metadata only). Sent only when set.
+    public func listCommands(
+        includeUnavailable: Bool? = nil, forgeAgentEnabled: Bool? = nil
+    ) async throws -> CommandList {
+        guard let rpc = rpcClient else {
+            throw CopilotError.notConnected
+        }
+        var params: [String: Any] = [:]
+        if let includeUnavailable = includeUnavailable {
+            params["includeUnavailable"] = includeUnavailable
+        }
+        if let forgeAgentEnabled = forgeAgentEnabled {
+            params["forgeAgentEnabled"] = forgeAgentEnabled
+        }
+        let result = try await rpc.sendRequest(method: "commands.list", params: params)
+        let commands = (result["commands"] as? [[String: Any]] ?? []).map {
+            SlashCommandInfo.from($0)
+        }
+        return CommandList(commands: commands)
+    }
+
+    /// Returns the runtime-owned instructions for an agent that consolidates a session
+    /// context board (`contextBoard.getConsolidationPrompt`). Runtimes without the method
+    /// fail with a method-not-found `JsonRpcError`. Experimental.
+    public func getContextBoardConsolidationPrompt() async throws -> String {
+        guard let rpc = rpcClient else {
+            throw CopilotError.notConnected
+        }
+        let result = try await rpc.sendRequest(
+            method: "contextBoard.getConsolidationPrompt", params: [:])
+        return result["prompt"] as? String ?? ""
     }
 
     // MARK: - MCP Secrets
@@ -902,7 +919,7 @@ public actor CopilotClient {
             // Node entry points (for example `@github/copilot/npm-loader.js`) run with node.
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             process.arguments = ["node", resolvedCliPath] + args
-        } else if resolvedCliPath.contains("/") {
+        } else if resolvedCliPath.contains("/") || resolvedCliPath.contains("\\") {
             // Native binaries and shims with a shebang (`node_modules/.bin/copilot`) run directly.
             process.executableURL = URL(fileURLWithPath: resolvedCliPath)
             process.arguments = args
@@ -941,12 +958,30 @@ public actor CopilotClient {
         cliProcess = process
 
         // Set up JSON-RPC client over stdio
+        await attachTransport(
+            readHandle: stdoutPipe.fileHandleForReading,
+            writeHandle: stdinPipe.fileHandleForWriting)
+    }
+
+    /// Connects to a runtime over already-open pipes without spawning a process: the
+    /// `connect` / `ping` handshake is skipped. Used by the SDK's tests to drive the client
+    /// with a scripted JSON-RPC peer.
+    func connectForTesting(readHandle: FileHandle, writeHandle: FileHandle) async {
+        await attachTransport(readHandle: readHandle, writeHandle: writeHandle)
+        state = .connected
+    }
+
+    /// Starts the JSON-RPC client over the given pipes and registers the requests that the
+    /// runtime still sends as JSON-RPC requests under SDK protocol 4. Tool calls, permission
+    /// prompts, elicitations, slash commands and MCP OAuth prompts arrive as session events
+    /// instead (see `CopilotSession`).
+    private func attachTransport(readHandle: FileHandle, writeHandle: FileHandle) async {
         let rpc = JsonRpcClient()
         rpcClient = rpc
 
         await rpc.start(
-            readHandle: stdoutPipe.fileHandleForReading,
-            writeHandle: stdinPipe.fileHandleForWriting,
+            readHandle: readHandle,
+            writeHandle: writeHandle,
             notificationHandler: { [weak self] method, params in
                 guard let self = self else { return }
                 await self.handleNotification(method: method, params: params)
@@ -954,20 +989,6 @@ public actor CopilotClient {
         )
 
         // Register request handlers
-        await rpc.setRequestHandler(method: "tool.call") { [weak self] params in
-            guard let self = self else {
-                throw JsonRpcError(code: -32000, message: "Client deallocated")
-            }
-            return try await self.handleToolCall(params)
-        }
-
-        await rpc.setRequestHandler(method: "permission.request") { [weak self] params in
-            guard let self = self else {
-                throw JsonRpcError(code: -32000, message: "Client deallocated")
-            }
-            return try await self.handlePermissionRequest(params)
-        }
-
         await rpc.setRequestHandler(method: "userInput.request") { [weak self] params in
             guard let self = self else {
                 throw JsonRpcError(code: -32000, message: "Client deallocated")
@@ -987,6 +1008,13 @@ public actor CopilotClient {
                 throw JsonRpcError(code: -32000, message: "Client deallocated")
             }
             return try await self.handleExitPlanModeRequest(params)
+        }
+
+        await rpc.setRequestHandler(method: "hostPolicy.preCheck") { [weak self] params in
+            guard let self = self else {
+                throw JsonRpcError(code: -32600, message: "Host policy pre-check owner is unavailable")
+            }
+            return try await self.handleHostPolicyPreCheck(params)
         }
 
         await rpc.setRequestHandler(method: "gitHubToken.getToken") { [weak self] params in
@@ -1234,6 +1262,110 @@ public actor CopilotClient {
         return session
     }
 
+    /// Shared `session.create` / `session.resume` flow. The session and its handlers are
+    /// registered before the request is sent, so events and requests (for example
+    /// `hostPolicy.preCheck`, or pending tool calls re-broadcast on resume) that arrive
+    /// while it is being created reach it. On failure the previous registration is restored.
+    private func openSession(
+        method: String,
+        sessionId requestedSessionId: String,
+        payload: [String: Any],
+        rpc: JsonRpcClient,
+        registrationId: String?,
+        tokenProvider: GitHubTokenProvider?,
+        handlers: SessionHandlerOptions
+    ) async throws -> CopilotSession {
+        let session = await makeSession(
+            sessionId: requestedSessionId, rpc: rpc, workspacePath: nil,
+            registrationId: registrationId)
+        await registerHandlers(handlers, on: session)
+        let replaced = sessions[requestedSessionId]
+        sessions[requestedSessionId] = session
+        do {
+            let response = try await sendSessionRequest(
+                method: method, payload: payload, rpc: rpc,
+                registrationId: registrationId, tokenProvider: tokenProvider)
+            guard let returnedSessionId = response["sessionId"] as? String else {
+                throw CopilotError.invalidResponse("Missing sessionId in \(method) response")
+            }
+            guard returnedSessionId == requestedSessionId else {
+                throw CopilotError.invalidResponse(
+                    "\(method) returned sessionId \(returnedSessionId) but the caller requested \(requestedSessionId)"
+                )
+            }
+            await session.setWorkspacePath(response["workspacePath"] as? String)
+            if let hostPolicyPreCheck = handlers.hostPolicyPreCheck {
+                try await configureHostPolicyPreCheck(
+                    session, policyRevision: hostPolicyPreCheck.policyRevision)
+            }
+            if handlers.onMcpAuthRequest != nil {
+                // The runtime delegates interactive MCP OAuth to clients that registered
+                // interest in `mcp.oauth_required`.
+                _ = try await rpc.sendRequest(
+                    method: "session.eventLog.registerInterest",
+                    params: ["sessionId": requestedSessionId, "eventType": "mcp.oauth_required"])
+            }
+            return session
+        } catch {
+            await session.discard()
+            if sessions[requestedSessionId] === session {
+                sessions[requestedSessionId] = replaced
+            }
+            if let registrationId = registrationId {
+                gitHubTokenProviders.removeValue(forKey: registrationId)
+            }
+            throw error
+        }
+    }
+
+    /// Registers the session's callbacks before `session.create` / `session.resume` is sent.
+    private func registerHandlers(_ handlers: SessionHandlerOptions, on session: CopilotSession)
+        async
+    {
+        if let tools = handlers.tools {
+            await session.registerTools(tools)
+        }
+        if let handler = handlers.onPermissionRequest {
+            await session.registerPermissionHandler(handler)
+        }
+        if let handler = handlers.onUserInputRequest {
+            await session.registerUserInputHandler(handler)
+        }
+        if let hooks = handlers.hooks {
+            await session.registerHooks(hooks)
+        }
+        if let handler = handlers.onExitPlanMode {
+            await session.registerExitPlanModeHandler(handler)
+        }
+        await session.registerShellAuthenticationHandler(handlers.onShellAuthenticationRequest)
+        await session.registerMemoryStore(handlers.storeMemory)
+        await session.registerElicitationHandler(handlers.onElicitationRequest)
+        if let commands = handlers.commands {
+            await session.registerCommands(commands)
+        }
+        await session.registerMcpAuthHandler(handlers.onMcpAuthRequest)
+        await session.registerHostPolicyPreCheck(handlers.hostPolicyPreCheck?.onRequest)
+    }
+
+    /// Declares the host policy pre-check (`session.permissions.configure`) when, and only
+    /// when, `session.permissions.getCapabilities` reports `hostPolicyPreCheck: true`.
+    /// Errors propagate like any other session-creation error.
+    private func configureHostPolicyPreCheck(_ session: CopilotSession, policyRevision: Int64)
+        async throws
+    {
+        let capabilities = try await session.getPermissionCapabilities()
+        guard capabilities.hostPolicyPreCheck == true else { return }
+        try await session.configurePermissions(
+            PermissionsConfigureParams(
+                hostPolicyPreCheck: PermissionsConfigureHostPolicyPreCheck(
+                    enabled: true, policyRevision: policyRevision)))
+    }
+
+    /// Slash commands as declared in `interaction.commands` (handlers stay in the client).
+    private func commandsWireFormat(_ commands: [CommandDefinition]) -> [[String: Any]] {
+        commands.map { ["name": $0.name, "description": $0.description ?? ""] }
+    }
+
     private func releaseSession(
         _ sessionId: String, identity: ObjectIdentifier, registrationId: String?
     ) {
@@ -1274,11 +1406,8 @@ public actor CopilotClient {
             let event = SessionEvent.from(dict: eventDict)
         else { return }
 
-        if let session = sessions[sessionId] {
-            Task {
-                await session.dispatchEvent(event)
-            }
-        }
+        // Queued per session so handlers see events in arrival order without blocking reads.
+        sessions[sessionId]?.enqueueEvent(event)
     }
 
     private func handleSessionLifecycleNotification(_ params: [String: Any]) {
@@ -1294,75 +1423,16 @@ public actor CopilotClient {
 
     // MARK: - Private: Server Request Handlers
 
-    private func handleToolCall(_ params: [String: Any]) async throws -> [String: Any]? {
-        guard let sessionId = params["sessionId"] as? String,
-            let toolCallId = params["toolCallId"] as? String,
-            let toolName = params["toolName"] as? String
+    /// Answers `hostPolicy.preCheck` with the owning session's
+    /// `HostPolicyPreCheckOptions.onRequest`: `{decision, policyRevision}`. Requests for an
+    /// unknown session or a session without the callback fail with JSON-RPC error -32600.
+    private func handleHostPolicyPreCheck(_ params: [String: Any]) async throws -> [String: Any]? {
+        let request = HostPolicyPreCheckRequest.from(params)
+        guard let session = sessions[request.sessionId], await session.hasHostPolicyPreCheck()
         else {
-            throw JsonRpcError(code: -32602, message: "Invalid tool call payload")
+            throw JsonRpcError(code: -32600, message: "Host policy pre-check owner is unavailable")
         }
-
-        guard let session = sessions[sessionId] else {
-            throw JsonRpcError(code: -32000, message: "Unknown session \(sessionId)")
-        }
-
-        let handler = await session.getToolHandler(toolName)
-        guard let handler = handler else {
-            return [
-                "result": [
-                    "textResultForLlm":
-                        "Tool '\(toolName)' is not supported by this client instance.",
-                    "resultType": "failure",
-                    "error": "tool '\(toolName)' not supported",
-                ] as [String: Any]
-            ]
-        }
-
-        let invocation = ToolInvocation(
-            sessionId: sessionId,
-            toolCallId: toolCallId,
-            toolName: toolName,
-            arguments: params["arguments"]
-        )
-
-        do {
-            let rawResult = try await handler(params["arguments"], invocation)
-            let resultObj = normalizeToolResult(rawResult)
-            return ["result": encodeToDictionary(resultObj) ?? [:]]
-        } catch {
-            return [
-                "result": [
-                    "textResultForLlm":
-                        "Invoking this tool produced an error. Detailed information is not available.",
-                    "resultType": "failure",
-                    "error": error.localizedDescription,
-                    "toolTelemetry": [:],
-                ] as [String: Any]
-            ]
-        }
-    }
-
-    private func handlePermissionRequest(_ params: [String: Any]) async throws -> [String: Any]? {
-        guard let sessionId = params["sessionId"] as? String,
-            let requestData = params["permissionRequest"] as? [String: Any]
-        else {
-            throw JsonRpcError(code: -32602, message: "Invalid permission request payload")
-        }
-
-        guard let session = sessions[sessionId] else {
-            throw JsonRpcError(code: -32000, message: "Session not found: \(sessionId)")
-        }
-
-        do {
-            let result = try await session.handlePermissionRequest(requestData)
-            return ["result": encodeToDictionary(result) ?? [:]]
-        } catch {
-            return [
-                "result": [
-                    "kind": "denied-no-approval-rule-and-could-not-request-from-user"
-                ] as [String: Any]
-            ]
-        }
+        return try await session.handleHostPolicyPreCheck(request).toWireFormat()
     }
 
     private func handleUserInputRequest(_ params: [String: Any]) async throws -> [String: Any]? {
@@ -1686,41 +1756,22 @@ public actor CopilotClient {
         if let tp = ctx.traceparent { params["traceparent"] = tp }
         if let ts = ctx.tracestate { params["tracestate"] = ts }
     }
+}
 
-    // MARK: - Private: Tool Result Normalization
-
-    private func normalizeToolResult(_ result: Any?) -> ToolResultObject {
-        if result == nil {
-            return ToolResultObject(
-                textResultForLlm: "Tool returned no result",
-                resultType: .failure,
-                error: "tool returned no result"
-            )
-        }
-
-        if let resultObj = result as? ToolResultObject {
-            return resultObj
-        }
-
-        if let toolResult = result as? ToolResult {
-            return toolResult.toResultObject()
-        }
-
-        if let str = result as? String {
-            return ToolResultObject(textResultForLlm: str, resultType: .success)
-        }
-
-        // Try to JSON-serialize other types
-        if let data = try? JSONSerialization.data(
-            withJSONObject: result!, options: []),
-            let str = String(data: data, encoding: .utf8)
-        {
-            return ToolResultObject(textResultForLlm: str, resultType: .success)
-        }
-
-        return ToolResultObject(
-            textResultForLlm: String(describing: result!), resultType: .success)
-    }
+/// Session callbacks shared by `SessionConfig` and `ResumeSessionConfig`, registered on the
+/// session before `session.create` / `session.resume` is sent.
+private struct SessionHandlerOptions: Sendable {
+    var tools: [Tool]?
+    var onPermissionRequest: PermissionHandler?
+    var onUserInputRequest: UserInputHandler?
+    var hooks: SessionHooks?
+    var onExitPlanMode: ExitPlanModeHandler?
+    var onShellAuthenticationRequest: ShellAuthenticationHandler?
+    var storeMemory: MemoryStoreHandler?
+    var onElicitationRequest: ElicitationHandler?
+    var commands: [CommandDefinition]?
+    var onMcpAuthRequest: McpAuthHandler?
+    var hostPolicyPreCheck: HostPolicyPreCheckOptions?
 }
 
 // MARK: - Codable Helpers
