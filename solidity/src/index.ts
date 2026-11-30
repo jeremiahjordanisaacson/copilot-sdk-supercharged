@@ -101,6 +101,19 @@ export type {
     UserInputImageAttachmentConstraints,
     UserInputRequest,
     UserInputResponse,
+    // v3.2.0 types (tool progress, extension sources, host policy pre-check,
+    // permission capabilities/configure, runtime command catalog)
+    CommandList,
+    ExtensionSources,
+    HostPolicyPreCheckOptions,
+    HostPolicyPreCheckRequest,
+    HostPolicyPreCheckResult,
+    PermissionsCapabilities,
+    PermissionsConfigureParams,
+    PermissionsConfigureResult,
+    RuntimeCommandCatalogRequest,
+    ToolExecutionProgressData,
+    ToolInvocation,
 } from "./types.js";
 
 // Upstream-sync feature constants
@@ -111,6 +124,7 @@ export {
     MessageSource,
     PermissionModeRefusalReason,
     TOOL_SHELL_OUTPUT_EVENT,
+    TOOL_EXECUTION_PROGRESS_EVENT,
 } from "./types.js";
 
 // SDK protocol 4

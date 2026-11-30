@@ -105,7 +105,9 @@ class CopilotClient {
       _isExternalServer = true;
     }
 
-    _cliPath = options.cliPath ?? 'copilot';
+    final envCliPath = Platform.environment['COPILOT_CLI_PATH'];
+    _cliPath = options.cliPath ??
+        (envCliPath != null && envCliPath.isNotEmpty ? envCliPath : 'copilot');
     _cliArgs = options.cliArgs ?? const [];
     _cwd = options.cwd ?? Directory.current.path;
     _port = options.port ?? 0;
@@ -282,7 +284,10 @@ class CopilotClient {
   ///
   /// If the client is not connected and [autoStart] is enabled, this will
   /// automatically start the connection. The flat options are grouped for
-  /// SDK protocol 4 right before `session.create` is sent. A failure throws
+  /// SDK protocol 4 right before `session.create` is sent. The session ID is
+  /// [SessionConfig.sessionId] or a new UUID, and the session's handlers are
+  /// registered before the request is sent, so runtime callbacks and events
+  /// that arrive while the session starts are routed. A failure throws
   /// a [JsonRpcError]; [JsonRpcError.policyHelperFailure] exposes a Policy
   /// Helper failure reported by the runtime.
   Future<CopilotSession> createSession([SessionConfig? config]) async {
@@ -295,11 +300,12 @@ class CopilotClient {
     await _ensureConnected();
 
     final tokenProvider = config.gitHubTokenProvider;
-    final registrationId = tokenProvider == null ? null : _newRegistrationId();
+    final registrationId = tokenProvider == null ? null : _newUuid();
+    final sessionId = config.sessionId ?? _newUuid();
 
     final params = <String, dynamic>{
       if (config.model != null) 'model': config.model,
-      if (config.sessionId != null) 'sessionId': config.sessionId,
+      'sessionId': sessionId,
       if (config.name != null) 'name': config.name,
       if (config.reasoningEffort != null)
         'reasoningEffort': config.reasoningEffort,
@@ -316,6 +322,10 @@ class CopilotClient {
       if (config.onShellAuthenticationRequest != null)
         'requestShellAuthentication': true,
       if (config.onStoreMemory != null) 'hasMemoryStore': true,
+      if (config.commands != null)
+        'commands': _commandsToWire(config.commands!),
+      if (config.onElicitationRequest != null) 'requestElicitation': true,
+      if (config.onExitPlanMode != null) 'requestExitPlanMode': true,
       if (config.workingDirectory != null)
         'workingDirectory': config.workingDirectory,
       if (config.streaming != null) 'streaming': config.streaming,
@@ -398,6 +408,11 @@ class CopilotClient {
         'models': config.models!.map((m) => m.toJson()).toList(),
       if (config.defaultProvider != null)
         'defaultProvider': config.defaultProvider,
+      // --- v3.2.0 session options (root level) ---
+      if (config.extensionSources != null)
+        'extensionSources': config.extensionSources!.toJson(),
+      if (config.extensionPaths != null)
+        'extensionPaths': config.extensionPaths,
     };
     final capi = _capiToWire(config.capi, config.enableWebSocketResponses);
     if (capi != null) params['capi'] = capi;
@@ -405,7 +420,7 @@ class CopilotClient {
     // BYOK: resolve a per-session bearer token for the provider, if requested.
     if (config.bearerTokenProvider != null && params['provider'] is Map) {
       final token = await config.bearerTokenProvider!(
-        ProviderTokenArgs(sessionId: config.sessionId),
+        ProviderTokenArgs(sessionId: sessionId),
       );
       if (token != null) {
         (params['provider'] as Map<String, dynamic>)['bearerToken'] = token;
@@ -417,41 +432,54 @@ class CopilotClient {
       _gitHubTokenProviders[registrationId] = tokenProvider!;
     }
 
-    final Map<String, dynamic> response;
+    final session = _newSession(sessionId, null, registrationId);
+    _registerSessionHandlers(
+      session,
+      tools: config.tools,
+      onPermissionRequest: config.onPermissionRequest,
+      onUserInputRequest: config.onUserInputRequest,
+      hooks: config.hooks,
+      onShellAuthenticationRequest: config.onShellAuthenticationRequest,
+      onStoreMemory: config.onStoreMemory,
+      commands: config.commands,
+      onElicitationRequest: config.onElicitationRequest,
+      onExitPlanMode: config.onExitPlanMode,
+      onMcpAuthRequest: config.onMcpAuthRequest,
+      hostPolicyPreCheck: config.hostPolicyPreCheck,
+      systemMessage: config.systemMessage,
+    );
+    final replaced = _sessions[sessionId];
+    _sessions[sessionId] = session;
+
     try {
-      response = await _connection!.sendRequest('session.create', payload)
+      final response = await _connection!.sendRequest('session.create', payload)
           as Map<String, dynamic>;
+      final returnedId = response['sessionId'] as String?;
+      if (returnedId != null && returnedId != sessionId) {
+        throw StateError('session.create returned sessionId $returnedId '
+            'but the client requested $sessionId');
+      }
+      session.bindStartResult(
+        sessionId: sessionId,
+        workspacePath: response['workspacePath'] as String?,
+      );
+      await _completeSessionStart(
+        session,
+        hostPolicyPreCheck: config.hostPolicyPreCheck,
+        mcpAuth: config.onMcpAuthRequest != null,
+      );
     } catch (_) {
-      if (registrationId != null) _gitHubTokenProviders.remove(registrationId);
+      await _discardSession(session, sessionId, replaced);
       rethrow;
     }
-    final sessionId = response['sessionId'] as String;
-    final workspacePath = response['workspacePath'] as String?;
-
-    final session = _newSession(sessionId, workspacePath, registrationId);
-
-    session.registerTools(config.tools);
-    if (config.onPermissionRequest != null) {
-      session.registerPermissionHandler(config.onPermissionRequest);
-    }
-    if (config.onUserInputRequest != null) {
-      session.registerUserInputHandler(config.onUserInputRequest);
-    }
-    if (config.hooks != null) {
-      session.registerHooks(config.hooks);
-    }
-    session.registerShellAuthenticationHandler(
-        config.onShellAuthenticationRequest);
-    session.registerMemoryStore(config.onStoreMemory);
-
-    _sessions[sessionId] = session;
     return session;
   }
 
   /// Resumes an existing session by its ID.
   ///
   /// The flat options are grouped for SDK protocol 4 right before
-  /// `session.resume` is sent. A failure throws a [JsonRpcError];
+  /// `session.resume` is sent; the session's handlers are registered first.
+  /// A failure throws a [JsonRpcError];
   /// [JsonRpcError.policyHelperFailure] exposes a Policy Helper failure.
   Future<CopilotSession> resumeSession(
     String sessionId, [
@@ -466,7 +494,7 @@ class CopilotClient {
     await _ensureConnected();
 
     final tokenProvider = config.gitHubTokenProvider;
-    final registrationId = tokenProvider == null ? null : _newRegistrationId();
+    final registrationId = tokenProvider == null ? null : _newUuid();
     final suppressResumeEvent =
         config.suppressResumeEvent ?? config.disableResume;
 
@@ -491,6 +519,10 @@ class CopilotClient {
       if (config.onStoreMemory != null)
         // An app-side memory store needs memory enabled.
         'memory': <String, dynamic>{'enabled': true},
+      if (config.commands != null)
+        'commands': _commandsToWire(config.commands!),
+      if (config.onElicitationRequest != null) 'requestElicitation': true,
+      if (config.onExitPlanMode != null) 'requestExitPlanMode': true,
       if (config.workingDirectory != null)
         'workingDirectory': config.workingDirectory,
       if (config.configDir != null) 'configDir': config.configDir,
@@ -546,6 +578,11 @@ class CopilotClient {
         'defaultProvider': config.defaultProvider
       else if (config.clearDefaultProvider == true)
         'defaultProvider': null,
+      // --- v3.2.0 resume options (root level) ---
+      if (config.extensionSources != null)
+        'extensionSources': config.extensionSources!.toJson(),
+      if (config.extensionPaths != null)
+        'extensionPaths': config.extensionPaths,
     };
     final capi = _capiToWire(config.capi, null);
     if (capi != null) params['capi'] = capi;
@@ -555,35 +592,152 @@ class CopilotClient {
       _gitHubTokenProviders[registrationId] = tokenProvider!;
     }
 
-    final Map<String, dynamic> response;
+    final session = _newSession(sessionId, null, registrationId);
+    _registerSessionHandlers(
+      session,
+      tools: config.tools,
+      onPermissionRequest: config.onPermissionRequest,
+      onUserInputRequest: config.onUserInputRequest,
+      hooks: config.hooks,
+      onShellAuthenticationRequest: config.onShellAuthenticationRequest,
+      onStoreMemory: config.onStoreMemory,
+      commands: config.commands,
+      onElicitationRequest: config.onElicitationRequest,
+      onExitPlanMode: config.onExitPlanMode,
+      onMcpAuthRequest: null,
+      hostPolicyPreCheck: config.hostPolicyPreCheck,
+      systemMessage: config.systemMessage,
+    );
+    final replaced = _sessions[sessionId];
+    _sessions[sessionId] = session;
+
     try {
-      response = await _connection!.sendRequest('session.resume', payload)
+      final response = await _connection!.sendRequest('session.resume', payload)
           as Map<String, dynamic>;
+      final resumedId = response['sessionId'] as String? ?? sessionId;
+      if (resumedId != sessionId) {
+        // The runtime resolved an ID prefix: route the canonical ID instead.
+        if (identical(_sessions[sessionId], session)) {
+          if (replaced != null) {
+            _sessions[sessionId] = replaced;
+          } else {
+            _sessions.remove(sessionId);
+          }
+        }
+        _sessions[resumedId] = session;
+      }
+      session.bindStartResult(
+        sessionId: resumedId,
+        workspacePath: response['workspacePath'] as String?,
+      );
+      await _completeSessionStart(
+        session,
+        hostPolicyPreCheck: config.hostPolicyPreCheck,
+      );
     } catch (_) {
-      if (registrationId != null) _gitHubTokenProviders.remove(registrationId);
+      await _discardSession(session, sessionId, replaced);
       rethrow;
     }
-    final resumedId = response['sessionId'] as String? ?? sessionId;
-    final workspacePath = response['workspacePath'] as String?;
-
-    final session = _newSession(resumedId, workspacePath, registrationId);
-
-    session.registerTools(config.tools);
-    if (config.onPermissionRequest != null) {
-      session.registerPermissionHandler(config.onPermissionRequest);
-    }
-    if (config.onUserInputRequest != null) {
-      session.registerUserInputHandler(config.onUserInputRequest);
-    }
-    if (config.hooks != null) {
-      session.registerHooks(config.hooks);
-    }
-    session.registerShellAuthenticationHandler(
-        config.onShellAuthenticationRequest);
-    session.registerMemoryStore(config.onStoreMemory);
-
-    _sessions[resumedId] = session;
     return session;
+  }
+
+  /// Registers a session's handlers before `session.create` /
+  /// `session.resume` is sent, so runtime requests and events that arrive
+  /// while the session starts can be routed.
+  void _registerSessionHandlers(
+    CopilotSession session, {
+    required List<Tool>? tools,
+    required PermissionHandler? onPermissionRequest,
+    required UserInputHandler? onUserInputRequest,
+    required SessionHooks? hooks,
+    required ShellAuthenticationHandler? onShellAuthenticationRequest,
+    required MemoryStoreHandler? onStoreMemory,
+    required List<CommandDefinition>? commands,
+    required ElicitationHandler? onElicitationRequest,
+    required ExitPlanModeHandler? onExitPlanMode,
+    required McpAuthRequestHandler? onMcpAuthRequest,
+    required HostPolicyPreCheckOptions? hostPolicyPreCheck,
+    required dynamic systemMessage,
+  }) {
+    session.registerTools(tools);
+    session.registerPermissionHandler(onPermissionRequest);
+    session.registerUserInputHandler(onUserInputRequest);
+    session.registerHooks(hooks);
+    session.registerShellAuthenticationHandler(onShellAuthenticationRequest);
+    session.registerMemoryStore(onStoreMemory);
+    session.registerCommands(commands);
+    session.registerElicitationHandler(onElicitationRequest);
+    session.registerExitPlanModeHandler(onExitPlanMode);
+    session.registerMcpAuthHandler(onMcpAuthRequest);
+    session.registerHostPolicyPreCheck(hostPolicyPreCheck?.onRequest);
+    session.registerTransformCallbacks(_transformCallbacksOf(systemMessage));
+  }
+
+  /// Finishes a successful create or resume. With a host policy pre-check,
+  /// reads `session.permissions.getCapabilities` and declares the pre-check
+  /// with `session.permissions.configure` only when the runtime reports
+  /// `hostPolicyPreCheck: true`. With an MCP auth handler, registers interest
+  /// in `mcp.oauth_required`. Errors propagate like session start errors.
+  Future<void> _completeSessionStart(
+    CopilotSession session, {
+    HostPolicyPreCheckOptions? hostPolicyPreCheck,
+    bool mcpAuth = false,
+  }) async {
+    if (hostPolicyPreCheck != null) {
+      final capabilities = await session.getPermissionCapabilities();
+      if (capabilities.hostPolicyPreCheck == true) {
+        await session.configurePermissions(PermissionsConfigureParams(
+          hostPolicyPreCheck: PermissionsHostPolicyPreCheck(
+            enabled: true,
+            policyRevision: hostPolicyPreCheck.policyRevision,
+          ),
+        ));
+      }
+    }
+    if (mcpAuth) {
+      await _connection!.sendRequest('session.eventLog.registerInterest', {
+        'sessionId': session.sessionId,
+        'eventType': 'mcp.oauth_required',
+      });
+    }
+  }
+
+  /// Unroutes a session whose create or resume failed (restoring the session
+  /// it replaced) and releases its handlers.
+  Future<void> _discardSession(
+    CopilotSession session,
+    String requestedId,
+    CopilotSession? replaced,
+  ) async {
+    final id = session.sessionId;
+    if (identical(_sessions[id], session)) _sessions.remove(id);
+    if (replaced != null && !_sessions.containsKey(requestedId)) {
+      _sessions[requestedId] = replaced;
+    }
+    await session.releaseLocally();
+  }
+
+  /// Wire form of the slash commands (`interaction.commands`).
+  static List<Map<String, dynamic>> _commandsToWire(
+      List<CommandDefinition> commands) {
+    return commands
+        .map((c) => <String, dynamic>{
+              'name': c.name,
+              'description': c.description ?? '',
+            })
+        .toList();
+  }
+
+  /// The section transform callbacks (`action` functions) of a customize
+  /// mode system message, by section ID.
+  static Map<String, Function>? _transformCallbacksOf(dynamic systemMessage) {
+    if (systemMessage is! SystemMessageCustomizeConfig) return null;
+    final callbacks = <String, Function>{};
+    systemMessage.sections?.forEach((id, section) {
+      final action = section.action;
+      if (action is Function) callbacks[id] = action;
+    });
+    return callbacks.isEmpty ? null : callbacks;
   }
 
   /// Validates options shared by [createSession] and [resumeSession].
@@ -630,8 +784,9 @@ class CopilotClient {
       connection: _connection!,
       workspacePath: workspacePath,
       onClose: () {
-        if (identical(_sessions[sessionId], session)) {
-          _sessions.remove(sessionId);
+        final id = session.sessionId;
+        if (identical(_sessions[id], session)) {
+          _sessions.remove(id);
         }
         if (registrationId != null) {
           _gitHubTokenProviders.remove(registrationId);
@@ -665,8 +820,8 @@ class CopilotClient {
     return systemMessage.toJson();
   }
 
-  /// A random (version 4) UUID for a callback registration.
-  static String _newRegistrationId() {
+  /// A random (version 4) UUID, for session IDs and callback registrations.
+  static String _newUuid() {
     final random = Random.secure();
     final bytes = List<int>.generate(16, (_) => random.nextInt(256));
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -801,6 +956,46 @@ class CopilotClient {
   Future<void> clearManagedSettingsCache() async {
     await _ensureConnected();
     await _connection!.sendRequest('managedSettings.clearCache', {});
+  }
+
+  // -------------------------------------------------------------------------
+  // Runtime command catalog and context board (experimental)
+  // -------------------------------------------------------------------------
+
+  /// Lists the runtime's slash command catalog (`commands.list`,
+  /// experimental). [includeUnavailable] also returns commands that are not
+  /// available before a session starts; [forgeAgentEnabled] shows Forge
+  /// chronicle choices (metadata only). Each parameter is sent only when
+  /// set.
+  ///
+  /// Returns the raw `CommandList`: `{commands: [...]}`, where each entry is
+  /// a `SlashCommandInfo` map (`name`, `description`, `kind`,
+  /// `allowDuringAgentExecution`, and optional `displayName`, `source`,
+  /// `aliases`, `input`, `stopsQueueProcessing`, `availableAtSessionStart`,
+  /// `cliArgsJson`, `skillName`, `pluginName`, `experimental`,
+  /// `schedulable`). This is the server-wide catalog, not the session-scoped
+  /// `session.commands.list`.
+  Future<Map<String, dynamic>> listCommands({
+    bool? includeUnavailable,
+    bool? forgeAgentEnabled,
+  }) async {
+    await _ensureConnected();
+    final result = await _connection!.sendRequest('commands.list', {
+      if (includeUnavailable != null) 'includeUnavailable': includeUnavailable,
+      if (forgeAgentEnabled != null) 'forgeAgentEnabled': forgeAgentEnabled,
+    });
+    return result is Map<String, dynamic> ? result : <String, dynamic>{};
+  }
+
+  /// Returns the runtime-owned instructions for an agent that consolidates a
+  /// session context board (`contextBoard.getConsolidationPrompt`,
+  /// experimental).
+  Future<String> getContextBoardConsolidationPrompt() async {
+    await _ensureConnected();
+    final result = await _connection!
+        .sendRequest('contextBoard.getConsolidationPrompt', <String, dynamic>{});
+    final prompt = result is Map ? result['prompt'] : null;
+    return prompt is String ? prompt : '';
   }
 
   // -------------------------------------------------------------------------
@@ -1160,17 +1355,46 @@ class CopilotClient {
       }
     });
 
-    // Register server-to-client request handlers.
-    _connection!.onRequest('tool.call', (params) async {
-      return await _handleToolCallRequest(params as Map<String, dynamic>);
-    });
-
-    _connection!.onRequest('permission.request', (params) async {
-      return await _handlePermissionRequest(params as Map<String, dynamic>);
-    });
-
+    // Register server-to-client request handlers. Custom tools, permission
+    // prompts, elicitations, slash commands and MCP OAuth arrive as
+    // `session.event` broadcasts and are answered by the session.
     _connection!.onRequest('userInput.request', (params) async {
       return await _handleUserInputRequest(params as Map<String, dynamic>);
+    });
+
+    _connection!.onRequest('exitPlanMode.request', (params) async {
+      final json = params is Map<String, dynamic> ? params : const <String, dynamic>{};
+      final session = _sessions[json['sessionId']];
+      if (session == null) {
+        throw StateError('Session not found: ${json['sessionId']}');
+      }
+      final result =
+          await session.handleExitPlanModeRequest(ExitPlanModeRequest.fromJson(json));
+      return result.toJson();
+    });
+
+    _connection!.onRequest('systemMessage.transform', (params) async {
+      final json = params is Map<String, dynamic> ? params : const <String, dynamic>{};
+      final sections = json['sections'];
+      final session = _sessions[json['sessionId']];
+      if (session == null || sections is! Map<String, dynamic>) {
+        throw StateError('Invalid systemMessage.transform payload');
+      }
+      return await session.handleSystemMessageTransform(sections);
+    });
+
+    _connection!.onRequest('hostPolicy.preCheck', (params) async {
+      final json = params is Map<String, dynamic> ? params : const <String, dynamic>{};
+      final session = _sessions[json['sessionId']];
+      if (session == null) {
+        throw const JsonRpcError(
+          code: -32600,
+          message: 'Host policy pre-check owner is unavailable',
+        );
+      }
+      final result = await session
+          .handleHostPolicyPreCheck(HostPolicyPreCheckRequest.fromJson(json));
+      return result.toJson();
     });
 
     _connection!.onRequest('hooks.invoke', (params) async {
@@ -1303,85 +1527,6 @@ class CopilotClient {
   // Server-to-Client Request Handlers
   // -------------------------------------------------------------------------
 
-  Future<Map<String, dynamic>> _handleToolCallRequest(
-      Map<String, dynamic> params) async {
-    final sessionId = params['sessionId'] as String?;
-    final toolCallId = params['toolCallId'] as String?;
-    final toolName = params['toolName'] as String?;
-    final arguments = params['arguments'];
-
-    if (sessionId == null || toolCallId == null || toolName == null) {
-      throw Exception('Invalid tool call payload');
-    }
-
-    final session = _sessions[sessionId];
-    if (session == null) {
-      throw Exception('Unknown session $sessionId');
-    }
-
-    final handler = session.getToolHandler(toolName);
-    if (handler == null) {
-      return {
-        'result': {
-          'textResultForLlm':
-              "Tool '$toolName' is not supported by this client instance.",
-          'resultType': 'failure',
-          'error': "tool '$toolName' not supported",
-          'toolTelemetry': <String, dynamic>{},
-        },
-      };
-    }
-
-    try {
-      final invocation = ToolInvocation(
-        sessionId: sessionId,
-        toolCallId: toolCallId,
-        toolName: toolName,
-        arguments: arguments,
-      );
-      final result = await handler(arguments, invocation);
-      return {'result': _normalizeToolResult(result)};
-    } catch (e) {
-      return {
-        'result': {
-          'textResultForLlm':
-              'Invoking this tool produced an error. Detailed information is not available.',
-          'resultType': 'failure',
-          'error': e.toString(),
-          'toolTelemetry': <String, dynamic>{},
-        },
-      };
-    }
-  }
-
-  Future<Map<String, dynamic>> _handlePermissionRequest(
-      Map<String, dynamic> params) async {
-    final sessionId = params['sessionId'] as String?;
-    final permissionRequest = params['permissionRequest'];
-
-    if (sessionId == null || permissionRequest == null) {
-      throw Exception('Invalid permission request payload');
-    }
-
-    final session = _sessions[sessionId];
-    if (session == null) {
-      throw Exception('Session not found: $sessionId');
-    }
-
-    try {
-      final result =
-          await session.handlePermissionRequest(permissionRequest);
-      return {'result': result.toJson()};
-    } catch (_) {
-      return {
-        'result': {
-          'kind':
-              'denied-no-approval-rule-and-could-not-request-from-user',
-        },
-      };
-    }
-  }
-
   Future<Map<String, dynamic>> _handleUserInputRequest(
       Map<String, dynamic> params) async {
     final sessionId = params['sessionId'] as String?;
@@ -1471,32 +1616,6 @@ class CopilotClient {
   // -------------------------------------------------------------------------
   // Helpers
   // -------------------------------------------------------------------------
-
-  Map<String, dynamic> _normalizeToolResult(dynamic result) {
-    if (result == null) {
-      return {
-        'textResultForLlm': 'Tool returned no result',
-        'resultType': 'failure',
-        'error': 'tool returned no result',
-        'toolTelemetry': <String, dynamic>{},
-      };
-    }
-
-    if (ToolResultObject.isToolResultObject(result)) {
-      return result as Map<String, dynamic>;
-    }
-
-    if (result is ToolResultObject) {
-      return result.toJson();
-    }
-
-    final text = result is String ? result : result.toString();
-    return {
-      'textResultForLlm': text,
-      'resultType': 'success',
-      'toolTelemetry': <String, dynamic>{},
-    };
-  }
 
   /// Declares [CopilotClientOptions.clientInfo] on the `connect` handshake.
   /// Runtimes without `connect` are tolerated.

@@ -6,8 +6,10 @@
  */
 
 import type {
+    CopilotClient,
     CopilotClientMode,
     CopilotClientOptions,
+    CopilotSession,
     CreateSessionOptions,
     ResumeSessionOptions,
     SessionOptionsBase,
@@ -16,9 +18,13 @@ import type {
     AutoTier,
     CapiSessionOptions,
     CopilotClientInfo,
+    ExtensionSources,
     GitHubTokenProvider,
     GitHubTokenProviderArgs,
     GitHubTokenProviderResult,
+    HostPolicyPreCheckOptions,
+    HostPolicyPreCheckRequest,
+    HostPolicyPreCheckResult,
     ManagedSettingsResolvedData,
     MemoryStoreCallOptions,
     ModelSwitchAutoTierResult,
@@ -63,6 +69,7 @@ import type {
     PermissionsExtensionApprovalsGrantResult,
     PermissionsExtensionApprovalsListResult,
     PermissionsExtensionApprovalsRevokeResult,
+    ToolInvocation,
     UserInputHandler,
     UserInputImageAttachment,
     UserInputImageAttachmentConstraints,
@@ -75,9 +82,13 @@ export type {
     AutoTier,
     CapiSessionOptions,
     CopilotClientInfo,
+    ExtensionSources,
     GitHubTokenProvider,
     GitHubTokenProviderArgs,
     GitHubTokenProviderResult,
+    HostPolicyPreCheckOptions,
+    HostPolicyPreCheckRequest,
+    HostPolicyPreCheckResult,
     ManagedSettingsResolvedData,
     MemoryStoreCallOptions,
     ModelSwitchAutoTierResult,
@@ -119,6 +130,7 @@ export type {
     PermissionsExtensionApprovalsGrantResult,
     PermissionsExtensionApprovalsListResult,
     PermissionsExtensionApprovalsRevokeResult,
+    ToolInvocation,
     UserInputHandler,
     UserInputImageAttachment,
     UserInputImageAttachmentConstraints,
@@ -383,7 +395,15 @@ export interface SoliditySessionConfig
     largeOutput?: SessionGroupMember<"tools", "largeOutput">;
     /** Expose the `manage_schedule` tool (`tools.manageScheduleEnabled`). */
     manageScheduleEnabled?: boolean;
-    /** Permission handler (`permissions.onRequest`). Defaults to `approveAll`. */
+    /**
+     * Permission handler (`permissions.onRequest`). Defaults to `approveAll`.
+     * Return a protocol 4 decision: `{ kind: "approve-once" }`,
+     * `"approve-for-session"`, `"approve-for-location"`, `{ kind: "reject",
+     * feedback? }`, `"user-not-available"`, or `"no-result"` to leave the
+     * request unanswered. The legacy kinds are still accepted and sent in their
+     * protocol 4 form: `"approved"` as `"approve-once"` and every `"denied-*"`
+     * kind as `"reject"`.
+     */
     onPermissionRequest?: PermissionHandler;
     /** Permission mode applied before the first turn (`permissions.mode`). */
     permissionMode?: SessionGroupMember<"permissions", "mode">;
@@ -570,6 +590,13 @@ export interface McpServerConfig {
     url?: string;
     env?: Record<string, string>;
     headers?: Record<string, string>;
+    /**
+     * Tool search deferral for this server's tools (`deferTools`, sent only
+     * when set): `"never"` keeps them in the model's initial tool list even
+     * when tool search is enabled, `"auto"` lets the runtime defer them behind
+     * tool search. Unset uses the runtime default.
+     */
+    deferTools?: ToolDeferMode;
 }
 
 // ---------------------------------------------------------------------------
@@ -749,6 +776,13 @@ export interface SessionEventEnvelope {
     id: string;
     /** ISO 8601 timestamp when the event was created. */
     timestamp: string;
+    /**
+     * ISO 8601 time the event originally happened, when it differs from
+     * {@link timestamp}: for copies recorded later, such as a sub-agent's event
+     * forwarded to its parent, `timestamp` is when the copy was recorded and
+     * `occurredAt` is when the event happened.
+     */
+    occurredAt?: string;
     /** ID of the preceding event. Null for the first event. */
     parentId: string | null;
     /** Sub-agent instance identifier. Absent for root agent events. */
@@ -797,7 +831,11 @@ export type BearerTokenProvider = (
     args: ProviderTokenArgs,
 ) => Promise<string | undefined> | string | undefined;
 
-/** Handler for MCP OAuth host token requests. */
+/**
+ * Handler for MCP OAuth host token requests (`mcp.oauth_required` events).
+ * Return an access token, or `undefined` (or an empty string) to cancel; the
+ * base client answers with `session.mcp.oauth.handlePendingRequest`.
+ */
 export type McpAuthHandler = (
     request: Record<string, unknown>,
     context: { sessionId?: string },
@@ -1003,7 +1041,69 @@ export interface SolidityUpstreamSessionOptions {
     suppressResumeEvent?: boolean;
     /** Resume only: legacy alias of {@link suppressResumeEvent}. */
     disableResume?: boolean;
+
+    // --- v3.2.0 options ---
+
+    /**
+     * Extension discovery sources (root `extensionSources`): `user`,
+     * `project` and `plugins` booleans, sent only when set (`plugins: false`
+     * excludes plugin extension processes). Does not enable extensions or
+     * grant trust; warm resumes cannot change source overrides. Requires a
+     * supporting runtime.
+     */
+    extensionSources?: ExtensionSources;
+    /**
+     * Standalone `extension.mjs` / `extension.cjs` / `extension.js` modules
+     * supplied and trusted by the host (root `extensionPaths`). Sent whenever
+     * set, including `[]` (on resume an empty list removes previous entries);
+     * relative paths resolve against the session working directory. Requires a
+     * supporting runtime.
+     */
+    extensionPaths?: string[];
+    /**
+     * Non-prompting host-policy callback (experimental), grouped as
+     * `permissions.hostPolicyPreCheck`. It is never sent in the payload: after
+     * create/resume the base client reads `session.permissions.getCapabilities`
+     * and declares the pre-check with `session.permissions.configure` only when
+     * the runtime reports `hostPolicyPreCheck: true`, then answers the runtime's
+     * `hostPolicy.preCheck` requests with `onRequest`. Re-supply it on resume.
+     */
+    hostPolicyPreCheck?: HostPolicyPreCheckOptions;
 }
+
+/** Result of `session.permissions.getCapabilities` (experimental). */
+export type PermissionsCapabilities = Awaited<
+    ReturnType<CopilotSession["rpc"]["permissions"]["getCapabilities"]>
+>;
+
+/** Parameters of `session.permissions.configure` (experimental); every field is optional. */
+export type PermissionsConfigureParams = Parameters<
+    CopilotSession["rpc"]["permissions"]["configure"]
+>[0];
+
+/** Result of `session.permissions.configure` (`{ success }`). */
+export type PermissionsConfigureResult = Awaited<
+    ReturnType<CopilotSession["rpc"]["permissions"]["configure"]>
+>;
+
+/** Parameters of the server-scoped `commands.list` (`includeUnavailable`, `forgeAgentEnabled`). */
+export type RuntimeCommandCatalogRequest = NonNullable<
+    Parameters<CopilotClient["rpc"]["commands"]["list"]>[0]
+>;
+
+/** Result of the server-scoped `commands.list` (`{ commands: SlashCommandInfo[] }`). */
+export type CommandList = Awaited<ReturnType<CopilotClient["rpc"]["commands"]["list"]>>;
+
+/** Data of a `tool.execution_progress` event (see {@link ToolInvocation.reportProgress}). */
+export interface ToolExecutionProgressData {
+    /** The tool call the progress belongs to. */
+    toolCallId: string;
+    /** The reported message, verbatim. */
+    progressMessage: string;
+}
+
+/** Event type of tool progress reports (`tool.execution_progress`). */
+export const TOOL_EXECUTION_PROGRESS_EVENT = "tool.execution_progress" as const;
 
 /** Event type of live shell output chunks (`tool.shell_output`). */
 export const TOOL_SHELL_OUTPUT_EVENT = "tool.shell_output" as const;
