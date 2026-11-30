@@ -32,6 +32,13 @@ module CopilotSDK
     @shell_authentication_handler : ShellAuthenticationHandler?
     @user_input_handler : UserInputHandler?
     @memory_store_handler : MemoryStoreHandler?
+    @elicitation_handler : ElicitationHandler?
+    @mcp_auth_handler : McpAuthHandler?
+    @command_handlers : Hash(String, CommandHandler)
+    # In-flight `external_tool.requested` calls by request ID. A call leaves the
+    # map when it is claimed for answering, or when `external_tool.completed`
+    # arrives first (then it is never answered).
+    @pending_tool_calls : Hash(String, Bool)
     @pending_shell_authentications : Hash(String, Channel(ShellAuthenticationResponse))
     @mutex : Mutex
     @destroyed : Bool
@@ -47,6 +54,10 @@ module CopilotSDK
       @shell_authentication_handler = nil
       @user_input_handler = nil
       @memory_store_handler = nil
+      @elicitation_handler = nil
+      @mcp_auth_handler = nil
+      @command_handlers = {} of String => CommandHandler
+      @pending_tool_calls = {} of String => Bool
       @pending_shell_authentications = {} of String => Channel(ShellAuthenticationResponse)
       @mutex = Mutex.new
       @destroyed = false
@@ -85,6 +96,10 @@ module CopilotSDK
     end
 
     # Register a tool by providing a ToolDefinition and its handler.
+    #
+    # The runtime only calls tools declared at session creation
+    # (`SessionConfig#tools`), so use this to attach a handler to a declared
+    # tool; prefer `ToolDefinition#handler`, which also sends `hasHandler: true`.
     def add_tool(definition : ToolDefinition, &handler : JSON::Any, ToolInvocation -> JSON::Any) : Nil
       @mutex.synchronize do
         @tool_definitions << definition
@@ -92,7 +107,8 @@ module CopilotSDK
       end
     end
 
-    # Register a tool using the builder DSL.
+    # Register a tool using the builder DSL (see `#add_tool`: the runtime only
+    # calls tools declared in `SessionConfig#tools`).
     def define_tool(name : String, &block : ToolBuilder ->) : Nil
       defn, handler = CopilotSDK.define_tool(name) { |t| yield t }
       @mutex.synchronize do
@@ -102,8 +118,52 @@ module CopilotSDK
     end
 
     # Set the permission handler for this session.
+    #
+    # The runtime only asks the app when the session was created (or resumed)
+    # with `SessionConfig#on_permission_request` (`permissions.request: true`);
+    # this replaces that handler.
     def on_permission(&handler : PermissionRequest, String -> PermissionRequestResult) : Nil
       @permission_handler = handler
+    end
+
+    # Register the tools of the session configuration (called by
+    # CopilotClient): each definition with a `handler` answers its calls.
+    def register_tools(tools : Array(ToolDefinition)?) : Nil
+      return unless tools
+      @mutex.synchronize do
+        tools.each do |tool|
+          if handler = tool.handler
+            @tool_handlers[tool.name] = handler
+          end
+        end
+      end
+    end
+
+    # Register the permission handler (called by CopilotClient).
+    def register_permission_handler(handler : PermissionHandler?) : Nil
+      @permission_handler = handler
+    end
+
+    # Register the elicitation handler (called by CopilotClient).
+    def register_elicitation_handler(handler : ElicitationHandler?) : Nil
+      @elicitation_handler = handler
+    end
+
+    # Register the slash command handlers (called by CopilotClient).
+    def register_commands(commands : Array(CommandDefinition)?) : Nil
+      return unless commands
+      @mutex.synchronize do
+        commands.each do |command|
+          if handler = command.handler
+            @command_handlers[command.name] = handler
+          end
+        end
+      end
+    end
+
+    # Register the MCP OAuth handler (called by CopilotClient).
+    def register_mcp_auth_handler(handler : McpAuthHandler?) : Nil
+      @mcp_auth_handler = handler
     end
 
     # Set the exit plan mode handler for this session.
@@ -150,7 +210,6 @@ module CopilotSDK
               end
             end
           end
-          json.field "tools", @tool_definitions if @tool_definitions.any?
 
           trace = get_trace_context
           trace.each { |k, v| json.field k, v }
@@ -272,6 +331,32 @@ module CopilotSDK
       PermissionModeSetResult.from_json(result.to_json)
     end
 
+    # Experimental: the runtime's permission capabilities for this session
+    # (`session.permissions.getCapabilities`), including whether it supports the
+    # host policy pre-check.
+    def get_permission_capabilities : PermissionsCapabilities
+      result = @rpc.send_request("session.permissions.getCapabilities",
+        JSON::Any.new({"sessionId" => JSON::Any.new(@session_id)}))
+      return PermissionsCapabilities.new unless result.as_h?
+      PermissionsCapabilities.from_json(result.to_json)
+    end
+
+    # Experimental: replaces selected permission settings of this session
+    # (`session.permissions.configure`); only the fields you set are sent.
+    def configure_permissions(params : PermissionsConfigureParams) : PermissionsConfigureResult
+      configure_permissions(JSON.parse(params.to_json).as_h)
+    end
+
+    # Experimental: `session.permissions.configure` with raw params (any
+    # `PermissionsConfigureParams` field, camelCase).
+    def configure_permissions(params : Hash(String, JSON::Any)) : PermissionsConfigureResult
+      payload = params.dup
+      payload["sessionId"] = JSON::Any.new(@session_id)
+      result = @rpc.send_request("session.permissions.configure", JSON::Any.new(payload))
+      return PermissionsConfigureResult.new unless result.as_h?
+      PermissionsConfigureResult.from_json(result.to_json)
+    end
+
     # Subscribe to live shell output of running tools (`tool.shell_output`
     # events). Returns a subscription ID for `#off`.
     def on_shell_output(&handler : ToolShellOutputData -> Nil) : String
@@ -384,8 +469,11 @@ module CopilotSDK
     end
 
     # Dispatch an event to all registered handlers.
-    # Called internally by CopilotClient when events arrive.
+    # Called internally by CopilotClient when events arrive. Protocol 4
+    # broadcast requests (custom tools, permission prompts, elicitation, slash
+    # commands, MCP OAuth) are answered first, each in its own fiber.
     def dispatch_event(event : SessionEvent) : Nil
+      handle_broadcast_event(event)
       handlers = @mutex.synchronize { @event_handlers.values.dup }
       handlers.each do |handler|
         begin
@@ -396,8 +484,10 @@ module CopilotSDK
       end
     end
 
-    # Handle an incoming tool call from the server.
-    # Returns the tool result, or an error if the tool is not registered.
+    # Run a registered tool handler locally and return its result, or an error
+    # if the tool is not registered. The runtime does not call this: protocol 4
+    # tool calls arrive as `external_tool.requested` events and are answered
+    # with `session.tools.handlePendingToolCall`.
     def handle_tool_call(payload : ToolCallRequestPayload) : JSON::Any
       handler = @mutex.synchronize { @tool_handlers[payload.tool_name]? }
 
@@ -419,7 +509,9 @@ module CopilotSDK
       end
     end
 
-    # Handle an incoming permission request from the server.
+    # Evaluate a permission request with the session's handler locally (deny
+    # when none is set). The runtime does not call this: protocol 4 permission
+    # prompts arrive as `permission.requested` events.
     def handle_permission_request(request : PermissionRequest) : PermissionRequestResult
       if handler = @permission_handler
         handler.call(request, @session_id)
@@ -433,6 +525,291 @@ module CopilotSDK
       @mutex.synchronize { @tool_definitions.dup }
     end
 
+    # Converts a tool handler's return value to the `result` of
+    # `session.tools.handlePendingToolCall`: a string or a tool result object
+    # (`textResultForLlm` and `resultType`, see `ToolResultObject`) as is, null
+    # as an empty string, and any other JSON value serialized to a string.
+    def self.wire_tool_result(raw : JSON::Any) : JSON::Any
+      value = raw.raw
+      case value
+      when Nil
+        JSON::Any.new("")
+      when String
+        raw
+      when Hash
+        if value["textResultForLlm"]?.try(&.as_s?) && value["resultType"]?.try(&.as_s?)
+          raw
+        else
+          JSON::Any.new(raw.to_json)
+        end
+      else
+        JSON::Any.new(raw.to_json)
+      end
+    end
+
+    # :nodoc:
+    # A non-empty message for an exception (an empty one would read as success).
+    def self.error_message(ex : Exception) : String
+      message = ex.message
+      message.nil? || message.empty? ? ex.class.name : message
+    end
+
+    # Answers the protocol 4 broadcast requests: the runtime sends custom tool
+    # calls, permission prompts, elicitations, slash commands and MCP OAuth
+    # requests to every attached client as session events, and the owner
+    # answers with a session RPC. Handlers run in their own fibers, so one that
+    # waits on the runtime never blocks event dispatch or the JSON-RPC reader.
+    private def handle_broadcast_event(event : SessionEvent) : Nil
+      return if @destroyed
+      data = event.data
+      return unless data && data.as_h?
+      case event.type
+      when "external_tool.requested"
+        handle_external_tool_requested(data)
+      when "external_tool.completed"
+        # Answered elsewhere (or gone) before this session claimed it: stop
+        # tracking the call so it is never answered.
+        if request_id = data["requestId"]?.try(&.as_s?)
+          @mutex.synchronize { @pending_tool_calls.delete(request_id) }
+        end
+      when "permission.requested"
+        # Already resolved by a permissionRequest hook; no answer is expected.
+        return if data["resolvedByHook"]?.try(&.as_bool?) == true
+        permission_handler = @permission_handler
+        permission_request_id = data["requestId"]?.try(&.as_s?)
+        return unless permission_handler && permission_request_id
+        spawn execute_permission_and_respond(permission_handler, permission_request_id, data)
+      when "elicitation.requested"
+        elicitation_handler = @elicitation_handler
+        elicitation_request_id = data["requestId"]?.try(&.as_s?)
+        return unless elicitation_handler && elicitation_request_id
+        spawn execute_elicitation_and_respond(elicitation_handler, elicitation_request_id, data)
+      when "command.execute"
+        command_request_id = data["requestId"]?.try(&.as_s?)
+        return unless command_request_id
+        spawn execute_command_and_respond(command_request_id, data)
+      when "mcp.oauth_required"
+        mcp_auth_handler = @mcp_auth_handler
+        mcp_request_id = data["requestId"]?.try(&.as_s?)
+        return unless mcp_auth_handler && mcp_request_id
+        spawn execute_mcp_auth_and_respond(mcp_auth_handler, mcp_request_id, data)
+      end
+    end
+
+    # Runs the handler of an `external_tool.requested` call this session owns.
+    # Calls declared without a handler (`hasHandler: false`), tools without a
+    # handler in this session (another client may own them), and duplicates of
+    # a call in flight are left alone.
+    private def handle_external_tool_requested(data : JSON::Any) : Nil
+      return if data["hasHandler"]?.try(&.as_bool?) == false
+      request_id = data["requestId"]?.try(&.as_s?)
+      tool_name = data["toolName"]?.try(&.as_s?)
+      return unless request_id && tool_name
+      handler = @mutex.synchronize do
+        registered = @tool_handlers[tool_name]?
+        if registered && !@pending_tool_calls.has_key?(request_id)
+          @pending_tool_calls[request_id] = true
+          registered
+        end
+      end
+      return unless handler
+      tool_call_id = data["toolCallId"]?.try(&.as_s?) || ""
+      arguments = data["arguments"]? || JSON::Any.new({} of String => JSON::Any)
+      spawn execute_tool_and_respond(request_id, tool_name, tool_call_id, arguments, handler)
+    end
+
+    # Runs a tool handler and answers with `session.tools.handlePendingToolCall`
+    # (`result`, or `error` when the handler raises). A `{success: false}`
+    # answer (another client answered first) is not an error.
+    private def execute_tool_and_respond(request_id : String, tool_name : String,
+                                         tool_call_id : String, arguments : JSON::Any,
+                                         handler : ToolHandler) : Nil
+      invocation = ToolInvocation.new(session_id: @session_id, tool_call_id: tool_call_id,
+        tool_name: tool_name, arguments: arguments, request_id: request_id)
+      invocation.progress_reporter = ->(message : String) { report_tool_progress(request_id, message); nil }
+      result = nil
+      error = nil
+      begin
+        result = CopilotSession.wire_tool_result(handler.call(arguments, invocation))
+      rescue ex
+        error = CopilotSession.error_message(ex)
+      ensure
+        # A handler can keep its invocation; reporting stops once it returns.
+        invocation.progress_reporter = nil
+      end
+      # Claim the call before answering: `external_tool.completed` can arrive
+      # before the answer's response and must not cancel this answer.
+      return unless claim_tool_call(request_id)
+      attempts = 2
+      if result
+        begin
+          send_tool_answer(request_id, "result", result)
+          return
+        rescue ex
+          # The result never reached the runtime, which still waits on the call:
+          # answer it with the delivery failure instead.
+          return if @destroyed
+          error = CopilotSession.error_message(ex)
+          attempts = 1
+        end
+      end
+      message = error || "Tool execution failed"
+      attempts.times do
+        begin
+          send_tool_answer(request_id, "error", JSON::Any.new(message))
+          return
+        rescue
+          return if @destroyed
+        end
+      end
+    end
+
+    private def send_tool_answer(request_id : String, key : String, value : JSON::Any) : Nil
+      @rpc.send_request("session.tools.handlePendingToolCall", JSON::Any.new({
+        "sessionId" => JSON::Any.new(@session_id),
+        "requestId" => JSON::Any.new(request_id),
+        key         => value,
+      }))
+    end
+
+    # Takes ownership of answering a tool call; false when the call completed
+    # elsewhere or the session was released.
+    private def claim_tool_call(request_id : String) : Bool
+      @mutex.synchronize do
+        !@destroyed && !@pending_tool_calls.delete(request_id).nil?
+      end
+    end
+
+    # Best-effort `session.tools.reportProgress`; never raises.
+    private def report_tool_progress(request_id : String, message : String) : Nil
+      return if @destroyed || !@rpc.running?
+      @rpc.send_request("session.tools.reportProgress", JSON::Any.new({
+        "sessionId" => JSON::Any.new(@session_id),
+        "requestId" => JSON::Any.new(request_id),
+        "message"   => JSON::Any.new(message),
+      }))
+    rescue
+      # Progress is best-effort (older runtimes answer method-not-found).
+    end
+
+    # Runs the permission handler and answers with
+    # `session.permissions.handlePendingPermissionRequest`. `no-result` sends
+    # nothing; a failing handler answers `user-not-available`.
+    private def execute_permission_and_respond(handler : PermissionHandler, request_id : String,
+                                               data : JSON::Any) : Nil
+      request = PermissionRequest.from_event_data(@session_id, data)
+      result = handler.call(request, @session_id)
+      decision = result.to_wire_decision
+      return if decision.nil? || @destroyed
+      params = {
+        "sessionId" => JSON::Any.new(@session_id),
+        "requestId" => JSON::Any.new(request_id),
+        "result"    => JSON::Any.new(decision),
+      }
+      if context = result.decision_context
+        params["decisionContext"] = JSON::Any.new(context)
+      end
+      @rpc.send_request("session.permissions.handlePendingPermissionRequest", JSON::Any.new(params))
+    rescue
+      return if @destroyed
+      begin
+        @rpc.send_request("session.permissions.handlePendingPermissionRequest", JSON::Any.new({
+          "sessionId" => JSON::Any.new(@session_id),
+          "requestId" => JSON::Any.new(request_id),
+          "result"    => JSON::Any.new({"kind" => JSON::Any.new(PermissionDecisionKind::USER_NOT_AVAILABLE)}),
+        }))
+      rescue
+        # Connection lost; nothing more to do.
+      end
+    end
+
+    # Runs the elicitation handler and answers with
+    # `session.ui.handlePendingElicitation`; a failing handler cancels.
+    private def execute_elicitation_and_respond(handler : ElicitationHandler, request_id : String,
+                                                data : JSON::Any) : Nil
+      request = ElicitationRequest.new(
+        session_id: @session_id,
+        message: data["message"]?.try(&.as_s?) || "",
+        mode: data["mode"]?.try(&.as_s?),
+        requested_schema: data["requestedSchema"]?.try(&.as_h?),
+        request_id: request_id,
+        elicitation_source: data["elicitationSource"]?.try(&.as_s?),
+        url: data["url"]?.try(&.as_s?),
+        meta: data["_meta"]?
+      )
+      result = handler.call(request)
+      answer = {"action" => JSON::Any.new(result.action)}
+      if content = result.content
+        answer["content"] = JSON::Any.new(content)
+      end
+      unless (meta = result.meta).nil?
+        answer["_meta"] = meta
+      end
+      send_elicitation_answer(request_id, answer)
+    rescue
+      return if @destroyed
+      begin
+        send_elicitation_answer(request_id, {"action" => JSON::Any.new("cancel")})
+      rescue
+        # Connection lost; nothing more to do.
+      end
+    end
+
+    private def send_elicitation_answer(request_id : String, answer : Hash(String, JSON::Any)) : Nil
+      @rpc.send_request("session.ui.handlePendingElicitation", JSON::Any.new({
+        "sessionId" => JSON::Any.new(@session_id),
+        "requestId" => JSON::Any.new(request_id),
+        "result"    => JSON::Any.new(answer),
+      }))
+    end
+
+    # Runs a slash command handler and answers with
+    # `session.commands.handlePendingCommand` (with `error` when it raises or
+    # no handler is registered for the command).
+    private def execute_command_and_respond(request_id : String, data : JSON::Any) : Nil
+      command_name = data["commandName"]?.try(&.as_s?) || ""
+      handler = @mutex.synchronize { @command_handlers[command_name]? }
+      params = {"sessionId" => JSON::Any.new(@session_id), "requestId" => JSON::Any.new(request_id)}
+      if handler
+        begin
+          handler.call(CommandContext.new(@session_id, data["command"]?.try(&.as_s?) || "",
+            command_name, data["args"]?.try(&.as_s?) || ""))
+        rescue ex
+          params["error"] = JSON::Any.new(CopilotSession.error_message(ex))
+        end
+        return if @destroyed
+      else
+        params["error"] = JSON::Any.new("Unknown command: #{command_name}")
+      end
+      @rpc.send_request("session.commands.handlePendingCommand", JSON::Any.new(params))
+    rescue
+      # Connection lost or RPC error; nothing more to do.
+    end
+
+    # Runs the MCP OAuth handler and answers with
+    # `session.mcp.oauth.handlePendingRequest`: a token, or `cancelled` when the
+    # handler returns an empty string or raises.
+    private def execute_mcp_auth_and_respond(handler : McpAuthHandler, request_id : String,
+                                             data : JSON::Any) : Nil
+      response = begin
+        token = handler.call(data)
+        if token.empty?
+          {"kind" => JSON::Any.new("cancelled")}
+        else
+          {"kind" => JSON::Any.new("token"), "accessToken" => JSON::Any.new(token)}
+        end
+      rescue
+        {"kind" => JSON::Any.new("cancelled")}
+      end
+      @rpc.send_request("session.mcp.oauth.handlePendingRequest", JSON::Any.new({
+        "sessionId" => JSON::Any.new(@session_id),
+        "requestId" => JSON::Any.new(request_id),
+        "result"    => JSON::Any.new(response),
+      }))
+    rescue
+      # Connection lost or RPC error; nothing more to do.
+    end
+
     # Clear local state, resolve pending prompts, and notify the owning client.
     private def release : Nil
       return if @destroyed
@@ -440,6 +817,8 @@ module CopilotSDK
       pending = @mutex.synchronize do
         @event_handlers.clear
         @tool_handlers.clear
+        @command_handlers.clear
+        @pending_tool_calls.clear
         channels = @pending_shell_authentications.values
         @pending_shell_authentications.clear
         channels
@@ -454,6 +833,9 @@ module CopilotSDK
       @shell_authentication_handler = nil
       @user_input_handler = nil
       @memory_store_handler = nil
+      @permission_handler = nil
+      @elicitation_handler = nil
+      @mcp_auth_handler = nil
       if close = @on_close
         @on_close = nil
         close.call

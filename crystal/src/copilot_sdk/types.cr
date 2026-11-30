@@ -79,8 +79,34 @@ module CopilotSDK
     @[JSON::Field(key: "toolName")]
     property tool_name : String
     property arguments : JSON::Any
+    # The runtime's pending external tool request ID (`requestId` of the
+    # `external_tool.requested` event); nil for invocations the runtime did not create.
+    @[JSON::Field(key: "requestId")]
+    property request_id : String?
 
-    def initialize(@session_id, @tool_call_id, @tool_name, @arguments)
+    @[JSON::Field(ignore: true)]
+    @progress_reporter : Proc(String, Nil)? = nil
+
+    def initialize(@session_id, @tool_call_id, @tool_name, @arguments, @request_id = nil)
+    end
+
+    # Experimental: reports progress for this tool call
+    # (`session.tools.reportProgress`). The runtime turns each report into a
+    # `tool.execution_progress` session event with the message verbatim in
+    # `progressMessage`. Best-effort: failures (including runtimes without the
+    # method, such as Copilot CLI 1.0.113) are ignored and never fail the tool
+    # call. Once the handler has returned or raised, or the session has been
+    # released, this does nothing.
+    def report_progress(message : String) : Nil
+      @progress_reporter.try &.call(message)
+    rescue
+      # Progress is best-effort and must never fail the tool call.
+    end
+
+    # :nodoc:
+    # Set by the session while the tool handler runs.
+    def progress_reporter=(reporter : Proc(String, Nil)?) : Nil
+      @progress_reporter = reporter
     end
   end
 
@@ -94,12 +120,20 @@ module CopilotSDK
     # When true, repeating a call with the same arguments has no additional
     # effect, so the runtime may safely retry a call whose outcome was lost.
     property idempotent : Bool?
+    # Runs the tool when the runtime calls it (`external_tool.requested`). When
+    # set, the tool is declared with `hasHandler: true` in `tools.definitions[]`
+    # and the session registers the handler; without it, register one with
+    # `CopilotSession#add_tool` or answer the call yourself.
+    @[JSON::Field(ignore: true)]
+    property handler : ToolHandler? = nil
 
-    def initialize(@name, @description = nil, @parameters = nil, @idempotent = nil)
+    def initialize(@name, @description = nil, @parameters = nil, @idempotent = nil, @handler = nil)
     end
   end
 
-  # Payload sent by the server when requesting a tool call.
+  # Legacy payload of the protocol 3 `tool.call` request, which the protocol 4
+  # runtime never sends. Kept for source compatibility with
+  # `CopilotSession#handle_tool_call`.
   class ToolCallRequestPayload
     include JSON::Serializable
 
@@ -143,21 +177,83 @@ module CopilotSDK
     end
   end
 
-  # Permission request from the server.
+  # A permission prompt from the runtime (the `permission.requested` session
+  # event, answered with `session.permissions.handlePendingPermissionRequest`).
   class PermissionRequest
     include JSON::Serializable
 
     @[JSON::Field(key: "sessionId")]
     property session_id : String
+    # Main target of the request: the shell command, file, path, URL or tool name.
     property resource : String
+    # The permission kind (same as `kind`).
     property action : String
+    # The runtime's full `permissionRequest` object, with the kind-specific fields.
     property details : JSON::Any?
+    # Permission kind, for example `custom-tool`, `read`, `write`, `shell`, `url` or `mcp`.
+    property kind : String?
+    # The pending request ID (`requestId` of the event).
+    @[JSON::Field(key: "requestId")]
+    property request_id : String?
+    # Tool call that triggered the request, when known.
+    @[JSON::Field(key: "toolCallId")]
+    property tool_call_id : String?
+    # The runtime's prompt description (`promptRequest`), when sent.
+    @[JSON::Field(key: "promptRequest")]
+    property prompt_request : JSON::Any?
+    # Advisory assisted-approval assessment (`assistedApprovalAssessment`), when sent.
+    @[JSON::Field(key: "assistedApprovalAssessment")]
+    property assisted_approval_assessment : JSON::Any?
+    # Program tool call that owns the request (`programToolCallId`), when sent.
+    @[JSON::Field(key: "programToolCallId")]
+    property program_tool_call_id : String?
 
-    def initialize(@session_id, @resource, @action, @details = nil)
+    def initialize(@session_id, @resource, @action, @details = nil, @kind = nil, @request_id = nil,
+                   @tool_call_id = nil, @prompt_request = nil, @assisted_approval_assessment = nil,
+                   @program_tool_call_id = nil)
+    end
+
+    # Builds the request from the data of a `permission.requested` event.
+    def self.from_event_data(session_id : String, data : JSON::Any) : self
+      fields = data["permissionRequest"]?.try(&.as_h?) || {} of String => JSON::Any
+      kind = fields["kind"]?.try(&.as_s?) || ""
+      resource = %w(fullCommandText fileName path url toolName serverName)
+        .compact_map { |key| fields[key]?.try(&.as_s?) }
+        .find { |value| !value.empty? } || kind
+      new(
+        session_id: session_id,
+        resource: resource,
+        action: kind,
+        details: JSON::Any.new(fields),
+        kind: kind,
+        request_id: data["requestId"]?.try(&.as_s?),
+        tool_call_id: fields["toolCallId"]?.try(&.as_s?),
+        prompt_request: data["promptRequest"]?,
+        assisted_approval_assessment: data["assistedApprovalAssessment"]?,
+        program_tool_call_id: data["programToolCallId"]?.try(&.as_s?)
+      )
     end
   end
 
+  # Protocol 4 permission decision kinds (`PermissionRequestResult#kind`).
+  module PermissionDecisionKind
+    APPROVE_ONCE         = "approve-once"
+    APPROVE_FOR_SESSION  = "approve-for-session"
+    APPROVE_FOR_LOCATION = "approve-for-location"
+    REJECT               = "reject"
+    USER_NOT_AVAILABLE   = "user-not-available"
+    # Leaves the request unanswered (no RPC is sent).
+    NO_RESULT = "no-result"
+  end
+
   # Result of permission evaluation.
+  #
+  # The answer sent to the runtime uses the protocol 4 decision kinds. Set
+  # `kind` (see `PermissionDecisionKind`) or use the class helpers; when `kind`
+  # is nil, `allowed: true` is sent as `approve-once` and `allowed: false` as
+  # `reject`. Legacy kinds are mapped too: `approved` becomes `approve-once` and
+  # every `denied-*` kind becomes `reject`. `reason` stays local; send text to
+  # the model with `feedback` on a rejection.
   class PermissionRequestResult
     include JSON::Serializable
 
@@ -165,8 +261,80 @@ module CopilotSDK
     property reason : String?
     @[JSON::Field(key: "decisionContext")]
     property decision_context : Hash(String, JSON::Any)?
+    # Protocol 4 decision kind; overrides `allowed` when set.
+    property kind : String?
+    # Feedback for the model sent with a `reject` decision.
+    property feedback : String?
+    # Approval scope for `approve-for-session` (optional) and
+    # `approve-for-location` (required), sent as `approval`.
+    property approval : JSON::Any?
+    # Location key for `approve-for-location`, sent as `locationKey`.
+    @[JSON::Field(key: "locationKey")]
+    property location_key : String?
 
-    def initialize(@allowed, @reason = nil, @decision_context = nil)
+    def initialize(@allowed, @reason = nil, @decision_context = nil, @kind = nil, @feedback = nil,
+                   @approval = nil, @location_key = nil)
+    end
+
+    # Approves this request once.
+    def self.approve_once : self
+      new(allowed: true, kind: PermissionDecisionKind::APPROVE_ONCE)
+    end
+
+    # Approves this request and similar ones for the rest of the session.
+    def self.approve_for_session(approval : JSON::Any? = nil) : self
+      new(allowed: true, kind: PermissionDecisionKind::APPROVE_FOR_SESSION, approval: approval)
+    end
+
+    # Rejects the request, optionally telling the model why.
+    def self.reject(feedback : String? = nil) : self
+      new(allowed: false, kind: PermissionDecisionKind::REJECT, feedback: feedback)
+    end
+
+    # Reports that no user is available to decide.
+    def self.user_not_available : self
+      new(allowed: false, kind: PermissionDecisionKind::USER_NOT_AVAILABLE)
+    end
+
+    # Leaves the request unanswered so another client can answer it.
+    def self.no_result : self
+      new(allowed: false, kind: PermissionDecisionKind::NO_RESULT)
+    end
+
+    # The `result` sent with `session.permissions.handlePendingPermissionRequest`,
+    # or nil for `no-result`.
+    def to_wire_decision : Hash(String, JSON::Any)?
+      wire_kind = PermissionRequestResult.wire_kind(@kind, @allowed)
+      return nil if wire_kind == PermissionDecisionKind::NO_RESULT
+      decision = {"kind" => JSON::Any.new(wire_kind)}
+      case wire_kind
+      when PermissionDecisionKind::REJECT
+        if feedback = @feedback
+          decision["feedback"] = JSON::Any.new(feedback)
+        end
+      when PermissionDecisionKind::APPROVE_FOR_SESSION, PermissionDecisionKind::APPROVE_FOR_LOCATION
+        if approval = @approval
+          decision["approval"] = approval
+        end
+        if location_key = @location_key
+          decision["locationKey"] = JSON::Any.new(location_key)
+        end
+      end
+      decision
+    end
+
+    # Maps a decision kind (or `allowed` when nil) to its protocol 4 wire kind.
+    def self.wire_kind(kind : String?, allowed : Bool) : String
+      case kind
+      when nil, ""
+        allowed ? PermissionDecisionKind::APPROVE_ONCE : PermissionDecisionKind::REJECT
+      when "approved", "allow"
+        PermissionDecisionKind::APPROVE_ONCE
+      when "deny"
+        PermissionDecisionKind::REJECT
+      else
+        kind.starts_with?("denied-") ? PermissionDecisionKind::REJECT : kind
+      end
     end
   end
 
@@ -205,7 +373,8 @@ module CopilotSDK
     end
   end
 
-  # Context for an elicitation request from the server.
+  # An `elicitation.requested` event: the runtime asks the user for structured
+  # input. Answered with `session.ui.handlePendingElicitation`.
   class ElicitationRequest
     include JSON::Serializable
 
@@ -215,8 +384,20 @@ module CopilotSDK
     property mode : String?
     @[JSON::Field(key: "requestedSchema")]
     property requested_schema : Hash(String, JSON::Any)?
+    # The pending request ID (`requestId` of the event).
+    @[JSON::Field(key: "requestId")]
+    property request_id : String?
+    # Who asked (`elicitationSource`), for example an MCP server name.
+    @[JSON::Field(key: "elicitationSource")]
+    property elicitation_source : String?
+    # URL to open for URL-mode elicitations.
+    property url : String?
+    # Opaque request metadata (`_meta`), passed through unchanged.
+    @[JSON::Field(key: "_meta")]
+    property meta : JSON::Any?
 
-    def initialize(@session_id, @message, @mode = nil, @requested_schema = nil)
+    def initialize(@session_id, @message, @mode = nil, @requested_schema = nil, @request_id = nil,
+                   @elicitation_source = nil, @url = nil, @meta = nil)
     end
   end
 
@@ -224,10 +405,14 @@ module CopilotSDK
   class ElicitationResult
     include JSON::Serializable
 
+    # `"accept"`, `"decline"`, or `"cancel"`.
     property action : String
     property content : Hash(String, JSON::Any)?
+    # Opaque response metadata, sent as `_meta` when set.
+    @[JSON::Field(key: "_meta")]
+    property meta : JSON::Any?
 
-    def initialize(@action = "accept", @content = nil)
+    def initialize(@action = "accept", @content = nil, @meta = nil)
     end
   end
 
@@ -246,8 +431,14 @@ module CopilotSDK
     @[JSON::Field(key: "agentId")]
     property agent_id : String?
     property ephemeral : Bool?
+    # When the event originally happened (ISO 8601). Set on copies recorded
+    # later, such as a sub-agent's event forwarded to its parent, whose
+    # `timestamp` is when the copy was recorded.
+    @[JSON::Field(key: "occurredAt")]
+    property occurred_at : String?
 
-    def initialize(@type, @data = nil, @id = nil, @timestamp = nil, @parent_id = nil, @agent_id = nil, @ephemeral = nil)
+    def initialize(@type, @data = nil, @id = nil, @timestamp = nil, @parent_id = nil, @agent_id = nil,
+                   @ephemeral = nil, @occurred_at = nil)
     end
 
     # Helper to extract assistant message content from an event.
@@ -407,6 +598,30 @@ module CopilotSDK
     @[JSON::Field(ignore: true)]
     property on_user_input_request : UserInputHandler? = nil
 
+    # --- v3.2.0 session options ---
+    # Answers permission prompts (`permission.requested` events, answered with
+    # `session.permissions.handlePendingPermissionRequest`) and sends
+    # `permissions.request: true`. Without a permission handler the runtime
+    # cannot ask the app, so it denies custom tools. `CopilotSession#on_permission`
+    # replaces the handler later.
+    @[JSON::Field(ignore: true)]
+    property on_permission_request : PermissionHandler? = nil
+    # Answers `elicitation.requested` events (sends `interaction.requestElicitation`).
+    @[JSON::Field(ignore: true)]
+    property on_elicitation_request : ElicitationHandler? = nil
+    # Experimental: host policy pre-check (`hostPolicy.preCheck`). Never sent in
+    # the `session.create` payload; see `HostPolicyPreCheckOptions`.
+    @[JSON::Field(ignore: true)]
+    property host_policy_pre_check : HostPolicyPreCheckOptions? = nil
+    # Extension discovery sources (`extensionSources`); only the keys you set are sent.
+    @[JSON::Field(key: "extensionSources")]
+    property extension_sources : ExtensionSources?
+    # Standalone `extension.mjs` / `extension.cjs` / `extension.js` modules
+    # trusted by the host (`extensionPaths`); sent whenever set, including an
+    # empty list.
+    @[JSON::Field(key: "extensionPaths")]
+    property extension_paths : Array(String)?
+
     def initialize(@model = nil, @streaming = nil, @system_message = nil,
                    @tools = nil, @instructions = nil, @agent_mode = nil,
                    @excluded_tools = nil, @mcp_servers = nil, @model_capabilities = nil,
@@ -429,7 +644,10 @@ module CopilotSDK
                    @trust_working_directory = nil, @image_generation = nil, @autopilot = nil,
                    @providers = nil, @models = nil, @default_provider = nil, @capi = nil,
                    @hooks = nil, @github_token_provider = nil,
-                   @on_shell_authentication_request = nil, @on_user_input_request = nil)
+                   @on_shell_authentication_request = nil, @on_user_input_request = nil,
+                   @on_permission_request = nil, @on_elicitation_request = nil,
+                   @host_policy_pre_check = nil, @extension_sources = nil,
+                   @extension_paths = nil)
     end
   end
 
@@ -509,6 +727,24 @@ module CopilotSDK
     @[JSON::Field(ignore: true)]
     property on_user_input_request : UserInputHandler? = nil
 
+    # --- v3.2.0 resume options (see `SessionConfig`) ---
+    # Slash commands (`interaction.commands`); a command with a `handler`
+    # answers `command.execute` events.
+    property commands : Array(CommandDefinition)?
+    @[JSON::Field(ignore: true)]
+    property on_permission_request : PermissionHandler? = nil
+    @[JSON::Field(ignore: true)]
+    property on_elicitation_request : ElicitationHandler? = nil
+    # Experimental: re-supply the host policy pre-check on resume.
+    @[JSON::Field(ignore: true)]
+    property host_policy_pre_check : HostPolicyPreCheckOptions? = nil
+    # Warm resumes cannot change the source overrides.
+    @[JSON::Field(key: "extensionSources")]
+    property extension_sources : ExtensionSources?
+    # An empty list removes the previously supplied paths.
+    @[JSON::Field(key: "extensionPaths")]
+    property extension_paths : Array(String)?
+
     def initialize(@session_id, @model = nil, @streaming = nil, @instruction_directories = nil,
                    @available_tools = nil, @excluded_tools = nil, @tools = nil,
                    @system_message = nil, @working_directory = nil, @github_token = nil,
@@ -521,7 +757,9 @@ module CopilotSDK
                    @autopilot = nil, @providers = nil, @models = nil, @default_provider = nil,
                    @capi = nil, @clear_default_provider = nil, @hooks = nil,
                    @github_token_provider = nil, @on_shell_authentication_request = nil,
-                   @on_user_input_request = nil)
+                   @on_user_input_request = nil, @commands = nil, @on_permission_request = nil,
+                   @on_elicitation_request = nil, @host_policy_pre_check = nil,
+                   @extension_sources = nil, @extension_paths = nil)
     end
   end
 
@@ -579,7 +817,7 @@ module CopilotSDK
     end
   end
 
-  # MCP server configuration.
+  # MCP server configuration (local/stdio and remote http servers).
   class McpServerConfig
     include JSON::Serializable
 
@@ -589,19 +827,44 @@ module CopilotSDK
     property url : String?
     property env : Hash(String, String)?
     property headers : Hash(String, String)?
+    # Tool search deferral for this server's tools (`deferTools`): `Never`
+    # keeps them in the model's initial tool list even when tool search is
+    # enabled, `Auto` lets the runtime defer them behind tool search, and nil
+    # uses the runtime default.
+    @[JSON::Field(key: "deferTools")]
+    property defer_tools : ToolDeferMode?
 
-    def initialize(@type, @command = nil, @args = nil, @url = nil, @env = nil, @headers = nil)
+    def initialize(@type, @command = nil, @args = nil, @url = nil, @env = nil, @headers = nil,
+                   @defer_tools = nil)
     end
   end
 
-  # Command definition for session commands.
+  # Command definition for session commands (`interaction.commands`).
   class CommandDefinition
     include JSON::Serializable
 
     property name : String
     property description : String?
+    # Runs the command when the user invokes it (`command.execute`); without a
+    # handler the session answers `Unknown command: <name>`.
+    @[JSON::Field(ignore: true)]
+    property handler : CommandHandler? = nil
 
-    def initialize(@name, @description = nil)
+    def initialize(@name, @description = nil, @handler = nil)
+    end
+  end
+
+  # A slash command invocation (`command.execute`) passed to a `CommandHandler`.
+  class CommandContext
+    getter session_id : String
+    # The full command text, for example `/deploy staging`.
+    getter command : String
+    # The command name without the leading slash, for example `deploy`.
+    getter command_name : String
+    # The raw argument text after the command name.
+    getter args : String
+
+    def initialize(@session_id : String, @command : String, @command_name : String, @args : String)
     end
   end
 
@@ -752,6 +1015,7 @@ module CopilotSDK
   end
 
   # Tool defer-loading policy (:auto loads lazily via search, :never pre-loads).
+  # Also the values of `McpServerConfig#defer_tools` (`"auto"` / `"never"`).
   enum ToolDeferMode
     Auto
     Never
@@ -762,6 +1026,10 @@ module CopilotSDK
       when Never then "never"
       else            "auto"
       end
+    end
+
+    def to_json(json : JSON::Builder) : Nil
+      json.string(to_wire)
     end
   end
 
@@ -1357,6 +1625,29 @@ module CopilotSDK
     TOOL_SHELL_OUTPUT = "tool.shell_output"
     # Removed upstream; still tolerated when received.
     TOOL_EXECUTION_PARTIAL_RESULT = "tool.execution_partial_result"
+    # Progress reported by a running tool (experimental; see
+    # `ToolInvocation#report_progress`).
+    TOOL_EXECUTION_PROGRESS = "tool.execution_progress"
+  end
+
+  # Data of a `tool.execution_progress` event (experimental).
+  class ToolExecutionProgressData
+    getter tool_call_id : String
+    # The reported message, verbatim.
+    getter progress_message : String
+
+    def initialize(@tool_call_id : String, @progress_message : String)
+    end
+
+    # Parses the data of a `tool.execution_progress` event; nil for other event types.
+    def self.from_event(event : SessionEvent) : ToolExecutionProgressData?
+      return nil unless event.type == SessionEventTypes::TOOL_EXECUTION_PROGRESS
+      data = event.data.try(&.as_h?) || {} of String => JSON::Any
+      new(
+        tool_call_id: data["toolCallId"]?.try(&.as_s?) || "",
+        progress_message: data["progressMessage"]?.try(&.as_s?) || ""
+      )
+    end
   end
 
   # Data of a `tool.shell_output` event.
@@ -1626,7 +1917,10 @@ module CopilotSDK
   # Alias for a BYOK bearer-token provider (returns a token for outbound requests).
   alias BearerTokenProvider = Proc(JSON::Any, String)
 
-  # Alias for an MCP OAuth host-token handler.
+  # MCP OAuth handler (`CopilotClientOptions#on_mcp_auth_request`): receives the
+  # data of an `mcp.oauth_required` event (`requestId`, `serverName`,
+  # `serverUrl`, ...) and returns an access token, or an empty string to cancel.
+  # The answer is sent with `session.mcp.oauth.handlePendingRequest`.
   alias McpAuthHandler = Proc(JSON::Any, String)
 
   # Alias for tool handler callbacks.
@@ -1634,6 +1928,13 @@ module CopilotSDK
 
   # Alias for permission handler callbacks.
   alias PermissionHandler = Proc(PermissionRequest, String, PermissionRequestResult)
+
+  # Answers `elicitation.requested` events (`SessionConfig#on_elicitation_request`).
+  alias ElicitationHandler = Proc(ElicitationRequest, ElicitationResult)
+
+  # Runs a slash command (`CommandDefinition#handler`); raising answers the
+  # command with the error message.
+  alias CommandHandler = Proc(CommandContext, Nil)
 
   # Alias for session event handler callbacks.
   alias SessionEventHandler = Proc(SessionEvent, Nil)
@@ -1663,5 +1964,229 @@ module CopilotSDK
   # Permission handler that approves all requests.
   def self.approve_all_permissions(request : PermissionRequest, session_id : String) : PermissionRequestResult
     PermissionRequestResult.new(allowed: true)
+  end
+
+  # ---------------------------------------------------------------------------
+  # v3.2.0 types (parity with the Microsoft Copilot SDK 2.0.3-preview.1 to
+  # preview.5). JSON-RPC wire keys are camelCase.
+  # ---------------------------------------------------------------------------
+
+  # Extension discovery sources (`SessionConfig#extension_sources`, sent as the
+  # root-level `extensionSources`); only the keys you set are sent. Selecting a
+  # source neither enables extensions nor grants trust, and warm resumes cannot
+  # change the overrides. Requires a supporting runtime.
+  class ExtensionSources
+    include JSON::Serializable
+
+    # User-level extensions.
+    property user : Bool?
+    # Project (repository) extensions.
+    property project : Bool?
+    # Plugin extension processes; `false` excludes them.
+    property plugins : Bool?
+
+    def initialize(@user = nil, @project = nil, @plugins = nil)
+    end
+  end
+
+  # Values of `HostPolicyPreCheckResult#decision`.
+  module HostPolicyPreCheckDecision
+    # The permission request proceeds.
+    APPROVE = "approve"
+    # The request goes to the normal Assisted Permissions flow.
+    DEFER = "defer"
+  end
+
+  # Experimental: a host policy pre-check (`hostPolicy.preCheck`) of a
+  # permission request.
+  class HostPolicyPreCheckRequest
+    getter session_id : String
+    getter request_id : String
+    # The runtime's permission request (any JSON).
+    getter permission_request : JSON::Any
+    # The runtime's prompt description (any JSON).
+    getter prompt_request : JSON::Any
+    getter agent_mode : String?
+    # The policy revision the runtime expects in the answer.
+    getter policy_revision : Int64
+
+    def initialize(@session_id : String, @request_id : String, @permission_request : JSON::Any,
+                   @prompt_request : JSON::Any, policy_revision : Int, @agent_mode : String? = nil)
+      @policy_revision = policy_revision.to_i64
+    end
+
+    # Parses the params of a `hostPolicy.preCheck` request.
+    def self.from_params(params : JSON::Any) : self
+      new(
+        session_id: params["sessionId"]?.try(&.as_s?) || "",
+        request_id: params["requestId"]?.try(&.as_s?) || "",
+        permission_request: params["permissionRequest"]? || JSON::Any.new(nil),
+        prompt_request: params["promptRequest"]? || JSON::Any.new(nil),
+        policy_revision: params["policyRevision"]?.try(&.as_i64?) || 0_i64,
+        agent_mode: params["agentMode"]?.try(&.as_s?)
+      )
+    end
+  end
+
+  # Experimental: the answer to a `HostPolicyPreCheckRequest`.
+  class HostPolicyPreCheckResult
+    # `HostPolicyPreCheckDecision::APPROVE` or `HostPolicyPreCheckDecision::DEFER`.
+    getter decision : String
+    getter policy_revision : Int64
+
+    def initialize(@decision : String, policy_revision : Int)
+      @policy_revision = policy_revision.to_i64
+    end
+
+    def self.approve(policy_revision : Int) : self
+      new(HostPolicyPreCheckDecision::APPROVE, policy_revision)
+    end
+
+    def self.defer(policy_revision : Int) : self
+      new(HostPolicyPreCheckDecision::DEFER, policy_revision)
+    end
+
+    def to_json_any : JSON::Any
+      JSON::Any.new({
+        "decision"       => JSON::Any.new(@decision),
+        "policyRevision" => JSON::Any.new(@policy_revision),
+      })
+    end
+  end
+
+  # Decides a host policy pre-check; it must decide without prompting or side effects.
+  alias HostPolicyPreCheckHandler = Proc(HostPolicyPreCheckRequest, HostPolicyPreCheckResult)
+
+  # Experimental: host policy pre-check (`SessionConfig#host_policy_pre_check`).
+  # Never sent in the session payload. After `session.create` /
+  # `session.resume` the client calls `session.permissions.getCapabilities` and,
+  # only when the runtime reports `hostPolicyPreCheck: true`, enables the
+  # pre-check with `session.permissions.configure`; the runtime then sends
+  # `hostPolicy.preCheck` requests to `on_request`. `"approve"` lets the
+  # request proceed and `"defer"` hands it to the normal Assisted Permissions
+  # flow. Re-supply the option on resume; unsupported and remote runtimes ignore it.
+  class HostPolicyPreCheckOptions
+    # Largest policy revision (2^53 - 1).
+    MAX_POLICY_REVISION = 9_007_199_254_740_991_i64
+
+    # Revision of the host's policy (0 to 2^53 - 1).
+    getter policy_revision : Int64
+    getter on_request : HostPolicyPreCheckHandler
+
+    def initialize(policy_revision : Int, @on_request : HostPolicyPreCheckHandler)
+      revision = policy_revision.to_i64
+      if revision < 0 || revision > MAX_POLICY_REVISION
+        raise ArgumentError.new("policy_revision must be between 0 and #{MAX_POLICY_REVISION}")
+      end
+      @policy_revision = revision
+    end
+  end
+
+  # Experimental: result of `CopilotSession#get_permission_capabilities`
+  # (`session.permissions.getCapabilities`).
+  class PermissionsCapabilities
+    include JSON::Serializable
+
+    @[JSON::Field(key: "assistedApproval")]
+    property assisted_approval : Bool = false
+    @[JSON::Field(key: "bypassPermissions")]
+    property bypass_permissions : Bool = false
+    # True when the runtime supports the host policy pre-check.
+    @[JSON::Field(key: "hostPolicyPreCheck")]
+    property host_policy_pre_check : Bool?
+
+    def initialize(@assisted_approval = false, @bypass_permissions = false,
+                   @host_policy_pre_check = nil)
+    end
+  end
+
+  # Experimental: the `hostPolicyPreCheck` member of `PermissionsConfigureParams`.
+  class PermissionsConfigureHostPolicyPreCheck
+    include JSON::Serializable
+
+    property enabled : Bool
+    @[JSON::Field(key: "policyRevision")]
+    property policy_revision : Int64
+
+    def initialize(@enabled : Bool, policy_revision : Int)
+      @policy_revision = policy_revision.to_i64
+    end
+  end
+
+  # Experimental: params of `CopilotSession#configure_permissions`
+  # (`session.permissions.configure`). Every field is optional and only the
+  # fields you set are sent.
+  class PermissionsConfigureParams
+    include JSON::Serializable
+
+    @[JSON::Field(key: "approveAllToolPermissionRequests")]
+    property approve_all_tool_permission_requests : Bool?
+    @[JSON::Field(key: "approveAllReadPermissionRequests")]
+    property approve_all_read_permission_requests : Bool?
+    @[JSON::Field(key: "assistedApprovalInstructions")]
+    property assisted_approval_instructions : String?
+    @[JSON::Field(key: "hostPolicyPermissionHandler")]
+    property host_policy_permission_handler : Bool?
+    @[JSON::Field(key: "hostPolicyPreCheck")]
+    property host_policy_pre_check : PermissionsConfigureHostPolicyPreCheck?
+
+    def initialize(@approve_all_tool_permission_requests = nil,
+                   @approve_all_read_permission_requests = nil,
+                   @assisted_approval_instructions = nil, @host_policy_permission_handler = nil,
+                   @host_policy_pre_check = nil)
+    end
+  end
+
+  # Experimental: result of `session.permissions.configure`.
+  class PermissionsConfigureResult
+    include JSON::Serializable
+
+    property success : Bool = false
+
+    def initialize(@success = false)
+    end
+  end
+
+  # Experimental: an entry of the runtime command catalog (`commands.list`).
+  class SlashCommandInfo
+    include JSON::Serializable
+
+    property name : String = ""
+    property description : String = ""
+    # `"runtime"` for built-in commands, or the skill-backed or client-owned kind.
+    property kind : String = ""
+    @[JSON::Field(key: "allowDuringAgentExecution")]
+    property allow_during_agent_execution : Bool = false
+    @[JSON::Field(key: "displayName")]
+    property display_name : String?
+    property source : String?
+    property aliases : Array(String)?
+    # Input description: `{hint, choices?, required?, completion?, preserveMultilineInput?}`.
+    property input : JSON::Any?
+    @[JSON::Field(key: "stopsQueueProcessing")]
+    property stops_queue_processing : Bool?
+    @[JSON::Field(key: "availableAtSessionStart")]
+    property available_at_session_start : Bool?
+    @[JSON::Field(key: "cliArgsJson")]
+    property cli_args_json : String?
+    @[JSON::Field(key: "skillName")]
+    property skill_name : String?
+    @[JSON::Field(key: "pluginName")]
+    property plugin_name : String?
+    property experimental : Bool?
+    property schedulable : Bool?
+
+    def initialize(@name = "", @description = "", @kind = "", @allow_during_agent_execution = false)
+    end
+  end
+
+  # Experimental: result of `CopilotClient#list_commands` (`commands.list`).
+  class CommandList
+    include JSON::Serializable
+
+    property commands : Array(SlashCommandInfo) = [] of SlashCommandInfo
+
+    def initialize(@commands = [] of SlashCommandInfo)
+    end
   end
 end

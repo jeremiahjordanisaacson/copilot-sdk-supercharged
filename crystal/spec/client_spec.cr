@@ -193,9 +193,44 @@ describe "Permission helpers" do
     result = CopilotSDK.approve_all_permissions(request, "s1")
     result.allowed.should be_true
   end
+
+  it "maps permission results to protocol 4 decision kinds" do
+    CopilotSDK::PermissionRequestResult.new(allowed: true).to_wire_decision
+      .should eq({"kind" => JSON::Any.new("approve-once")})
+    CopilotSDK::PermissionRequestResult.new(allowed: false, reason: "nope").to_wire_decision
+      .should eq({"kind" => JSON::Any.new("reject")})
+    CopilotSDK::PermissionRequestResult.new(allowed: true, kind: "approved").to_wire_decision
+      .should eq({"kind" => JSON::Any.new("approve-once")})
+    %w(denied-interactively-by-user denied-by-rules denied-no-approval-rule-and-could-not-request-from-user deny).each do |legacy|
+      CopilotSDK::PermissionRequestResult.new(allowed: false, kind: legacy).to_wire_decision
+        .should eq({"kind" => JSON::Any.new("reject")})
+    end
+    CopilotSDK::PermissionRequestResult.user_not_available.to_wire_decision
+      .should eq({"kind" => JSON::Any.new("user-not-available")})
+    CopilotSDK::PermissionRequestResult.no_result.to_wire_decision.should be_nil
+  end
+
+  it "builds a PermissionRequest from permission.requested data" do
+    data = JSON.parse(%({"requestId":"r1","permissionRequest":{"kind":"shell","fullCommandText":"ls -la","toolCallId":"tc1"},"promptRequest":{"kind":"shell"}}))
+    request = CopilotSDK::PermissionRequest.from_event_data("s1", data)
+    request.kind.should eq("shell")
+    request.action.should eq("shell")
+    request.resource.should eq("ls -la")
+    request.request_id.should eq("r1")
+    request.tool_call_id.should eq("tc1")
+    request.details.not_nil!["fullCommandText"].as_s.should eq("ls -la")
+    request.prompt_request.not_nil!["kind"].as_s.should eq("shell")
+  end
 end
 
 describe CopilotSDK::ToolBuilder do
+  it "attaches the handler to the built definition" do
+    defn, _handler = CopilotSDK.define_tool("echo") do |t|
+      t.handler { |args, _invocation| args }
+    end
+    defn.handler.should_not be_nil
+    defn.to_json.includes?("handler").should be_false
+  end
   it "builds a tool definition" do
     builder = CopilotSDK::ToolBuilder.new("my_tool")
     builder.description = "A sample tool"
@@ -285,87 +320,6 @@ describe CopilotSDK::CopilotSession do
     session.dispatch_event(CopilotSDK::SessionEvent.new(type: "turn.end"))
 
     messages.should eq(["hi"])
-
-    reader.close
-    writer.close
-  end
-
-  it "handles tool calls" do
-    reader, writer = IO.pipe
-    rpc = CopilotSDK::JsonRpcClient.new(reader: reader, writer: writer)
-    session = CopilotSDK::CopilotSession.new("test-session", rpc)
-
-    session.define_tool("greet") do |t|
-      t.description = "Greet a user"
-      t.parameter("name", "string", required: true)
-      t.handler do |args, _invocation|
-        JSON::Any.new("Hello, #{args["name"].as_s}!")
-      end
-    end
-
-    payload = CopilotSDK::ToolCallRequestPayload.new(
-      session_id: "test-session",
-      tool_call_id: "tc-1",
-      tool_name: "greet",
-      arguments: JSON.parse(%Q({"name":"Crystal"}))
-    )
-
-    result = session.handle_tool_call(payload)
-    result.as_s.should eq("Hello, Crystal!")
-
-    reader.close
-    writer.close
-  end
-
-  it "returns error for unknown tools" do
-    reader, writer = IO.pipe
-    rpc = CopilotSDK::JsonRpcClient.new(reader: reader, writer: writer)
-    session = CopilotSDK::CopilotSession.new("test-session", rpc)
-
-    payload = CopilotSDK::ToolCallRequestPayload.new(
-      session_id: "test-session",
-      tool_call_id: "tc-1",
-      tool_name: "nonexistent",
-      arguments: JSON.parse("{}")
-    )
-
-    result = session.handle_tool_call(payload)
-    result["error"].as_s.should contain("Unknown tool")
-
-    reader.close
-    writer.close
-  end
-
-  it "uses default deny permission handler" do
-    reader, writer = IO.pipe
-    rpc = CopilotSDK::JsonRpcClient.new(reader: reader, writer: writer)
-    session = CopilotSDK::CopilotSession.new("test-session", rpc)
-
-    request = CopilotSDK::PermissionRequest.new(
-      session_id: "test-session", resource: "file", action: "write"
-    )
-    result = session.handle_permission_request(request)
-    result.allowed.should be_false
-
-    reader.close
-    writer.close
-  end
-
-  it "uses custom permission handler" do
-    reader, writer = IO.pipe
-    rpc = CopilotSDK::JsonRpcClient.new(reader: reader, writer: writer)
-    session = CopilotSDK::CopilotSession.new("test-session", rpc)
-
-    session.on_permission do |_req, _sid|
-      CopilotSDK::PermissionRequestResult.new(allowed: true, reason: "approved")
-    end
-
-    request = CopilotSDK::PermissionRequest.new(
-      session_id: "test-session", resource: "file", action: "write"
-    )
-    result = session.handle_permission_request(request)
-    result.allowed.should be_true
-    result.reason.should eq("approved")
 
     reader.close
     writer.close

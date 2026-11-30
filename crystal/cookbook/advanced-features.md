@@ -12,17 +12,9 @@ client = CopilotSDK::CopilotClient.new(
 )
 client.start
 
-# Enable agent mode in the session config
-session = client.create_session(
-  CopilotSDK::SessionConfig.new(
-    model: "gpt-4",
-    agent_mode: "full",
-    streaming: true
-  )
-)
-
-# Agent mode sessions can use tools iteratively
-session.define_tool("read_file") do |t|
+# Agent mode sessions can use tools iteratively; declare them (with their
+# handlers) and a permission handler when you create the session.
+read_file, _ = CopilotSDK.define_tool("read_file") do |t|
   t.description = "Read a file from disk"
   t.parameter("path", "string", "File path to read", required: true)
   t.handler do |args, _invocation|
@@ -35,9 +27,18 @@ session.define_tool("read_file") do |t|
   end
 end
 
-session.on_permission do |_req, _sid|
-  CopilotSDK::PermissionRequestResult.new(allowed: true)
-end
+# Enable agent mode in the session config
+session = client.create_session(
+  CopilotSDK::SessionConfig.new(
+    model: "gpt-4",
+    agent_mode: "full",
+    streaming: true,
+    tools: [read_file],
+    on_permission_request: ->(_req : CopilotSDK::PermissionRequest, _sid : String) {
+      CopilotSDK::PermissionRequestResult.approve_once
+    },
+  )
+)
 
 session.send(CopilotSDK::MessageOptions.new(
   prompt: "Read the file ./README.md and summarize it."

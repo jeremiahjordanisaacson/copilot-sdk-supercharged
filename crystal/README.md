@@ -56,6 +56,132 @@ session.destroy
 client.stop
 ```
 
+## Tool Progress, MCP Tool Deferral, and Extension Sources
+
+Parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5. Custom tools, permission
+prompts, elicitations, slash commands and MCP OAuth now use the protocol 4 event path (see
+[Tools](#tools), [Permissions](#permissions) and
+[Elicitation, Slash Commands, and MCP OAuth](#elicitation-slash-commands-and-mcp-oauth)).
+Features marked experimental may change.
+
+### Tool progress (experimental)
+
+A tool handler can report progress while it runs with `invocation.report_progress(message)`.
+It sends `session.tools.reportProgress` with the call's `requestId` (from the
+`external_tool.requested` event, also in `invocation.request_id`), and the runtime turns each
+report into a `tool.execution_progress` session event with the message verbatim in
+`progressMessage` (`ToolExecutionProgressData.from_event(event)`: `tool_call_id`,
+`progress_message`). Reporting is best-effort: failures, including runtimes without the method
+(Copilot CLI 1.0.113 answers method-not-found), are ignored and never fail the tool call, and
+calls made after the handler returned or after the session was released do nothing.
+
+```crystal
+encrypt = CopilotSDK::ToolDefinition.new("encrypt_string", "Encrypts a string",
+  JSON.parse(%({"type":"object","properties":{"input":{"type":"string"}},"required":["input"]})),
+  handler: ->(args : JSON::Any, invocation : CopilotSDK::ToolInvocation) {
+    invocation.report_progress("encrypting")
+    JSON::Any.new(args["input"].as_s.upcase)
+  })
+
+session.on(CopilotSDK::SessionEventTypes::TOOL_EXECUTION_PROGRESS) do |event|
+  if progress = CopilotSDK::ToolExecutionProgressData.from_event(event)
+    puts "#{progress.tool_call_id}: #{progress.progress_message}"
+  end
+end
+```
+
+### MCP tool deferral
+
+`McpServerConfig#defer_tools` (`CopilotSDK::ToolDeferMode`, sent as `deferTools` only when set)
+applies to local (stdio) and remote (http) servers: `Never` keeps the server's tools in the
+model's initial tool list even when tool search is enabled, `Auto` lets the runtime defer them
+behind tool search, and nil uses the runtime default.
+
+```crystal
+session = client.create_session(CopilotSDK::SessionConfig.new(mcp_servers: {
+  "tickets" => CopilotSDK::McpServerConfig.new(CopilotSDK::McpServerType::Http,
+    url: "https://mcp.example.com/tickets", defer_tools: CopilotSDK::ToolDeferMode::Never),
+  "files" => CopilotSDK::McpServerConfig.new(CopilotSDK::McpServerType::Stdio,
+    command: "mcp-files", defer_tools: CopilotSDK::ToolDeferMode::Auto),
+}))
+```
+
+### Extension sources and host extension paths
+
+`extension_sources` (`ExtensionSources.new(user:, project:, plugins:)`) selects extension
+discovery sources and is sent as the root-level `extensionSources` with only the keys you set;
+for example `plugins: false` excludes plugin extension processes. `extension_paths` supplies
+standalone `extension.mjs`, `extension.cjs` or `extension.js` modules trusted by the host and is
+sent as `extensionPaths` whenever you set it, including an empty array (on resume an empty array
+removes the previously supplied paths). Both exist on `SessionConfig` and
+`ResumeSessionConfig`. Neither enables extensions nor grants trust, relative paths resolve
+against the session working directory, warm resumes cannot change the source overrides, and
+both require a supporting runtime.
+
+```crystal
+session = client.create_session(CopilotSDK::SessionConfig.new(
+  extension_sources: CopilotSDK::ExtensionSources.new(plugins: false),
+  extension_paths: ["./extensions/audit/extension.mjs"],
+))
+```
+
+### Host policy pre-check (experimental)
+
+`host_policy_pre_check` (`HostPolicyPreCheckOptions.new(policy_revision, on_request)`, on
+`SessionConfig` and `ResumeSessionConfig`) lets the host decide permission requests by policy
+before the normal permission flow. It is never sent in the session payload: after
+`session.create` / `session.resume` the client calls `session.permissions.getCapabilities` and,
+only when the runtime reports `hostPolicyPreCheck: true`, enables the pre-check with
+`session.permissions.configure`; errors from these calls are raised like any other
+session-creation error. The runtime then sends `hostPolicy.preCheck` requests
+(`HostPolicyPreCheckRequest`: `request_id`, `permission_request`, `prompt_request`,
+`agent_mode`, `policy_revision`). The callback must decide without prompting or side effects:
+`HostPolicyPreCheckResult.approve(revision)` lets the request proceed and
+`HostPolicyPreCheckResult.defer(revision)` hands it to the normal Assisted Permissions flow. A
+request for a session without a pre-check is answered with the JSON-RPC error -32600
+`Host policy pre-check owner is unavailable`. Re-supply the option on resume; unsupported and
+remote runtimes ignore it. `session.get_permission_capabilities` and
+`session.configure_permissions(params)` (`PermissionsConfigureParams` or a raw hash) are also
+available directly.
+
+```crystal
+pre_check = CopilotSDK::HostPolicyPreCheckOptions.new(1, ->(request : CopilotSDK::HostPolicyPreCheckRequest) {
+  # allowed_by_policy? is your own check of request.permission_request (any JSON).
+  if allowed_by_policy?(request.permission_request)
+    CopilotSDK::HostPolicyPreCheckResult.approve(request.policy_revision)
+  else
+    CopilotSDK::HostPolicyPreCheckResult.defer(request.policy_revision)
+  end
+})
+session = client.create_session(CopilotSDK::SessionConfig.new(host_policy_pre_check: pre_check))
+```
+
+### Runtime command catalog (experimental)
+
+`client.list_commands(include_unavailable: true)` returns the runtime's slash command catalog
+(`commands.list`) as a `CommandList` of `SlashCommandInfo` (`name`, `description`, `kind`,
+`allow_during_agent_execution`, `display_name`, `aliases`, `input`, and more).
+`include_unavailable` also lists commands that are unavailable before session creation and
+`forge_agent_enabled` shows Forge chronicle choices; each key is sent only when set. This is the
+server-scoped catalog, not the session-scoped `session.commands.list`.
+
+### Context board consolidation prompt (experimental)
+
+`client.get_context_board_consolidation_prompt` returns the runtime-owned instructions for an
+agent that consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+
+### Event `occurredAt`
+
+`SessionEvent#occurred_at` holds the envelope's `occurredAt` (ISO 8601) when present. For
+copies of events recorded later, such as a sub-agent's event forwarded to its parent,
+`timestamp` is when the copy was recorded and `occurred_at` is when the event originally
+happened.
+
+### Conformance client
+
+[`conformance/`](conformance/README.md) holds a client that runs the shared protocol
+conformance scenarios against the real Copilot CLI.
+
 ## What's New in v3.1.0
 
 Parity with the Microsoft Copilot SDK 2.0.3-preview.0. The new client methods below call
@@ -309,12 +435,10 @@ New in this release:
   is not available in this SDK.
 - In-process native runtime hosting is not available: the client spawns the CLI over stdio or
   connects to `cli_url`. The `in_process` option is accepted but has no effect.
-- Tool calls, permission prompts and elicitation are not yet wired to the protocol 4 server
-  requests (`tool.call`, `permission.request`): tools registered on the session are sent with
-  each message rather than at session creation, and `elicitation_handler`,
-  `mcp_auth_handler`, `commands`, `instructions` (a plain string, which collides with the
-  protocol 4 `instructions` group), `agent_mode`, `response_format` and `request_headers` on
-  `SessionConfig` are passed through unchanged as top-level keys.
+- `instructions` (a plain string, which collides with the protocol 4 `instructions` group),
+  `agent_mode`, `response_format`, `request_headers`, and the legacy `elicitation_handler` and
+  `mcp_auth_handler` flags on `SessionConfig` are passed through unchanged as top-level keys.
+  Use `on_elicitation_request` and `CopilotClientOptions#on_mcp_auth_request` for the handlers.
 - `github_token` on `CopilotClientOptions` is not yet passed to the spawned CLI; use the
   session-level `github_token` or `github_token_provider`.
 
@@ -329,18 +453,37 @@ client.start
 
 ## Tools
 
-Register tools that the Copilot assistant can call:
+Declare tools when you create (or resume) the session. Protocol 4 delivers each call as an
+`external_tool.requested` session event: the session runs the tool's `handler` in its own fiber
+and answers with `session.tools.handlePendingToolCall` (`result`, or `error` with the message
+when the handler raises). A definition with a `handler` is sent with `hasHandler: true`. The
+handler returns a string, a tool result object (for example
+`JSON.parse(CopilotSDK::ToolResultObject.new("Sunny", "success").to_json)`), or any other JSON
+value, which is sent as a string. Calls for tools this session has no handler for (another
+client may own them), calls declared with `hasHandler: false`, and duplicates of a call in
+flight are left alone; a call that `external_tool.completed` reports as finished before its
+handler returns is not answered.
 
 ```crystal
-session.define_tool("get_weather") do |t|
-  t.description = "Get the current weather for a city"
-  t.parameter("city", "string", "City name", required: true)
-  t.handler do |args, invocation|
-    city = args["city"].as_s
-    JSON::Any.new("Sunny, 72F in #{city}")
-  end
-end
+weather = CopilotSDK::ToolDefinition.new("get_weather", "Get the current weather for a city",
+  JSON.parse(%({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})),
+  handler: ->(args : JSON::Any, invocation : CopilotSDK::ToolInvocation) {
+    JSON::Any.new("Sunny, 72F in #{args["city"].as_s}")
+  })
+
+session = client.create_session(CopilotSDK::SessionConfig.new(
+  tools: [weather],
+  # Custom tools need a permission answer, see Permissions.
+  on_permission_request: ->(request : CopilotSDK::PermissionRequest, _session_id : String) {
+    CopilotSDK::PermissionRequestResult.approve_once
+  },
+))
 ```
+
+The builder DSL attaches the handler to the definition, so `defn, _ = CopilotSDK.define_tool(...)`
+can go straight into `SessionConfig#tools`. `session.add_tool(definition) { ... }` attaches a
+handler to a tool declared without one; the runtime only calls tools declared at session
+creation or resume.
 
 ## Streaming Events
 
@@ -360,18 +503,70 @@ end
 
 ## Permissions
 
-Handle permission requests from the CLI:
+Set `on_permission_request` when you create (or resume) the session. It sends
+`permissions.request: true`, and protocol 4 delivers each prompt as a `permission.requested`
+session event: the session calls the handler and answers with
+`session.permissions.handlePendingPermissionRequest`. Without a permission handler the runtime
+cannot ask the app and denies custom tools. Requests already resolved by a hook are not
+answered, and a raising handler answers `user-not-available`.
+
+Answer with a protocol 4 decision: `PermissionRequestResult.approve_once`,
+`.approve_for_session(approval = nil)`, `.reject(feedback = nil)` (feedback is sent to the
+model), `.user_not_available`, or `.no_result` (send nothing), or set `kind` to a
+`PermissionDecisionKind` value (`approve-for-location` also takes `approval` and
+`location_key`). The legacy form still works and is mapped on the wire: `allowed: true` is sent
+as `approve-once`, and `allowed: false` or a legacy denied kind (for example
+`denied-interactively-by-user`) as `reject`; `reason` stays local. `PermissionRequest` carries
+`kind` (for example `custom-tool`, `read`, `write`, `shell`, `url`, `mcp`), `request_id`,
+`tool_call_id`, `details` (the full `permissionRequest`), `prompt_request`, and `resource` (the
+command, file, path, URL or tool name; `action` repeats the kind).
 
 ```crystal
-# Approve all
-session.on_permission do |request, session_id|
-  CopilotSDK::PermissionRequestResult.new(allowed: true)
-end
+session = client.create_session(CopilotSDK::SessionConfig.new(
+  on_permission_request: ->(request : CopilotSDK::PermissionRequest, _session_id : String) {
+    if request.kind == "custom-tool" || request.kind == "read"
+      CopilotSDK::PermissionRequestResult.approve_once
+    else
+      CopilotSDK::PermissionRequestResult.reject("Only reads are allowed")
+    end
+  },
+))
 
-# Or use the built-in helpers
+# The built-in helpers keep working too.
 session.on_permission do |request, session_id|
   CopilotSDK.approve_all_permissions(request, session_id)
 end
+```
+
+`session.on_permission` replaces the handler later; the runtime only asks when the session was
+created or resumed with `on_permission_request`.
+
+## Elicitation, Slash Commands, and MCP OAuth
+
+- **Elicitation.** `on_elicitation_request` (`ElicitationHandler`) sends
+  `interaction.requestElicitation`. Each `elicitation.requested` event calls it with an
+  `ElicitationRequest` (`message`, `mode`, `requested_schema`, `request_id`,
+  `elicitation_source`, `url`, `meta`), and the session answers with
+  `session.ui.handlePendingElicitation` (`ElicitationResult`: `action` `"accept"`, `"decline"`
+  or `"cancel"`, optional `content` and `meta`). A raising handler answers `cancel`.
+- **Slash commands.** `commands` (`CommandDefinition` with an optional `handler`) is sent as
+  `interaction.commands`. Each `command.execute` event runs the command's handler with a
+  `CommandContext` (`command`, `command_name`, `args`) and is answered with
+  `session.commands.handlePendingCommand`, with `error` when the handler raises or
+  `Unknown command: <name>` when no handler is registered for the command.
+- **MCP OAuth.** `CopilotClientOptions#on_mcp_auth_request` (`McpAuthHandler`) registers
+  interest in `mcp.oauth_required` for every session (`session.eventLog.registerInterest`) and
+  answers those events with `session.mcp.oauth.handlePendingRequest`: the returned access token,
+  or `cancelled` when it returns an empty string or raises.
+
+```crystal
+session = client.create_session(CopilotSDK::SessionConfig.new(
+  on_elicitation_request: ->(request : CopilotSDK::ElicitationRequest) {
+    CopilotSDK::ElicitationResult.new("accept", {"environment" => JSON::Any.new("staging")})
+  },
+  commands: [CopilotSDK::CommandDefinition.new("deploy", "Deploy the app",
+    handler: ->(context : CopilotSDK::CommandContext) { puts "deploying #{context.args}"; nil })],
+))
 ```
 
 ## Architecture
@@ -413,6 +608,8 @@ The SDK uses Crystal's built-in concurrency model:
 | `#extension_approvals_grant(session_id, request_id)` | Persist a pending plugin extension approval (`permissions.extensionApprovals.grant`) |
 | `#extension_approvals_list(session_id = nil)` | List plugin extension approvals (`permissions.extensionApprovals.list`) |
 | `#extension_approvals_revoke(extension_name, installation_key, session_id = nil)` | Revoke a plugin extension approval (`permissions.extensionApprovals.revoke`) |
+| `#list_commands(include_unavailable = nil, forge_agent_enabled = nil)` | Runtime slash command catalog (`commands.list`, experimental) |
+| `#get_context_board_consolidation_prompt` | Context board consolidation prompt (`contextBoard.getConsolidationPrompt`, experimental) |
 
 ### CopilotSession
 
@@ -424,9 +621,11 @@ The SDK uses Crystal's built-in concurrency model:
 | `#on(type, &block)` | Subscribe to a specific event type |
 | `#on_shell_output(&block)` | Subscribe to `tool.shell_output` events |
 | `#off(id)` | Unsubscribe a handler |
-| `#add_tool(defn, &handler)` | Register a tool |
-| `#define_tool(name, &block)` | Register a tool using the builder DSL |
-| `#on_permission(&block)` | Set the permission handler |
+| `#add_tool(defn, &handler)` | Attach a handler to a declared tool (prefer `ToolDefinition#handler`) |
+| `#define_tool(name, &block)` | Same, using the builder DSL |
+| `#on_permission(&block)` | Replace the permission handler (set `on_permission_request` at creation) |
+| `#get_permission_capabilities` | Permission capabilities (`session.permissions.getCapabilities`, experimental) |
+| `#configure_permissions(params)` | Update permission settings (`session.permissions.configure`, experimental) |
 | `#switch_auto_tier(tier)` | Change the Auto routing tier (`session.model.switchAutoTier`) |
 | `#recheck_policy_helper` | Re-run the Policy Helper (`session.managedSettings.recheckPolicyHelper`) |
 | `#set_permission_mode(mode)` | Set the permission mode (`session.permissions.setMode`) |
@@ -443,6 +642,7 @@ The SDK uses Crystal's built-in concurrency model:
 | `assistant.reasoning_delta` | Streaming reasoning delta |
 | `session.idle` | Turn completed (`send_and_wait` returns) |
 | `tool.shell_output` | Live shell output of a running tool |
+| `tool.execution_progress` | Progress reported by a running tool (`ToolExecutionProgressData`) |
 | `turn.end` | Turn completed (legacy) |
 | `session.compaction_start` | Session compaction began |
 | `session.compaction_complete` | Session compaction finished |

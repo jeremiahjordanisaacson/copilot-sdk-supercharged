@@ -55,6 +55,8 @@ module CopilotSDK
     @process_stdin : IO?
     @process_stdout : IO?
     @github_token_providers : Hash(String, GitHubTokenProvider)
+    # Host policy pre-check options by session ID (`hostPolicy.preCheck` routing).
+    @host_policy_pre_checks : Hash(String, HostPolicyPreCheckOptions)
 
     def initialize(@options = CopilotClientOptions.new)
       @state = ConnectionState::Disconnected
@@ -67,6 +69,7 @@ module CopilotSDK
       @process_stdin = nil
       @process_stdout = nil
       @github_token_providers = {} of String => GitHubTokenProvider
+      @host_policy_pre_checks = {} of String => HostPolicyPreCheckOptions
       @mode = CopilotClient.resolve_mode(@options.mode)
     end
 
@@ -137,6 +140,7 @@ module CopilotSDK
       @mutex.synchronize do
         @sessions.clear
         @github_token_providers.clear
+        @host_policy_pre_checks.clear
       end
 
       # Stop the RPC client
@@ -175,19 +179,39 @@ module CopilotSDK
 
       registration_id = config.github_token_provider ? UUID.random.to_s : nil
       flat = JSON.parse(config.to_json).as_h
+      add_handler_flags(flat, config.tools, config.on_permission_request,
+        config.on_elicitation_request)
+      # A client-chosen session ID routes a `hostPolicy.preCheck` request that
+      # arrives while the session is being created.
+      pre_check = config.host_policy_pre_check
+      requested_id = pre_check ? UUID.random.to_s : nil
+      flat["sessionId"] = JSON::Any.new(requested_id) if requested_id
       payload = prepare_session_payload(flat, false, config.hooks,
         config.on_shell_authentication_request, config.on_user_input_request,
         config.memory_config, registration_id)
-      result = send_session_request("session.create", payload, registration_id,
-        config.github_token_provider)
+      replaced_pre_check = register_host_policy_pre_check(requested_id, pre_check)
+      result = begin
+        send_session_request("session.create", payload, registration_id,
+          config.github_token_provider)
+      rescue ex
+        restore_host_policy_pre_check(requested_id, pre_check, replaced_pre_check)
+        raise ex
+      end
 
       session_id = result["sessionId"]?.try(&.as_s) || raise CopilotError.new("No sessionId in response")
       model = result["model"]?.try(&.as_s) || config.model
+      if requested_id && pre_check && session_id != requested_id
+        restore_host_policy_pre_check(requested_id, pre_check, replaced_pre_check)
+        register_host_policy_pre_check(session_id, pre_check)
+      end
 
       session = CopilotSession.new(session_id, rpc, model, @options.on_get_trace_context)
+      register_session_handlers(session, config.tools, config.on_permission_request,
+        config.on_elicitation_request, config.commands)
       attach_session(session, registration_id, config.hooks,
         config.on_shell_authentication_request, config.on_user_input_request,
-        config.memory_config)
+        config.memory_config, pre_check)
+      finish_session_open(session, pre_check)
       session
     end
 
@@ -209,19 +233,33 @@ module CopilotSDK
       if config.default_provider.nil? && config.clear_default_provider
         flat["defaultProvider"] = JSON::Any.new(nil)
       end
+      add_handler_flags(flat, config.tools, config.on_permission_request,
+        config.on_elicitation_request)
       payload = prepare_session_payload(flat, true, config.hooks,
         config.on_shell_authentication_request, config.on_user_input_request,
         config.memory_config, registration_id)
-      result = send_session_request("session.resume", payload, registration_id,
-        config.github_token_provider)
+      pre_check = config.host_policy_pre_check
+      replaced_pre_check = register_host_policy_pre_check(config.session_id, pre_check)
+      result = begin
+        send_session_request("session.resume", payload, registration_id,
+          config.github_token_provider)
+      rescue ex
+        restore_host_policy_pre_check(config.session_id, pre_check, replaced_pre_check)
+        raise ex
+      end
 
       session_id = result["sessionId"]?.try(&.as_s?) || config.session_id
       model = result["model"]?.try(&.as_s) || config.model
+      # The pre-check must be re-supplied on resume; without it the session has none.
+      @mutex.synchronize { @host_policy_pre_checks.delete(session_id) } unless pre_check
 
       session = CopilotSession.new(session_id, rpc, model, @options.on_get_trace_context)
+      register_session_handlers(session, config.tools, config.on_permission_request,
+        config.on_elicitation_request, config.commands)
       attach_session(session, registration_id, config.hooks,
         config.on_shell_authentication_request, config.on_user_input_request,
-        config.memory_config)
+        config.memory_config, pre_check)
+      finish_session_open(session, pre_check)
       session
     end
 
@@ -310,6 +348,31 @@ module CopilotSDK
         @options.request_timeout)
       return PermissionsExtensionApprovalsRevokeResult.new unless result.as_h?
       PermissionsExtensionApprovalsRevokeResult.from_json(result.to_json)
+    end
+
+    # Experimental: the runtime's slash command catalog (`commands.list`).
+    # `include_unavailable` also lists commands that are unavailable before
+    # session creation; `forge_agent_enabled` shows Forge chronicle choices
+    # (metadata only). Each key is sent only when set. This is the
+    # server-scoped catalog, not the session-scoped `session.commands.list`.
+    def list_commands(include_unavailable : Bool? = nil,
+                      forge_agent_enabled : Bool? = nil) : CommandList
+      ensure_connected!
+      params = {} of String => JSON::Any
+      params["includeUnavailable"] = JSON::Any.new(include_unavailable) unless include_unavailable.nil?
+      params["forgeAgentEnabled"] = JSON::Any.new(forge_agent_enabled) unless forge_agent_enabled.nil?
+      result = rpc.send_request("commands.list", JSON::Any.new(params), @options.request_timeout)
+      return CommandList.new unless result.as_h?
+      CommandList.from_json(result.to_json)
+    end
+
+    # Experimental: the runtime-owned instructions for an agent that
+    # consolidates a session context board (`contextBoard.getConsolidationPrompt`).
+    def get_context_board_consolidation_prompt : String
+      ensure_connected!
+      result = rpc.send_request("contextBoard.getConsolidationPrompt",
+        JSON::Any.new({} of String => JSON::Any), @options.request_timeout)
+      result.as_h?.try(&.["prompt"]?).try(&.as_s?) || ""
     end
 
     # Get the status of the connected server.
@@ -625,11 +688,12 @@ module CopilotSDK
     end
 
     # Registers the session and its handlers; detaching the session unregisters
-    # it (and its GitHub token provider) from this client.
+    # it (and its GitHub token provider and host policy pre-check) from this client.
     private def attach_session(session : CopilotSession, registration_id : String?,
                                hooks : SessionHooks?, shell_auth : ShellAuthenticationHandler?,
                                user_input : UserInputHandler?,
-                               memory : MemoryConfiguration?) : Nil
+                               memory : MemoryConfiguration?,
+                               pre_check : HostPolicyPreCheckOptions? = nil) : Nil
       session.register_hooks(hooks)
       session.register_shell_authentication_handler(shell_auth)
       session.register_user_input_handler(user_input)
@@ -641,10 +705,96 @@ module CopilotSDK
             @sessions.delete(session_id)
           end
           @github_token_providers.delete(registration_id) if registration_id
+          if pre_check && (registered = @host_policy_pre_checks[session_id]?) && registered.same?(pre_check)
+            @host_policy_pre_checks.delete(session_id)
+          end
         end
         nil
       }
       @mutex.synchronize { @sessions[session_id] = session }
+    end
+
+    # Registers the protocol 4 event-path handlers before the session becomes routable.
+    private def register_session_handlers(session : CopilotSession, tools : Array(ToolDefinition)?,
+                                          permission : PermissionHandler?,
+                                          elicitation : ElicitationHandler?,
+                                          commands : Array(CommandDefinition)?) : Nil
+      session.register_tools(tools)
+      session.register_permission_handler(permission)
+      session.register_elicitation_handler(elicitation)
+      session.register_commands(commands)
+      session.register_mcp_auth_handler(@options.on_mcp_auth_request)
+    end
+
+    # Adds the protocol 4 handler flags to the flat payload: `hasHandler: true`
+    # on each tool definition with a handler, `permissions.request` when a
+    # permission handler is set, and `interaction.requestElicitation` when an
+    # elicitation handler is set.
+    private def add_handler_flags(flat : Hash(String, JSON::Any), tools : Array(ToolDefinition)?,
+                                  permission : PermissionHandler?,
+                                  elicitation : ElicitationHandler?) : Nil
+      if tools && (wire_tools = flat["tools"]?.try(&.as_a?))
+        tools.each_with_index do |tool, index|
+          next unless tool.handler
+          if definition = wire_tools[index]?.try(&.as_h?)
+            definition["hasHandler"] = JSON::Any.new(true)
+          end
+        end
+      end
+      flat["requestPermission"] = JSON::Any.new(true) if permission
+      flat["requestElicitation"] = JSON::Any.new(true) if elicitation
+    end
+
+    # Routes `hostPolicy.preCheck` requests for `session_id` to `options`;
+    # returns the options it replaced.
+    private def register_host_policy_pre_check(session_id : String?,
+                                               options : HostPolicyPreCheckOptions?) : HostPolicyPreCheckOptions?
+      return nil unless session_id && options
+      @mutex.synchronize do
+        replaced = @host_policy_pre_checks[session_id]?
+        @host_policy_pre_checks[session_id] = options
+        replaced
+      end
+    end
+
+    # Undoes `register_host_policy_pre_check` after a failed create or resume.
+    private def restore_host_policy_pre_check(session_id : String?, options : HostPolicyPreCheckOptions?,
+                                              replaced : HostPolicyPreCheckOptions?) : Nil
+      return unless session_id && options
+      @mutex.synchronize do
+        current = @host_policy_pre_checks[session_id]?
+        next unless current && current.same?(options)
+        if replaced
+          @host_policy_pre_checks[session_id] = replaced
+        else
+          @host_policy_pre_checks.delete(session_id)
+        end
+      end
+    end
+
+    # Finishes opening a session: enables the host policy pre-check when the
+    # runtime supports it (`session.permissions.getCapabilities`, then
+    # `session.permissions.configure`) and registers interest in MCP OAuth
+    # requests when `on_mcp_auth_request` is set. A failure releases the
+    # session and is raised like any other session-creation error.
+    private def finish_session_open(session : CopilotSession,
+                                    pre_check : HostPolicyPreCheckOptions?) : Nil
+      if pre_check
+        capabilities = session.get_permission_capabilities
+        if capabilities.host_policy_pre_check == true
+          session.configure_permissions(PermissionsConfigureParams.new(
+            host_policy_pre_check: PermissionsConfigureHostPolicyPreCheck.new(true, pre_check.policy_revision)))
+        end
+      end
+      if @options.on_mcp_auth_request
+        rpc.send_request("session.eventLog.registerInterest", JSON::Any.new({
+          "sessionId" => JSON::Any.new(session.session_id),
+          "eventType" => JSON::Any.new("mcp.oauth_required"),
+        }), @options.request_timeout)
+      end
+    rescue ex
+      session.destroy
+      raise ex
     end
 
     # Answers `gitHubToken.getToken` with the provider registered for the
@@ -666,30 +816,10 @@ module CopilotSDK
     private def register_rpc_handlers : Nil
       r = rpc
 
-      # Handle tool call requests from the server
-      r.on_request("toolCall") do |params|
-        payload = ToolCallRequestPayload.from_json(params.to_json)
-        session = @mutex.synchronize { @sessions[payload.session_id]? }
-
-        if session
-          session.handle_tool_call(payload)
-        else
-          JSON.parse(%Q({"error": "Unknown session: #{payload.session_id}"}))
-        end
-      end
-
-      # Handle permission requests from the server
-      r.on_request("permissionRequest") do |params|
-        request = PermissionRequest.from_json(params.to_json)
-        session = @mutex.synchronize { @sessions[request.session_id]? }
-
-        if session
-          result = session.handle_permission_request(request)
-          JSON.parse(result.to_json)
-        else
-          JSON.parse(%Q({"allowed": false, "reason": "Unknown session"}))
-        end
-      end
+      # Protocol 4 sends custom tool calls, permission prompts, elicitations and
+      # slash commands as broadcast `session.event` notifications
+      # (`external_tool.requested`, `permission.requested`, ...), which
+      # `CopilotSession#dispatch_event` answers with session RPCs.
 
       # Handle exit-plan-mode requests from the server
       r.on_request("exitPlanMode.request") do |params|
@@ -719,7 +849,8 @@ module CopilotSDK
             timestamp: event_json["timestamp"]?.try(&.as_s?),
             parent_id: event_json["parentId"]?.try(&.as_s?),
             agent_id: event_json["agentId"]?.try(&.as_s?),
-            ephemeral: event_json["ephemeral"]?.try(&.as_bool?)
+            ephemeral: event_json["ephemeral"]?.try(&.as_bool?),
+            occurred_at: event_json["occurredAt"]?.try(&.as_s?)
           )
           if session = @mutex.synchronize { @sessions[session_id]? }
             session.dispatch_event(event)
@@ -799,6 +930,16 @@ module CopilotSDK
         raise CopilotError.new("Memory store owner is unavailable") unless session
         session.handle_memory_store(memory)
         JSON::Any.new(nil)
+      end
+
+      # Experimental host policy pre-check, routed by session ID
+      r.on_request("hostPolicy.preCheck") do |params|
+        session_id = params["sessionId"]?.try(&.as_s?) || ""
+        options = @mutex.synchronize { @host_policy_pre_checks[session_id]? }
+        unless options
+          raise JsonRpcHandlerError.new("Host policy pre-check owner is unavailable", -32600)
+        end
+        options.on_request.call(HostPolicyPreCheckRequest.from_params(params)).to_json_any
       end
 
       register_network_handlers(r)

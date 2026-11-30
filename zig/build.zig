@@ -54,4 +54,19 @@ pub fn build(b: *std.Build) void {
     const run_example = b.addRunArtifact(example);
     const example_step = b.step("run-example", "Run the basic example");
     example_step.dependOn(&run_example.step);
+
+    // -----------------------------------------------------------------------
+    // Protocol conformance client (test/conformance): `zig build conformance`
+    // -----------------------------------------------------------------------
+
+    const conformance = b.addExecutable(.{
+        .name = "conformance_client",
+        .root_source_file = b.path("conformance/client.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    conformance.root_module.addImport("copilot-sdk", lib_mod);
+    const install_conformance = b.addInstallArtifact(conformance, .{});
+    const conformance_step = b.step("conformance", "Build the protocol conformance client");
+    conformance_step.dependOn(&install_conformance.step);
 }

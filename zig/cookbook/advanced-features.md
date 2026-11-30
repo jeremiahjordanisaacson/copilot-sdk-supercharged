@@ -22,34 +22,34 @@ _ = session.on(struct {
 
 ## Permission Handling
 
-Register a handler to approve or deny agent permission requests:
+Set `on_permission_request` when you create the session (it sends `permissions.request: true`);
+each `permission.requested` event is answered with the handler's protocol 4 decision. Legacy
+kinds still work: `.approved` is sent as `approve-once` and denied kinds as `reject`.
 
 ```zig
-session.registerPermissionHandler(struct {
-    fn handler(req: copilot.PermissionRequest, session_id: []const u8) anyerror!copilot.PermissionResult {
-        _ = session_id;
-        return switch (req.kind) {
-            .read => .{ .kind = .approved },
-            else => .{ .kind = .denied_interactively_by_user },
-        };
-    }
-}.handler);
+fn onPermission(req: copilot.PermissionRequest, _: []const u8) anyerror!copilot.PermissionResult {
+    if (req.kind == .read or std.mem.eql(u8, req.kind_name, "custom-tool")) return .{ .decision = .approve_once };
+    return .{ .decision = .reject };
+}
+
+var session = try client.createSession(.{ .on_permission_request = onPermission });
 ```
 
 ## User Input Handling
 
-Enable the `ask_user` tool by registering a user input handler:
+Enable the `ask_user` tool by setting `on_user_input` when you create the session (it sends
+`interaction.requestUserInput`; `registerUserInputHandler` replaces the handler later):
 
 ```zig
-session.registerUserInputHandler(struct {
-    fn handler(req: copilot.UserInputRequest, _: []const u8) anyerror!copilot.UserInputResponse {
-        std.debug.print("Agent asks: {s}\n", .{req.question});
-        return .{
-            .answer = "Yes, proceed.",
-            .was_freeform = true,
-        };
-    }
-}.handler);
+fn askUser(req: copilot.UserInputRequest, _: []const u8) anyerror!copilot.UserInputResponse {
+    std.debug.print("Agent asks: {s}\n", .{req.question});
+    return .{
+        .answer = "Yes, proceed.",
+        .was_freeform = true,
+    };
+}
+
+var session = try client.createSession(.{ .on_user_input = askUser });
 ```
 
 ## Image Generation

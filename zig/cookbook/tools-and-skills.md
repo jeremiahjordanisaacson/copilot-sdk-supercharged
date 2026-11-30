@@ -25,12 +25,28 @@ fn getWeatherHandler(invocation: copilot.ToolInvocation) anyerror!copilot.ToolRe
 }
 ```
 
-## Registering Tools on a Session
+## Declaring Tools on a Session
+
+Declare tools when you create (or resume) the session; the runtime only calls tools it was told
+about there. A definition with a `handler` is sent with `hasHandler: true`, and the session
+answers each `external_tool.requested` event with the handler's result. Custom tools also need a
+permission answer, so set `on_permission_request`:
 
 ```zig
-var session = try client.createSession(.{});
-try session.registerTool(weather_tool, getWeatherHandler);
+var tool = weather_tool;
+tool.handler = getWeatherHandler;
+
+fn approveTools(_: copilot.PermissionRequest, _: []const u8) anyerror!copilot.PermissionResult {
+    return .{ .decision = .approve_once };
+}
+
+var session = try client.createSession(.{
+    .tools = &.{tool},
+    .on_permission_request = approveTools,
+});
 ```
+
+`session.registerTool(definition, handler)` attaches a handler to a tool declared without one.
 
 ## Using the ToolRegistry
 

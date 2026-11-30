@@ -47,6 +47,10 @@ pub const CopilotClient = struct {
     github_token_providers: std.StringHashMap(types.GitHubTokenProvider),
     /// Sessions superseded by a resume of the same session ID; freed when the client stops.
     replaced_sessions: std.ArrayList(*CopilotSession),
+    /// Host policy pre-checks by session ID (owned keys); routes `hostPolicy.preCheck`.
+    host_policy_pre_checks: std.StringHashMap(HostPolicyEntry),
+    /// `COPILOT_CLI_PATH`, read when `cli_path` is not set (owned).
+    env_cli_path: ?[]u8 = null,
 
     // Pipes to the CLI process. The transport points at these, so the client
     // must not be moved after `start`.
@@ -57,6 +61,12 @@ pub const CopilotClient = struct {
     stdout_buf: ?[]u8 = null,
     stderr_buf: ?[]u8 = null,
 
+    const HostPolicyEntry = struct {
+        options: types.HostPolicyPreCheckOptions,
+        /// The session that registered it; null while the session is being opened.
+        owner: ?*CopilotSession = null,
+    };
+
     /// Create a new client with the given options.
     pub fn init(allocator: Allocator, options: ClientOptions) CopilotClient {
         return .{
@@ -66,6 +76,7 @@ pub const CopilotClient = struct {
             .lifecycle_callbacks = std.ArrayList(LifecycleCallback).init(allocator),
             .github_token_providers = std.StringHashMap(types.GitHubTokenProvider).init(allocator),
             .replaced_sessions = std.ArrayList(*CopilotSession).init(allocator),
+            .host_policy_pre_checks = std.StringHashMap(HostPolicyEntry).init(allocator),
         };
     }
 
@@ -77,6 +88,10 @@ pub const CopilotClient = struct {
         var it = self.github_token_providers.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.github_token_providers.deinit();
+        var pre_checks = self.host_policy_pre_checks.keyIterator();
+        while (pre_checks.next()) |key| self.allocator.free(key.*);
+        self.host_policy_pre_checks.deinit();
+        if (self.env_cli_path) |path| self.allocator.free(path);
     }
 
     // -------------------------------------------------------------------
@@ -178,8 +193,18 @@ pub const CopilotClient = struct {
 
     /// Shared session.create / session.resume flow: builds the flat options, adds the
     /// GitHub token provider registration, converts them to the grouped SDK protocol 4
-    /// payload (`session_params.groupSessionParams`), and sends the request.
+    /// payload (`session_params.groupSessionParams`), sends the request, and then enables
+    /// the host policy pre-check when one is configured and the runtime supports it.
     fn openSession(self: *CopilotClient, resume_session_id: ?[]const u8, config: SessionConfig) SdkError!*CopilotSession {
+        const sess = try self.requestSession(resume_session_id, config);
+        self.finishSessionOpen(sess, config) catch |err| {
+            self.discardSession(sess);
+            return err;
+        };
+        return sess;
+    }
+
+    fn requestSession(self: *CopilotClient, resume_session_id: ?[]const u8, config: SessionConfig) SdkError!*CopilotSession {
         if (self.state != .connected) return SdkError.NotConnected;
         if (self.sessionConfigError(config)) |message| {
             log.err("{s}", .{message});
@@ -194,6 +219,21 @@ pub const CopilotClient = struct {
         var flat = std.json.ObjectMap.init(a);
         if (resume_session_id) |sid| try putValue(&flat, "sessionId", .{ .string = sid });
         try self.buildSessionParams(a, &flat, config);
+
+        // A client-chosen session ID routes a `hostPolicy.preCheck` request that arrives
+        // while the session is being created.
+        var pre_check_id: ?[]const u8 = null;
+        var replaced_pre_check: ?HostPolicyEntry = null;
+        if (config.host_policy_pre_check) |options| {
+            const id = resume_session_id orelse blk: {
+                const generated = newRegistrationId(a) catch return SdkError.AllocationFailed;
+                try putValue(&flat, "sessionId", .{ .string = generated });
+                break :blk generated;
+            };
+            replaced_pre_check = try self.registerHostPolicyPreCheck(id, options);
+            pre_check_id = id;
+        }
+        errdefer if (pre_check_id) |id| self.restoreHostPolicyPreCheck(id, replaced_pre_check);
 
         // Registered before sending: the runtime may request a token while the
         // session is being created.
@@ -215,7 +255,43 @@ pub const CopilotClient = struct {
 
         const method = if (is_resume) "session.resume" else "session.create";
         const result = try self.transport.?.sendRequest(method, params);
-        return self.sessionFromResult(result, config, resume_session_id, registration_id);
+        const sess = try self.sessionFromResult(result, config, resume_session_id, registration_id);
+
+        // The session now owns the pre-check; a resume without the option drops it.
+        if (config.host_policy_pre_check) |options| {
+            if (!std.mem.eql(u8, pre_check_id.?, sess.session_id)) {
+                self.removeHostPolicyPreCheck(pre_check_id.?);
+                _ = self.registerHostPolicyPreCheck(sess.session_id, options) catch null;
+            }
+            if (self.host_policy_pre_checks.getPtr(sess.session_id)) |entry| entry.owner = sess;
+        } else if (is_resume) {
+            self.removeHostPolicyPreCheck(sess.session_id);
+        }
+        return sess;
+    }
+
+    /// Enables the host policy pre-check when it is configured and the runtime supports it:
+    /// `session.permissions.getCapabilities`, then `session.permissions.configure` only
+    /// when the capability is `true`. Errors are session-creation errors.
+    fn finishSessionOpen(self: *CopilotClient, sess: *CopilotSession, config: SessionConfig) SdkError!void {
+        _ = self;
+        const options = config.host_policy_pre_check orelse return;
+        const capabilities = try sess.getPermissionCapabilities();
+        if (!(capabilities.host_policy_pre_check orelse false)) return;
+        _ = try sess.configurePermissions(.{ .host_policy_pre_check = .{
+            .enabled = true,
+            .policy_revision = options.policy_revision,
+        } });
+    }
+
+    /// Releases a session whose opening failed after the runtime created it.
+    fn discardSession(self: *CopilotClient, sess: *CopilotSession) void {
+        sess.detach() catch {};
+        if (self.sessions.get(sess.session_id)) |current| {
+            if (current == sess) _ = self.sessions.remove(sess.session_id);
+        }
+        sess.deinit();
+        self.allocator.destroy(sess);
     }
 
     /// Describes why `config` cannot be used with this client, or null when it is valid.
@@ -410,6 +486,35 @@ pub const CopilotClient = struct {
         return null;
     }
 
+    /// Experimental: the runtime's slash command catalog (`commands.list`), a CommandList
+    /// `{commands: [{name, description, kind, allowDuringAgentExecution, ...}]}`. Each option
+    /// is sent only when set (`.{}` sends `{}`). This is the server-scoped catalog, not the
+    /// session-scoped `session.commands.list`. The result is valid until the next request.
+    pub fn listCommands(self: *CopilotClient, options: types.CommandListOptions) SdkError!JsonValue {
+        if (self.state != .connected) return SdkError.NotConnected;
+        var params = std.json.ObjectMap.init(self.allocator);
+        defer params.deinit();
+        if (options.include_unavailable) |v| try putValue(&params, "includeUnavailable", .{ .bool = v });
+        if (options.forge_agent_enabled) |v| try putValue(&params, "forgeAgentEnabled", .{ .bool = v });
+        return try self.transport.?.sendRequest("commands.list", .{ .object = params });
+    }
+
+    /// Experimental: the runtime-owned instructions for an agent that consolidates a
+    /// session context board (`contextBoard.getConsolidationPrompt`). Valid until the next
+    /// request.
+    pub fn getContextBoardConsolidationPrompt(self: *CopilotClient) SdkError![]const u8 {
+        if (self.state != .connected) return SdkError.NotConnected;
+        var params = std.json.ObjectMap.init(self.allocator);
+        defer params.deinit();
+        const result = try self.transport.?.sendRequest("contextBoard.getConsolidationPrompt", .{ .object = params });
+        if (result == .object) {
+            if (result.object.get("prompt")) |prompt| {
+                if (prompt == .string) return prompt.string;
+            }
+        }
+        return SdkError.InvalidResponse;
+    }
+
     /// Policy Helper failure carried in the error data (`error.data.policyHelperFailure`) of
     /// the most recent failed request, for example a session.create or session.resume that
     /// managed policy blocked. The result is allocated from `arena`.
@@ -442,7 +547,7 @@ pub const CopilotClient = struct {
     }
 
     fn spawnCliProcess(self: *CopilotClient) SdkError!void {
-        const cli_path = self.options.cli_path orelse "copilot";
+        const cli_path = self.options.cli_path orelse self.envCliPath() orelse "copilot";
 
         var argv = std.ArrayList([]const u8).init(self.allocator);
         defer argv.deinit();
@@ -483,6 +588,15 @@ pub const CopilotClient = struct {
         self.stdin_writer = self.process.?.stdin.?.writer();
         self.stdout_reader = self.process.?.stdout.?.reader();
         self.transport = jsonrpc.JsonRpcTransport.init(self.allocator, self.stdin_writer.any(), self.stdout_reader.any());
+    }
+
+    /// The `COPILOT_CLI_PATH` environment variable, read once; null when unset or empty.
+    fn envCliPath(self: *CopilotClient) ?[]const u8 {
+        if (self.env_cli_path == null) {
+            self.env_cli_path = std.process.getEnvVarOwned(self.allocator, "COPILOT_CLI_PATH") catch null;
+        }
+        const path = self.env_cli_path orelse return null;
+        return if (path.len > 0) path else null;
     }
 
     /// Declares the integrating application (`clientInfo`) with `connect` before the
@@ -572,8 +686,12 @@ pub const CopilotClient = struct {
         if (config.provider) |p| try putValue(params, "provider", try legacyProviderJson(a, p));
         if (config.enable_config_discovery) |v| try putValue(params, "enableConfigDiscovery", .{ .bool = v });
         if (try modelCapabilitiesJson(a, config)) |caps| try putValue(params, "modelCapabilities", caps);
-        if (config.mcp_servers_json) |text| try putValue(params, "mcpServers", try parseJsonOption(a, text));
-        if (config.commands_json) |text| try putValue(params, "commands", try parseJsonOption(a, text));
+        if (try mcpServersJson(a, config)) |servers| try putValue(params, "mcpServers", servers);
+        if (config.commands) |defs| {
+            try putValue(params, "commands", try commandsJson(a, defs));
+        } else if (config.commands_json) |text| {
+            try putValue(params, "commands", try parseJsonOption(a, text));
+        }
         if (config.github_token) |token| try putValue(params, "gitHubToken", .{ .string = token });
         if (config.instruction_directories) |v| try putValue(params, "instructionDirectories", try stringArray(a, v));
 
@@ -657,6 +775,20 @@ pub const CopilotClient = struct {
         // --- v3.1.0 session options ---
         if (config.on_user_input != null) try putValue(params, "requestUserInput", .{ .bool = true });
 
+        // --- v3.2.0 session options ---
+        if (config.on_permission_request != null) try putValue(params, "requestPermission", .{ .bool = true });
+        if (config.on_elicitation_request != null) try putValue(params, "requestElicitation", .{ .bool = true });
+        if (config.on_exit_plan_mode != null) try putValue(params, "requestExitPlanMode", .{ .bool = true });
+        if (config.extension_sources) |sources| {
+            var obj = std.json.ObjectMap.init(a);
+            if (sources.user) |v| try putValue(&obj, "user", .{ .bool = v });
+            if (sources.project) |v| try putValue(&obj, "project", .{ .bool = v });
+            if (sources.plugins) |v| try putValue(&obj, "plugins", .{ .bool = v });
+            try putValue(params, "extensionSources", .{ .object = obj });
+        }
+        // Sent whenever supplied: an empty list removes previously supplied paths on resume.
+        if (config.extension_paths) |paths| try putValue(params, "extensionPaths", try stringArray(a, paths));
+
         // W3C trace context for distributed tracing
         if (self.options.on_get_trace_context) |provider| {
             const trace = provider();
@@ -697,19 +829,69 @@ pub const CopilotClient = struct {
 
         const sess = self.allocator.create(CopilotSession) catch return SdkError.AllocationFailed;
         sess.* = CopilotSession.init(self.allocator, owned_sid, owned_wpath, &self.transport.?, self.options.on_get_trace_context);
+        registerConfigHandlers(sess, config) catch {
+            sess.deinit();
+            self.allocator.destroy(sess);
+            return SdkError.AllocationFailed;
+        };
         sess.owns_strings = true;
         sess.hook_handler = config.on_hook;
         sess.shell_authentication_handler = config.on_shell_authentication;
         sess.memory_store_handler = config.on_memory_store;
         sess.user_input_handler = config.on_user_input;
-        if (registration_id) |id| {
-            sess.github_token_registration_id = id;
-            sess.close_hook = .{ .ctx = self, .func = releaseTokenProvider };
-        }
+        sess.permission_handler = config.on_permission_request;
+        sess.elicitation_handler = config.on_elicitation_request;
+        sess.exit_plan_mode_handler = config.on_exit_plan_mode;
+        if (registration_id) |id| sess.github_token_registration_id = id;
+        sess.close_hook = .{ .ctx = self, .func = releaseSession };
 
         if (self.sessions.fetchRemove(owned_sid)) |old| self.replaced_sessions.appendAssumeCapacity(old.value);
         self.sessions.putAssumeCapacity(owned_sid, sess);
         return sess;
+    }
+
+    /// Registers the tool handlers (`ToolDefinition.handler`) and slash command handlers of
+    /// the session configuration.
+    fn registerConfigHandlers(sess: *CopilotSession, config: SessionConfig) !void {
+        if (config.tools) |defs| {
+            for (defs) |def| {
+                if (def.handler) |handler| try sess.registerTool(def, handler);
+            }
+        }
+        if (config.commands) |defs| try sess.registerCommands(defs);
+    }
+
+    // -------------------------------------------------------------------
+    // Host policy pre-check routing
+    // -------------------------------------------------------------------
+
+    /// Routes `hostPolicy.preCheck` for `session_id` to `options`; returns the entry it replaced.
+    fn registerHostPolicyPreCheck(self: *CopilotClient, session_id: []const u8, options: types.HostPolicyPreCheckOptions) SdkError!?HostPolicyEntry {
+        const gop = self.host_policy_pre_checks.getOrPut(session_id) catch return SdkError.AllocationFailed;
+        if (gop.found_existing) {
+            const replaced = gop.value_ptr.*;
+            gop.value_ptr.* = .{ .options = options };
+            return replaced;
+        }
+        gop.key_ptr.* = self.allocator.dupe(u8, session_id) catch {
+            self.host_policy_pre_checks.removeByPtr(gop.key_ptr);
+            return SdkError.AllocationFailed;
+        };
+        gop.value_ptr.* = .{ .options = options };
+        return null;
+    }
+
+    /// Undoes `registerHostPolicyPreCheck` after a failed create or resume.
+    fn restoreHostPolicyPreCheck(self: *CopilotClient, session_id: []const u8, replaced: ?HostPolicyEntry) void {
+        if (replaced) |entry| {
+            if (self.host_policy_pre_checks.getPtr(session_id)) |value| value.* = entry;
+        } else {
+            self.removeHostPolicyPreCheck(session_id);
+        }
+    }
+
+    fn removeHostPolicyPreCheck(self: *CopilotClient, session_id: []const u8) void {
+        if (self.host_policy_pre_checks.fetchRemove(session_id)) |kv| self.allocator.free(kv.key);
     }
 
     // -------------------------------------------------------------------
@@ -730,12 +912,18 @@ pub const CopilotClient = struct {
         if (self.github_token_providers.fetchRemove(id)) |kv| self.allocator.free(kv.key);
     }
 
-    /// Session close hook: drops the session's GitHub token provider registration.
-    fn releaseTokenProvider(ctx: *anyopaque, sess: *CopilotSession) void {
+    /// Session close hook: drops the session's GitHub token provider registration and the
+    /// host policy pre-check it registered.
+    fn releaseSession(ctx: *anyopaque, sess: *CopilotSession) void {
         const self: *CopilotClient = @ptrCast(@alignCast(ctx));
         if (sess.github_token_registration_id) |id| {
             sess.github_token_registration_id = null;
             self.unregisterTokenProvider(id);
+        }
+        if (self.host_policy_pre_checks.get(sess.session_id)) |entry| {
+            if (entry.owner) |owner| {
+                if (owner == sess) self.removeHostPolicyPreCheck(sess.session_id);
+            }
         }
     }
 
@@ -765,6 +953,8 @@ pub const CopilotClient = struct {
         }
         if (std.mem.eql(u8, method, "memoryStore.store")) return self.answerMemoryStore(params);
         if (std.mem.eql(u8, method, "userInput.request")) return self.answerUserInput(arena, params);
+        if (std.mem.eql(u8, method, "exitPlanMode.request")) return self.answerExitPlanMode(arena, params);
+        if (std.mem.eql(u8, method, "hostPolicy.preCheck")) return self.answerHostPolicyPreCheck(arena, params);
         if (std.mem.eql(u8, method, "hooks.invoke")) return self.answerHook(arena, params);
         if (std.mem.eql(u8, method, "network.resolveProxy")) return self.answerResolveProxy(arena, params);
         if (std.mem.eql(u8, method, "network.authenticateNegotiate")) return self.answerAuthenticateNegotiate(arena, params);
@@ -876,6 +1066,62 @@ pub const CopilotClient = struct {
         return .{ .result = try response.toJson(arena) };
     }
 
+    /// `exitPlanMode.request` {sessionId, summary, planContent?, actions, recommendedAction}
+    /// -> {approved, selectedAction?, feedback?}. Approves when the session has no handler.
+    fn answerExitPlanMode(self: *CopilotClient, arena: Allocator, params: std.json.ObjectMap) anyerror!jsonrpc.ServerReply {
+        const session_id = stringField(params, "sessionId") orelse return replyError("Invalid exit plan mode request payload");
+        const sess = self.sessions.get(session_id) orelse return replyError("Session not found");
+
+        var request = types.ExitPlanModeRequest{
+            .session_id = session_id,
+            .summary = stringField(params, "summary") orelse "",
+            .plan_content = stringField(params, "planContent"),
+            .recommended_action = stringField(params, "recommendedAction") orelse "",
+        };
+        if (params.get("actions")) |actions| {
+            if (actions == .array) {
+                var list = std.ArrayList([]const u8).init(arena);
+                for (actions.array.items) |action| {
+                    if (action == .string) try list.append(action.string);
+                }
+                request.actions = list.items;
+            }
+        }
+
+        const response = try sess.handleExitPlanMode(request);
+        var reply = std.json.ObjectMap.init(arena);
+        try reply.put("approved", .{ .bool = response.approved });
+        if (response.selected_action) |v| try reply.put("selectedAction", .{ .string = v });
+        if (response.feedback) |v| try reply.put("feedback", .{ .string = v });
+        return .{ .result = .{ .object = reply } };
+    }
+
+    /// Experimental `hostPolicy.preCheck` {sessionId, requestId, permissionRequest,
+    /// promptRequest, agentMode?, policyRevision} -> {decision, policyRevision}. Routed by
+    /// session ID; without a registered pre-check the request fails with -32600.
+    fn answerHostPolicyPreCheck(self: *CopilotClient, arena: Allocator, params: std.json.ObjectMap) anyerror!jsonrpc.ServerReply {
+        const session_id = stringField(params, "sessionId") orelse "";
+        const entry = self.host_policy_pre_checks.get(session_id) orelse
+            return .{ .failure = .{ .code = INVALID_REQUEST, .message = "Host policy pre-check owner is unavailable" } };
+        const policy_revision: i64 = if (params.get("policyRevision")) |v| switch (v) {
+            .integer => |i| i,
+            .float => |f| @intFromFloat(f),
+            else => 0,
+        } else 0;
+        const result = try entry.options.on_request(.{
+            .session_id = session_id,
+            .request_id = stringField(params, "requestId") orelse "",
+            .permission_request = params.get("permissionRequest") orelse .null,
+            .prompt_request = params.get("promptRequest") orelse .null,
+            .agent_mode = stringField(params, "agentMode"),
+            .policy_revision = policy_revision,
+        });
+        var reply = std.json.ObjectMap.init(arena);
+        try reply.put("decision", .{ .string = @tagName(result.decision) });
+        try reply.put("policyRevision", .{ .integer = result.policy_revision });
+        return .{ .result = .{ .object = reply } };
+    }
+
     /// `hooks.invoke` {sessionId, hookType, input} -> {output?}, including the
     /// `subagentStart` and `subagentStop` hooks.
     fn answerHook(self: *CopilotClient, arena: Allocator, params: std.json.ObjectMap) anyerror!jsonrpc.ServerReply {
@@ -953,11 +1199,22 @@ pub const CopilotClient = struct {
         const event = sessionEventFromJson(arena.allocator(), session_id, event_value);
         sess.emitEvent(event);
 
-        // Tool calls arrive as broadcast events; answer those this session can run.
+        // Protocol 4 sends tool calls, permission prompts, elicitations and slash commands as
+        // broadcast events; the owning session answers them with session RPCs. Listeners may
+        // have removed the session, so look it up again.
+        const owner = self.sessions.get(session_id) orelse return;
+        const data = event_value.object.get("data") orelse .null;
+        const a = arena.allocator();
         if (std.mem.eql(u8, event.event_type, "external_tool.requested")) {
-            // Listeners may have removed the session; look it up again.
-            const owner = self.sessions.get(session_id) orelse return;
-            owner.handleExternalToolRequest(arena.allocator(), event_value.object.get("data") orelse .null);
+            owner.handleExternalToolRequest(a, data);
+        } else if (std.mem.eql(u8, event.event_type, "external_tool.completed")) {
+            owner.handleExternalToolCompleted(data);
+        } else if (std.mem.eql(u8, event.event_type, "permission.requested")) {
+            owner.handlePermissionRequested(a, data);
+        } else if (std.mem.eql(u8, event.event_type, "elicitation.requested")) {
+            owner.handleElicitationRequested(a, data);
+        } else if (std.mem.eql(u8, event.event_type, "command.execute")) {
+            owner.handleCommandExecute(a, data);
         }
     }
 };
@@ -968,6 +1225,9 @@ pub const CopilotClient = struct {
 
 /// JSON-RPC "internal error" code used when a client callback fails.
 const INTERNAL_ERROR: i64 = -32603;
+
+/// JSON-RPC "invalid request" code (`hostPolicy.preCheck` without an owner).
+const INVALID_REQUEST: i64 = -32600;
 
 fn replyError(message: []const u8) jsonrpc.ServerReply {
     return .{ .failure = .{ .code = INTERNAL_ERROR, .message = message } };
@@ -1001,7 +1261,8 @@ fn stringArray(a: Allocator, items: []const []const u8) SdkError!JsonValue {
     return .{ .array = arr };
 }
 
-/// Tool definitions sent as `tools.definitions`, including the `idempotent` flag.
+/// Tool definitions sent as `tools.definitions`, including the `idempotent` flag and
+/// `hasHandler: true` for definitions with a handler.
 fn toolDefinitionsJson(a: Allocator, defs: []const types.ToolDefinition) SdkError!JsonValue {
     var arr = std.json.Array.init(a);
     for (defs) |def| {
@@ -1010,9 +1271,60 @@ fn toolDefinitionsJson(a: Allocator, defs: []const types.ToolDefinition) SdkErro
         if (def.description) |d| try putValue(&obj, "description", .{ .string = d });
         if (def.parameters_json) |text| try putValue(&obj, "parameters", try parseJsonOption(a, text));
         if (def.idempotent) |v| try putValue(&obj, "idempotent", .{ .bool = v });
+        if (def.handler != null) try putValue(&obj, "hasHandler", .{ .bool = true });
         arr.append(.{ .object = obj }) catch return SdkError.AllocationFailed;
     }
     return .{ .array = arr };
+}
+
+/// Slash commands sent as `interaction.commands` (`{name, description}`).
+fn commandsJson(a: Allocator, defs: []const types.CommandDefinition) SdkError!JsonValue {
+    var arr = std.json.Array.init(a);
+    for (defs) |def| {
+        var obj = std.json.ObjectMap.init(a);
+        try putValue(&obj, "name", .{ .string = def.name });
+        try putValue(&obj, "description", .{ .string = def.description orelse "" });
+        arr.append(.{ .object = obj }) catch return SdkError.AllocationFailed;
+    }
+    return .{ .array = arr };
+}
+
+/// MCP servers (`mcp.servers`): `mcp_servers_json` plus the typed `mcp_servers`; null when
+/// neither is set.
+fn mcpServersJson(a: Allocator, config: SessionConfig) SdkError!?JsonValue {
+    var servers: JsonValue = if (config.mcp_servers_json) |text|
+        try parseJsonOption(a, text)
+    else if (config.mcp_servers != null)
+        .{ .object = std.json.ObjectMap.init(a) }
+    else
+        return null;
+    const typed = config.mcp_servers orelse return servers;
+    if (servers != .object) return SdkError.InvalidConfig;
+    for (typed) |server| {
+        var obj = std.json.ObjectMap.init(a);
+        switch (server.config) {
+            .local => |local| {
+                try putValue(&obj, "type", .{ .string = "local" });
+                try putValue(&obj, "command", .{ .string = local.command });
+                try putValue(&obj, "args", try stringArray(a, local.args));
+                if (local.env_json) |text| try putValue(&obj, "env", try parseJsonOption(a, text));
+                if (local.working_directory) |v| try putValue(&obj, "cwd", .{ .string = v });
+                if (local.tools) |v| try putValue(&obj, "tools", try stringArray(a, v));
+                if (local.timeout_ms) |v| try putValue(&obj, "timeout", .{ .integer = v });
+                if (local.defer_tools) |v| try putValue(&obj, "deferTools", .{ .string = @tagName(v) });
+            },
+            .remote => |remote| {
+                try putValue(&obj, "type", .{ .string = remote.transport });
+                try putValue(&obj, "url", .{ .string = remote.url });
+                if (remote.headers_json) |text| try putValue(&obj, "headers", try parseJsonOption(a, text));
+                if (remote.tools) |v| try putValue(&obj, "tools", try stringArray(a, v));
+                if (remote.timeout_ms) |v| try putValue(&obj, "timeout", .{ .integer = v });
+                if (remote.defer_tools) |v| try putValue(&obj, "deferTools", .{ .string = @tagName(v) });
+            },
+        }
+        try putValue(&servers.object, server.name, .{ .object = obj });
+    }
+    return servers;
 }
 
 /// The legacy single provider; `session_params` translates it to a named provider.
@@ -1140,6 +1452,7 @@ fn sessionEventFromJson(a: Allocator, session_id: []const u8, value: JsonValue) 
         .session_id = session_id,
         .event_type = stringField(obj, "type") orelse "unknown",
         .raw_json = std.json.stringifyAlloc(a, value, .{}) catch null,
+        .occurred_at = stringField(obj, "occurredAt"),
     };
     if (obj.get("ephemeral")) |v| {
         if (v == .bool) event.ephemeral = v.bool;
@@ -1150,6 +1463,9 @@ fn sessionEventFromJson(a: Allocator, session_id: []const u8, value: JsonValue) 
             event.delta_content = stringField(data.object, "deltaContent");
         }
         if (event.isShellOutput()) event.shell_output = types.ToolShellOutputData.fromJson(data);
+        if (std.mem.eql(u8, event.event_type, types.EVENT_TOOL_EXECUTION_PROGRESS)) {
+            event.tool_progress = types.ToolExecutionProgressData.fromJson(data);
+        }
     }
     return event;
 }
@@ -1509,4 +1825,432 @@ test "userInput.request passes image constraints through and sends attachments o
     , .{}));
     try std.testing.expectEqualStrings("typed answer", plain.result.object.get("answer").?.string);
     try std.testing.expect(plain.result.object.get("attachments") == null);
+}
+
+// ---------------------------------------------------------------------------
+// Protocol 4 event dispatch and v3.2 tests
+// ---------------------------------------------------------------------------
+
+/// A `session.event` notification for session s1, framed like the CLI sends it.
+fn sessionEventFrame(comptime event_type: []const u8, comptime data: []const u8) []const u8 {
+    return framed("{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"s1\",\"event\":{\"type\":\"" ++ event_type ++ "\",\"data\":" ++ data ++ "}}}");
+}
+
+/// A framed JSON-RPC result for request `id`.
+fn resultFrame(comptime id: []const u8, comptime result: []const u8) []const u8 {
+    return framed("{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"result\":" ++ result ++ "}");
+}
+
+/// The written messages calling `method`.
+fn callsTo(a: Allocator, messages: []const JsonValue, method: []const u8) ![]const JsonValue {
+    var found = std.ArrayList(JsonValue).init(a);
+    for (messages) |message| {
+        const value = message.object.get("method") orelse continue;
+        if (value == .string and std.mem.eql(u8, value.string, method)) try found.append(message.object.get("params").?);
+    }
+    return found.items;
+}
+
+/// Routes server requests and notifications to `client`, as `start` does.
+fn routeToClient(client: *CopilotClient) void {
+    const t = &client.transport.?;
+    t.handler_ctx = client;
+    t.server_request_fn = CopilotClient.handleServerRequest;
+    t.notification_fn = CopilotClient.handleNotification;
+}
+
+/// Processes every queued message, as the transport does while it waits for a response.
+fn drainMessages(client: *CopilotClient) void {
+    while (true) client.transport.?.processOneMessage() catch break;
+}
+
+const EventPathTest = struct {
+    fn encrypt(invocation: types.ToolInvocation) anyerror!types.ToolResult {
+        try std.testing.expectEqualStrings("encrypt_string", invocation.name);
+        try std.testing.expectEqualStrings("s1", invocation.session_id);
+        try std.testing.expect(std.mem.indexOf(u8, invocation.arguments_json, "\"input\":\"Hello\"") != null);
+        try std.testing.expect(invocation.request_id.len > 0);
+        // Best-effort: a runtime that lacks the method must not fail the call.
+        invocation.reportProgress("encrypting");
+        return .{ .text_result_for_llm = "HELLO" };
+    }
+    fn permission(req: types.PermissionRequest, session_id: []const u8) anyerror!types.PermissionResult {
+        try std.testing.expectEqualStrings("s1", session_id);
+        try std.testing.expectEqualStrings("custom-tool", req.kind_name);
+        try std.testing.expectEqualStrings("r4", req.request_id);
+        try std.testing.expectEqualStrings("tc4", req.tool_call_id.?);
+        try std.testing.expect(req.prompt_request_json != null);
+        return .{ .kind = .denied_interactively_by_user };
+    }
+    fn elicitation(req: types.ElicitationRequest, _: []const u8) anyerror!types.ElicitationResult {
+        try std.testing.expectEqualStrings("Your name?", req.message);
+        try std.testing.expectEqualStrings("r6", req.request_id);
+        return .{ .action = "accept", .content_json = "{\"name\":\"Mona\"}" };
+    }
+    fn deploy(ctx: types.CommandContext) anyerror!void {
+        if (std.mem.eql(u8, ctx.args, "broken")) return error.DeployFailed;
+    }
+};
+
+test "protocol 4 event path answers tools, permissions, elicitations and commands" {
+    const allocator = std.testing.allocator;
+    const responses = comptime resultFrame("1", "{\"sessionId\":\"s1\"}") ++
+        sessionEventFrame("external_tool.requested", "{\"requestId\":\"r1\",\"sessionId\":\"s1\",\"toolCallId\":\"tc1\",\"toolName\":\"encrypt_string\",\"arguments\":{\"input\":\"Hello\"}}") ++
+        framed("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Unhandled method session.tools.reportProgress\"}}") ++
+        resultFrame("3", "{\"success\":true}") ++
+        sessionEventFrame("external_tool.requested", "{\"requestId\":\"r2\",\"toolCallId\":\"tc2\",\"toolName\":\"another_clients_tool\",\"arguments\":{}}") ++
+        sessionEventFrame("external_tool.requested", "{\"requestId\":\"r3\",\"toolCallId\":\"tc3\",\"toolName\":\"encrypt_string\",\"arguments\":{\"input\":\"Hello\"},\"hasHandler\":false}") ++
+        sessionEventFrame("permission.requested", "{\"requestId\":\"r4\",\"permissionRequest\":{\"kind\":\"custom-tool\",\"toolCallId\":\"tc4\",\"toolName\":\"encrypt_string\",\"args\":{}},\"promptRequest\":{\"kind\":\"custom-tool\"}}") ++
+        resultFrame("4", "{\"success\":false}") ++
+        sessionEventFrame("permission.requested", "{\"requestId\":\"r5\",\"resolvedByHook\":true,\"permissionRequest\":{\"kind\":\"read\",\"path\":\"/x\"}}") ++
+        sessionEventFrame("elicitation.requested", "{\"requestId\":\"r6\",\"message\":\"Your name?\",\"mode\":\"form\",\"requestedSchema\":{\"type\":\"object\"}}") ++
+        resultFrame("5", "{\"success\":true}") ++
+        sessionEventFrame("command.execute", "{\"requestId\":\"r7\",\"command\":\"/deploy prod\",\"commandName\":\"deploy\",\"args\":\"prod\"}") ++
+        resultFrame("6", "{\"success\":true}") ++
+        sessionEventFrame("command.execute", "{\"requestId\":\"r8\",\"command\":\"/deploy broken\",\"commandName\":\"deploy\",\"args\":\"broken\"}") ++
+        resultFrame("7", "{\"success\":true}") ++
+        sessionEventFrame("command.execute", "{\"requestId\":\"r9\",\"command\":\"/missing\",\"commandName\":\"missing\",\"args\":\"\"}") ++
+        resultFrame("8", "{\"success\":true}");
+    var input = std.io.fixedBufferStream(responses);
+    const input_reader = input.reader();
+    var output = std.ArrayList(u8).init(allocator);
+    defer output.deinit();
+    const output_writer = output.writer();
+
+    var client = CopilotClient.init(allocator, .{});
+    defer client.deinit();
+    client.transport = jsonrpc.JsonRpcTransport.init(allocator, output_writer.any(), input_reader.any());
+    client.state = .connected;
+    routeToClient(&client);
+
+    _ = try client.createSession(.{
+        .tools = &.{
+            .{ .name = "encrypt_string", .description = "Encrypts a string", .parameters_json = "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}}}", .handler = EventPathTest.encrypt },
+            .{ .name = "declared_only" },
+        },
+        .on_permission_request = EventPathTest.permission,
+        .on_elicitation_request = EventPathTest.elicitation,
+        .commands = &.{.{ .name = "deploy", .description = "Deploy the app", .handler = EventPathTest.deploy }},
+    });
+    drainMessages(&client);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try writtenMessages(a, output.items);
+
+    const create = (try callsTo(a, messages, "session.create"))[0];
+    const definitions = jsonPath(create, &.{ "tools", "definitions" }).?.array.items;
+    try std.testing.expect(definitions[0].object.get("hasHandler").?.bool);
+    try std.testing.expect(definitions[1].object.get("hasHandler") == null);
+    try std.testing.expect(jsonPath(create, &.{ "permissions", "request" }).?.bool);
+    try std.testing.expect(jsonPath(create, &.{ "interaction", "requestElicitation" }).?.bool);
+    try std.testing.expectEqualStrings("deploy", jsonPath(create, &.{ "interaction", "commands" }).?.array.items[0].object.get("name").?.string);
+
+    const progress = try callsTo(a, messages, "session.tools.reportProgress");
+    try std.testing.expectEqual(@as(usize, 1), progress.len);
+    try std.testing.expectEqualStrings("s1", progress[0].object.get("sessionId").?.string);
+    try std.testing.expectEqualStrings("r1", progress[0].object.get("requestId").?.string);
+    try std.testing.expectEqualStrings("encrypting", progress[0].object.get("message").?.string);
+
+    // Only r1 is answered: r2 belongs to another client and r3 was declared without a handler.
+    const tool_answers = try callsTo(a, messages, "session.tools.handlePendingToolCall");
+    try std.testing.expectEqual(@as(usize, 1), tool_answers.len);
+    try std.testing.expectEqualStrings("s1", tool_answers[0].object.get("sessionId").?.string);
+    try std.testing.expectEqualStrings("r1", tool_answers[0].object.get("requestId").?.string);
+    try std.testing.expectEqualStrings("HELLO", jsonPath(tool_answers[0], &.{ "result", "textResultForLlm" }).?.string);
+    try std.testing.expectEqualStrings("success", jsonPath(tool_answers[0], &.{ "result", "resultType" }).?.string);
+
+    // The legacy denial is sent as "reject"; the hook-resolved r5 is not answered.
+    const permission_answers = try callsTo(a, messages, "session.permissions.handlePendingPermissionRequest");
+    try std.testing.expectEqual(@as(usize, 1), permission_answers.len);
+    try std.testing.expectEqualStrings("r4", permission_answers[0].object.get("requestId").?.string);
+    try std.testing.expectEqualStrings("reject", jsonPath(permission_answers[0], &.{ "result", "kind" }).?.string);
+
+    const elicitation_answers = try callsTo(a, messages, "session.ui.handlePendingElicitation");
+    try std.testing.expectEqual(@as(usize, 1), elicitation_answers.len);
+    try std.testing.expectEqualStrings("r6", elicitation_answers[0].object.get("requestId").?.string);
+    try std.testing.expectEqualStrings("accept", jsonPath(elicitation_answers[0], &.{ "result", "action" }).?.string);
+    try std.testing.expectEqualStrings("Mona", jsonPath(elicitation_answers[0], &.{ "result", "content", "name" }).?.string);
+
+    const command_answers = try callsTo(a, messages, "session.commands.handlePendingCommand");
+    try std.testing.expectEqual(@as(usize, 3), command_answers.len);
+    try std.testing.expectEqualStrings("r7", command_answers[0].object.get("requestId").?.string);
+    try std.testing.expect(command_answers[0].object.get("error") == null);
+    try std.testing.expectEqualStrings("DeployFailed", command_answers[1].object.get("error").?.string);
+    try std.testing.expectEqualStrings("Unknown command: missing", command_answers[2].object.get("error").?.string);
+}
+
+const ClaimTest = struct {
+    var kept: ?types.ToolInvocation = null;
+    fn encrypt(invocation: types.ToolInvocation) anyerror!types.ToolResult {
+        // The progress RPC lets the transport read the events queued behind it.
+        invocation.reportProgress("encrypting");
+        kept = invocation;
+        return .{ .text_result_for_llm = "HELLO" };
+    }
+    fn fail(_: types.ToolInvocation) anyerror!types.ToolResult {
+        return error.EncryptionFailed;
+    }
+    fn permission(_: types.PermissionRequest, _: []const u8) anyerror!types.PermissionResult {
+        return error.HandlerFailed;
+    }
+};
+
+test "external_tool.completed only cancels unclaimed calls; handler failures answer with errors" {
+    const allocator = std.testing.allocator;
+    const responses = comptime resultFrame("1", "{\"sessionId\":\"s1\"}") ++
+        // r1 completes while its answer is in flight: the answer stands.
+        sessionEventFrame("external_tool.requested", "{\"requestId\":\"r1\",\"toolCallId\":\"tc1\",\"toolName\":\"encrypt_string\",\"arguments\":{\"input\":\"Hello\"}}") ++
+        resultFrame("2", "{}") ++
+        sessionEventFrame("external_tool.completed", "{\"requestId\":\"r1\"}") ++
+        resultFrame("3", "{\"success\":true}") ++
+        // r2 completes elsewhere while its handler runs: no answer.
+        sessionEventFrame("external_tool.requested", "{\"requestId\":\"r2\",\"toolCallId\":\"tc2\",\"toolName\":\"encrypt_string\",\"arguments\":{\"input\":\"Hello\"}}") ++
+        sessionEventFrame("external_tool.completed", "{\"requestId\":\"r2\"}") ++
+        resultFrame("4", "{}") ++
+        // A failing handler answers with error.
+        sessionEventFrame("external_tool.requested", "{\"requestId\":\"r3\",\"toolCallId\":\"tc3\",\"toolName\":\"failing_tool\",\"arguments\":{}}") ++
+        resultFrame("5", "{\"success\":true}") ++
+        // A failing permission handler answers user-not-available.
+        sessionEventFrame("permission.requested", "{\"requestId\":\"r4\",\"permissionRequest\":{\"kind\":\"shell\",\"fullCommandText\":\"ls\"}}") ++
+        resultFrame("6", "{\"success\":true}");
+    var input = std.io.fixedBufferStream(responses);
+    const input_reader = input.reader();
+    var output = std.ArrayList(u8).init(allocator);
+    defer output.deinit();
+    const output_writer = output.writer();
+
+    var client = CopilotClient.init(allocator, .{});
+    defer client.deinit();
+    client.transport = jsonrpc.JsonRpcTransport.init(allocator, output_writer.any(), input_reader.any());
+    client.state = .connected;
+    routeToClient(&client);
+
+    _ = try client.createSession(.{
+        .tools = &.{
+            .{ .name = "encrypt_string", .handler = ClaimTest.encrypt },
+            .{ .name = "failing_tool", .handler = ClaimTest.fail },
+        },
+        .on_permission_request = ClaimTest.permission,
+    });
+    drainMessages(&client);
+    // A retained invocation reports nothing once its handler has returned.
+    ClaimTest.kept.?.reportProgress("after return");
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try writtenMessages(a, output.items);
+
+    try std.testing.expectEqual(@as(usize, 2), (try callsTo(a, messages, "session.tools.reportProgress")).len);
+    const tool_answers = try callsTo(a, messages, "session.tools.handlePendingToolCall");
+    try std.testing.expectEqual(@as(usize, 2), tool_answers.len);
+    try std.testing.expectEqualStrings("r1", tool_answers[0].object.get("requestId").?.string);
+    try std.testing.expect(tool_answers[0].object.get("result") != null);
+    try std.testing.expectEqualStrings("r3", tool_answers[1].object.get("requestId").?.string);
+    try std.testing.expectEqualStrings("EncryptionFailed", tool_answers[1].object.get("error").?.string);
+    try std.testing.expect(tool_answers[1].object.get("result") == null);
+
+    const permission_answers = try callsTo(a, messages, "session.permissions.handlePendingPermissionRequest");
+    try std.testing.expectEqual(@as(usize, 1), permission_answers.len);
+    try std.testing.expectEqualStrings("user-not-available", jsonPath(permission_answers[0], &.{ "result", "kind" }).?.string);
+}
+
+const HostPolicyTest = struct {
+    fn approve(req: types.HostPolicyPreCheckRequest) anyerror!types.HostPolicyPreCheckResult {
+        try std.testing.expectEqualStrings("p1", req.request_id);
+        try std.testing.expectEqualStrings("interactive", req.agent_mode.?);
+        try std.testing.expect(req.permission_request == .object);
+        return .{ .decision = .approve, .policy_revision = req.policy_revision };
+    }
+    fn deferDecision(req: types.HostPolicyPreCheckRequest) anyerror!types.HostPolicyPreCheckResult {
+        return .{ .decision = .@"defer", .policy_revision = req.policy_revision };
+    }
+};
+
+test "host policy pre-check: capabilities, configure and hostPolicy.preCheck routing" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    {
+        const responses = comptime resultFrame("1", "{\"sessionId\":\"s9\"}") ++
+            resultFrame("2", "{\"assistedApproval\":true,\"bypassPermissions\":false,\"hostPolicyPreCheck\":true}") ++
+            resultFrame("3", "{\"success\":true}") ++
+            resultFrame("4", "{\"success\":true}");
+        var input = std.io.fixedBufferStream(responses);
+        const input_reader = input.reader();
+        var output = std.ArrayList(u8).init(allocator);
+        defer output.deinit();
+        const output_writer = output.writer();
+
+        var client = CopilotClient.init(allocator, .{});
+        defer client.deinit();
+        client.transport = jsonrpc.JsonRpcTransport.init(allocator, output_writer.any(), input_reader.any());
+        client.state = .connected;
+
+        const resumed = try client.resumeSession("s9", .{ .host_policy_pre_check = .{ .policy_revision = 7, .on_request = HostPolicyTest.approve } });
+
+        const approved = CopilotClient.handleServerRequest(&client, a, "hostPolicy.preCheck", try std.json.parseFromSliceLeaky(JsonValue, a,
+            \\{"sessionId":"s9","requestId":"p1","permissionRequest":{"kind":"shell"},"promptRequest":{"kind":"shell"},"agentMode":"interactive","policyRevision":7}
+        , .{}));
+        try std.testing.expectEqualStrings("approve", approved.result.object.get("decision").?.string);
+        try std.testing.expectEqual(@as(i64, 7), approved.result.object.get("policyRevision").?.integer);
+
+        const unknown = CopilotClient.handleServerRequest(&client, a, "hostPolicy.preCheck", try std.json.parseFromSliceLeaky(JsonValue, a,
+            \\{"sessionId":"other","requestId":"p2","permissionRequest":{},"promptRequest":{},"policyRevision":7}
+        , .{}));
+        try std.testing.expectEqual(@as(i64, -32600), unknown.failure.code);
+        try std.testing.expectEqualStrings("Host policy pre-check owner is unavailable", unknown.failure.message);
+
+        try resumed.detach();
+        const after_detach = CopilotClient.handleServerRequest(&client, a, "hostPolicy.preCheck", try std.json.parseFromSliceLeaky(JsonValue, a,
+            \\{"sessionId":"s9","requestId":"p3","permissionRequest":{},"promptRequest":{},"policyRevision":7}
+        , .{}));
+        try std.testing.expectEqual(@as(i64, -32600), after_detach.failure.code);
+
+        const messages = try writtenMessages(a, output.items);
+        try std.testing.expectEqual(@as(usize, 4), messages.len);
+        try std.testing.expectEqualStrings("session.resume", messages[0].object.get("method").?.string);
+        const resume_json = try std.json.stringifyAlloc(a, messages[0], .{});
+        try std.testing.expect(std.mem.indexOf(u8, resume_json, "hostPolicyPreCheck") == null);
+        try std.testing.expectEqualStrings("session.permissions.getCapabilities", messages[1].object.get("method").?.string);
+        try std.testing.expectEqualStrings("session.permissions.configure", messages[2].object.get("method").?.string);
+        const configure = messages[2].object.get("params").?;
+        try std.testing.expectEqualStrings("s9", configure.object.get("sessionId").?.string);
+        try std.testing.expect(jsonPath(configure, &.{ "hostPolicyPreCheck", "enabled" }).?.bool);
+        try std.testing.expectEqual(@as(i64, 7), jsonPath(configure, &.{ "hostPolicyPreCheck", "policyRevision" }).?.integer);
+        try std.testing.expectEqualStrings("session.detach", messages[3].object.get("method").?.string);
+    }
+
+    {
+        // A runtime without the capability: no session.permissions.configure.
+        const responses = comptime resultFrame("1", "{\"sessionId\":\"s1\"}") ++
+            resultFrame("2", "{\"assistedApproval\":true,\"bypassPermissions\":true}");
+        var input = std.io.fixedBufferStream(responses);
+        const input_reader = input.reader();
+        var output = std.ArrayList(u8).init(allocator);
+        defer output.deinit();
+        const output_writer = output.writer();
+
+        var client = CopilotClient.init(allocator, .{});
+        defer client.deinit();
+        client.transport = jsonrpc.JsonRpcTransport.init(allocator, output_writer.any(), input_reader.any());
+        client.state = .connected;
+
+        _ = try client.createSession(.{ .host_policy_pre_check = .{ .policy_revision = 1, .on_request = HostPolicyTest.deferDecision } });
+        const deferred = CopilotClient.handleServerRequest(&client, a, "hostPolicy.preCheck", try std.json.parseFromSliceLeaky(JsonValue, a,
+            \\{"sessionId":"s1","requestId":"p1","permissionRequest":{},"promptRequest":{},"policyRevision":1}
+        , .{}));
+        try std.testing.expectEqualStrings("defer", deferred.result.object.get("decision").?.string);
+
+        const messages = try writtenMessages(a, output.items);
+        try std.testing.expectEqual(@as(usize, 2), messages.len);
+        // The client chooses the session ID so a pre-check during creation can be routed.
+        try std.testing.expectEqual(@as(usize, 36), jsonPath(messages[0], &.{ "params", "sessionId" }).?.string.len);
+        try std.testing.expectEqualStrings("session.permissions.getCapabilities", messages[1].object.get("method").?.string);
+    }
+}
+
+const ExitPlanTest = struct {
+    fn exitPlan(req: types.ExitPlanModeRequest, _: []const u8) anyerror!types.ExitPlanModeResponse {
+        try std.testing.expectEqualStrings("Ship it", req.summary);
+        try std.testing.expectEqualStrings("autopilot", req.actions.?[1]);
+        return .{ .approved = false, .selected_action = "interactive", .feedback = "not yet" };
+    }
+};
+
+test "v3.2 session options, exitPlanMode.request, commands.list and the context board prompt" {
+    const allocator = std.testing.allocator;
+    const responses = comptime resultFrame("1", "{\"sessionId\":\"s1\"}") ++
+        resultFrame("2", "{\"sessionId\":\"s1\"}") ++
+        resultFrame("3", "{\"commands\":[{\"name\":\"help\",\"description\":\"Show help\",\"kind\":\"runtime\",\"allowDuringAgentExecution\":true}]}") ++
+        resultFrame("4", "{\"commands\":[]}") ++
+        resultFrame("5", "{\"prompt\":\"Consolidate the board\"}");
+    var input = std.io.fixedBufferStream(responses);
+    const input_reader = input.reader();
+    var output = std.ArrayList(u8).init(allocator);
+    defer output.deinit();
+    const output_writer = output.writer();
+
+    var client = CopilotClient.init(allocator, .{});
+    defer client.deinit();
+    client.transport = jsonrpc.JsonRpcTransport.init(allocator, output_writer.any(), input_reader.any());
+    client.state = .connected;
+
+    _ = try client.createSession(.{
+        .extension_sources = .{ .plugins = false },
+        .extension_paths = &.{"./extensions/audit/extension.mjs"},
+        .mcp_servers_json = "{\"raw\":{\"command\":\"raw-server\"}}",
+        .mcp_servers = &.{
+            .{ .name = "local", .config = .{ .local = .{ .command = "srv", .args = &.{"--stdio"}, .defer_tools = .never } } },
+            .{ .name = "remote", .config = .{ .remote = .{ .url = "https://example.test/mcp", .defer_tools = .auto } } },
+            .{ .name = "plain", .config = .{ .remote = .{ .url = "https://example.test/plain", .transport = "sse" } } },
+        },
+        .on_exit_plan_mode = ExitPlanTest.exitPlan,
+    });
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const exit_plan = CopilotClient.handleServerRequest(&client, a, "exitPlanMode.request", try std.json.parseFromSliceLeaky(JsonValue, a,
+        \\{"sessionId":"s1","summary":"Ship it","actions":["interactive","autopilot"],"recommendedAction":"autopilot"}
+    , .{}));
+    try std.testing.expect(!exit_plan.result.object.get("approved").?.bool);
+    try std.testing.expectEqualStrings("interactive", exit_plan.result.object.get("selectedAction").?.string);
+    try std.testing.expectEqualStrings("not yet", exit_plan.result.object.get("feedback").?.string);
+
+    _ = try client.resumeSession("s1", .{ .extension_paths = &.{} });
+
+    const catalog = try client.listCommands(.{ .include_unavailable = true });
+    try std.testing.expectEqualStrings("help", jsonPath(catalog, &.{"commands"}).?.array.items[0].object.get("name").?.string);
+    _ = try client.listCommands(.{});
+    try std.testing.expectEqualStrings("Consolidate the board", try client.getContextBoardConsolidationPrompt());
+
+    const messages = try writtenMessages(a, output.items);
+    try std.testing.expectEqual(@as(usize, 5), messages.len);
+    const create = messages[0].object.get("params").?;
+    try std.testing.expect(!jsonPath(create, &.{ "extensionSources", "plugins" }).?.bool);
+    try std.testing.expectEqual(@as(usize, 1), jsonPath(create, &.{"extensionSources"}).?.object.count());
+    try std.testing.expectEqualStrings("./extensions/audit/extension.mjs", jsonPath(create, &.{"extensionPaths"}).?.array.items[0].string);
+    try std.testing.expect(jsonPath(create, &.{ "interaction", "requestExitPlanMode" }).?.bool);
+    try std.testing.expectEqualStrings("raw-server", jsonPath(create, &.{ "mcp", "servers", "raw", "command" }).?.string);
+    try std.testing.expectEqualStrings("local", jsonPath(create, &.{ "mcp", "servers", "local", "type" }).?.string);
+    try std.testing.expectEqualStrings("never", jsonPath(create, &.{ "mcp", "servers", "local", "deferTools" }).?.string);
+    try std.testing.expectEqualStrings("auto", jsonPath(create, &.{ "mcp", "servers", "remote", "deferTools" }).?.string);
+    try std.testing.expectEqualStrings("http", jsonPath(create, &.{ "mcp", "servers", "remote", "type" }).?.string);
+    try std.testing.expect(jsonPath(create, &.{ "mcp", "servers", "plain", "deferTools" }) == null);
+
+    const resume_params = messages[1].object.get("params").?;
+    try std.testing.expectEqual(@as(usize, 0), jsonPath(resume_params, &.{"extensionPaths"}).?.array.items.len);
+    try std.testing.expect(resume_params.object.get("extensionSources") == null);
+
+    try std.testing.expectEqualStrings("commands.list", messages[2].object.get("method").?.string);
+    try std.testing.expect(jsonPath(messages[2], &.{ "params", "includeUnavailable" }).?.bool);
+    try std.testing.expectEqual(@as(usize, 0), jsonPath(messages[3], &.{"params"}).?.object.count());
+    try std.testing.expectEqualStrings("contextBoard.getConsolidationPrompt", messages[4].object.get("method").?.string);
+}
+
+test "session.event notifications carry occurredAt and tool.execution_progress data" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const value = try std.json.parseFromSliceLeaky(JsonValue, a,
+        \\{"id":"e1","timestamp":"2026-11-25T22:00:55.000Z","occurredAt":"2026-11-25T22:00:54.368Z","type":"tool.execution_progress","data":{"toolCallId":"tc1","progressMessage":"encrypting"}}
+    , .{});
+    const event = sessionEventFromJson(a, "s1", value);
+    try std.testing.expectEqualStrings("2026-11-25T22:00:54.368Z", event.occurred_at.?);
+    try std.testing.expectEqualStrings("tc1", event.tool_progress.?.tool_call_id);
+    try std.testing.expectEqualStrings("encrypting", event.tool_progress.?.progress_message);
+
+    const plain = try std.json.parseFromSliceLeaky(JsonValue, a,
+        \\{"id":"e2","timestamp":"t","type":"assistant.message","data":{"content":"hi"}}
+    , .{});
+    const message = sessionEventFromJson(a, "s1", plain);
+    try std.testing.expect(message.occurred_at == null);
+    try std.testing.expect(message.tool_progress == null);
 }

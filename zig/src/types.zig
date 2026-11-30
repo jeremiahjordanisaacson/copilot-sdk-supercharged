@@ -36,6 +36,8 @@ pub const JsonRpcError = struct {
 // ---------------------------------------------------------------------------
 
 pub const ClientOptions = struct {
+    /// CLI executable to spawn; defaults to `COPILOT_CLI_PATH`, then `copilot` on PATH.
+    /// JavaScript entry points (`.js`) run under node.
     cli_path: ?[]const u8 = null,
     cli_args: ?[]const []const u8 = null,
     cwd: ?[]const u8 = null,
@@ -221,6 +223,33 @@ pub const SessionConfig = struct {
     /// Answers `userInput.request` (the ask_user tool) and sends `interaction.requestUserInput`.
     /// `CopilotSession.registerUserInputHandler` replaces the handler later.
     on_user_input: ?*const fn (req: UserInputRequest, session_id: []const u8) anyerror!UserInputResponse = null,
+
+    // --- v3.2.0 session options ---
+    /// Answers permission prompts (`permission.requested` events, answered with
+    /// `session.permissions.handlePendingPermissionRequest`) and sends
+    /// `permissions.request: true`. Without a permission handler the runtime cannot ask
+    /// the app and denies custom tools. `CopilotSession.registerPermissionHandler`
+    /// replaces the handler later.
+    on_permission_request: ?*const fn (req: PermissionRequest, session_id: []const u8) anyerror!PermissionResult = null,
+    /// Answers `elicitation.requested` events and sends `interaction.requestElicitation`.
+    on_elicitation_request: ?ElicitationHandlerFn = null,
+    /// Answers `exitPlanMode.request` and sends `interaction.requestExitPlanMode`.
+    /// `CopilotSession.registerExitPlanModeHandler` replaces the handler later.
+    on_exit_plan_mode: ?*const fn (req: ExitPlanModeRequest, session_id: []const u8) anyerror!ExitPlanModeResponse = null,
+    /// Slash commands (`interaction.commands`); a command with a `handler` answers
+    /// `command.execute`. Takes precedence over `commands_json`.
+    commands: ?[]const CommandDefinition = null,
+    /// Typed MCP servers (`mcp.servers`), added to the servers of `mcp_servers_json`.
+    mcp_servers: ?[]const McpServer = null,
+    /// Extension discovery sources (`extensionSources`); only the set keys are sent.
+    extension_sources: ?ExtensionSources = null,
+    /// Standalone `extension.mjs` / `extension.cjs` / `extension.js` modules trusted by
+    /// the host (`extensionPaths`); sent whenever non-null, including an empty list
+    /// (which removes previously supplied paths on resume).
+    extension_paths: ?[]const []const u8 = null,
+    /// Experimental host policy pre-check; never sent in the session payload
+    /// (see `HostPolicyPreCheckOptions`).
+    host_policy_pre_check: ?HostPolicyPreCheckOptions = null,
 };
 
 pub const ProviderConfig = struct {
@@ -245,13 +274,44 @@ pub const ToolDefinition = struct {
     parameters_json: ?[]const u8 = null,
     /// Safe to retry: repeated calls with the same arguments have no additional effect.
     idempotent: ?bool = null,
+    /// Runs the tool when the runtime calls it (`external_tool.requested`). When set, the
+    /// tool is declared with `hasHandler: true` and the session registers the handler;
+    /// without it, register one with `CopilotSession.registerTool`.
+    handler: ?ToolHandlerFn = null,
 };
 
+/// Tool handler: runs a tool call and returns its result (an error answers the call
+/// with the error name).
+pub const ToolHandlerFn = *const fn (invocation: ToolInvocation) anyerror!ToolResult;
+
+/// Sends tool progress for one running tool call (see `ToolInvocation.reportProgress`).
+pub const ToolProgressReporter = struct {
+    ctx: *anyopaque,
+    /// Identifies the running call; reports for a call that has finished are dropped.
+    token: u64,
+    report_fn: *const fn (ctx: *anyopaque, token: u64, message: []const u8) void,
+};
+
+/// A tool call. Slices are valid only during the handler call.
 pub const ToolInvocation = struct {
     tool_call_id: []const u8,
     name: []const u8,
     arguments_json: []const u8,
     session_id: []const u8,
+    /// The runtime's pending request ID (`requestId` of `external_tool.requested`).
+    request_id: []const u8 = "",
+    /// Set by the session while the handler runs; use `reportProgress`.
+    progress_reporter: ?ToolProgressReporter = null,
+
+    /// Experimental: reports progress for this tool call (`session.tools.reportProgress`).
+    /// The runtime turns each report into a `tool.execution_progress` event with the
+    /// message verbatim in `progressMessage`. Best-effort: failures (including runtimes
+    /// without the method, such as Copilot CLI 1.0.113) are ignored and never fail the
+    /// call. After the handler returns, or once the session is detached, this does nothing.
+    pub fn reportProgress(self: ToolInvocation, message: []const u8) void {
+        const reporter = self.progress_reporter orelse return;
+        reporter.report_fn(reporter.ctx, reporter.token, message);
+    }
 };
 
 pub const ToolResultType = enum {
@@ -275,10 +335,24 @@ pub const PermissionKind = enum {
     unknown,
 };
 
+/// A permission prompt (`permission.requested` event, answered with
+/// `session.permissions.handlePendingPermissionRequest`). Slices are valid only
+/// during the handler call.
 pub const PermissionRequest = struct {
+    /// `.unknown` for kinds without a member here; see `kind_name`.
     kind: PermissionKind = .unknown,
+    /// Human-readable intent (`intention` or `toolDescription`), when sent.
     description: ?[]const u8 = null,
+    /// The runtime's full `permissionRequest` object as JSON (kind-specific fields).
     raw_json: ?[]const u8 = null,
+    /// Permission kind as sent, for example "custom-tool", "read", "write", "shell", "url", "mcp".
+    kind_name: []const u8 = "",
+    /// The pending request ID (`requestId` of the event).
+    request_id: []const u8 = "",
+    /// Tool call that triggered the request, when known.
+    tool_call_id: ?[]const u8 = null,
+    /// The runtime's prompt description (`promptRequest`) as JSON, when sent.
+    prompt_request_json: ?[]const u8 = null,
 };
 
 pub const PermissionResultKind = enum {
@@ -287,10 +361,54 @@ pub const PermissionResultKind = enum {
     denied_by_policy,
 };
 
+/// Protocol 4 permission decision kinds (`PermissionResult.decision`).
+pub const PermissionDecision = enum {
+    approve_once,
+    approve_for_session,
+    approve_for_location,
+    reject,
+    user_not_available,
+    /// Leave the request unanswered (no RPC is sent).
+    no_result,
+
+    /// The wire kind, for example "approve-once".
+    pub fn wireName(self: PermissionDecision) []const u8 {
+        return switch (self) {
+            .approve_once => "approve-once",
+            .approve_for_session => "approve-for-session",
+            .approve_for_location => "approve-for-location",
+            .reject => "reject",
+            .user_not_available => "user-not-available",
+            .no_result => "no-result",
+        };
+    }
+};
+
+/// Answer of a permission handler. Set `decision` for a protocol 4 decision; otherwise the
+/// legacy `kind` is mapped on the wire: `.approved` becomes "approve-once" and every denied
+/// kind becomes "reject".
 pub const PermissionResult = struct {
     kind: PermissionResultKind = .approved,
     /// Opaque decision context returned to the CLI under the `decisionContext` wire key.
     decision_context: ?[]const u8 = null,
+    /// Protocol 4 decision; overrides `kind` when set.
+    decision: ?PermissionDecision = null,
+    /// Feedback for the model sent with a `reject` decision.
+    feedback: ?[]const u8 = null,
+    /// Approval scope (JSON object) for `approve_for_session` (optional) and
+    /// `approve_for_location` (required), sent as `approval`.
+    approval_json: ?[]const u8 = null,
+    /// Location key for `approve_for_location` (`locationKey`).
+    location_key: ?[]const u8 = null,
+
+    /// The decision sent on the wire.
+    pub fn wireDecision(self: PermissionResult) PermissionDecision {
+        if (self.decision) |decision| return decision;
+        return switch (self.kind) {
+            .approved => .approve_once,
+            .denied_interactively_by_user, .denied_by_policy => .reject,
+        };
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -410,11 +528,52 @@ pub const ElicitationRequest = struct {
     message: []const u8 = "",
     mode: ?[]const u8 = null,
     schema_json: ?[]const u8 = null,
+    /// The pending request ID (`requestId` of the `elicitation.requested` event).
+    request_id: []const u8 = "",
+    /// Who asked (`elicitationSource`), for example an MCP server name.
+    elicitation_source: ?[]const u8 = null,
+    /// URL to open for URL-mode elicitations.
+    url: ?[]const u8 = null,
+    /// Opaque request metadata (`_meta`) as JSON, passed through unchanged.
+    meta_json: ?[]const u8 = null,
 };
 
 pub const ElicitationResult = struct {
+    /// "accept", "decline", or "cancel".
     action: []const u8 = "accept",
+    /// Form content as a JSON object string.
     content_json: ?[]const u8 = null,
+    /// Opaque response metadata (JSON object string), sent as `_meta` when set.
+    meta_json: ?[]const u8 = null,
+};
+
+/// Answers `elicitation.requested` events (`SessionConfig.on_elicitation_request`).
+/// Slices of the request are valid only during the call; a failing handler cancels.
+pub const ElicitationHandlerFn = *const fn (req: ElicitationRequest, session_id: []const u8) anyerror!ElicitationResult;
+
+// ---------------------------------------------------------------------------
+// Slash commands
+// ---------------------------------------------------------------------------
+
+/// A slash command invocation (`command.execute`). Slices are valid only during the call.
+pub const CommandContext = struct {
+    session_id: []const u8,
+    /// The full command text, for example "/deploy staging".
+    command: []const u8,
+    /// The command name without the leading slash, for example "deploy".
+    command_name: []const u8,
+    /// The raw argument text after the command name.
+    args: []const u8,
+};
+
+/// Runs a slash command; an error answers the command with the error name.
+pub const CommandHandlerFn = *const fn (ctx: CommandContext) anyerror!void;
+
+/// A slash command declared in `interaction.commands`; `handler` answers `command.execute`.
+pub const CommandDefinition = struct {
+    name: []const u8,
+    description: ?[]const u8 = null,
+    handler: ?CommandHandlerFn = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -434,6 +593,12 @@ pub const SessionEvent = struct {
     raw_json: ?[]const u8 = null,
     /// Parsed data of a `tool.shell_output` event (see `EVENT_TOOL_SHELL_OUTPUT`), else null.
     shell_output: ?ToolShellOutputData = null,
+    /// When the event originally happened (`occurredAt`, ISO 8601). Set on copies recorded
+    /// later, such as a sub-agent's event forwarded to its parent, whose `timestamp` is
+    /// when the copy was recorded.
+    occurred_at: ?[]const u8 = null,
+    /// Parsed data of a `tool.execution_progress` event (see `EVENT_TOOL_EXECUTION_PROGRESS`).
+    tool_progress: ?ToolExecutionProgressData = null,
 
     /// Returns assistant message content if this is an assistant.message event.
     pub fn assistantMessageContent(self: *const SessionEvent) ?[]const u8 {
@@ -814,6 +979,29 @@ pub const PermissionModeResult = struct {
 /// Live, append-only shell output event type. Not persisted or replayed.
 pub const EVENT_TOOL_SHELL_OUTPUT = "tool.shell_output";
 
+/// Experimental: progress reported by a running tool (`ToolInvocation.reportProgress`).
+pub const EVENT_TOOL_EXECUTION_PROGRESS = "tool.execution_progress";
+
+/// Data of a `tool.execution_progress` event. Slices reference the event JSON.
+pub const ToolExecutionProgressData = struct {
+    tool_call_id: []const u8 = "",
+    /// The reported message, verbatim.
+    progress_message: []const u8 = "",
+
+    /// Reads the event `data` object of a `tool.execution_progress` event.
+    pub fn fromJson(data: JsonValue) ?ToolExecutionProgressData {
+        if (data != .object) return null;
+        var out = ToolExecutionProgressData{};
+        if (data.object.get("toolCallId")) |v| {
+            if (v == .string) out.tool_call_id = v.string;
+        }
+        if (data.object.get("progressMessage")) |v| {
+            if (v == .string) out.progress_message = v.string;
+        }
+        return out;
+    }
+};
+
 /// Data of a `tool.shell_output` event. Slices reference the event JSON.
 pub const ToolShellOutputData = struct {
     tool_call_id: []const u8 = "",
@@ -1096,6 +1284,157 @@ pub const PermissionsExtensionApprovalsRevokeResult = struct {
 };
 
 // ---------------------------------------------------------------------------
+// v3.2.0 types (parity with the Microsoft Copilot SDK 2.0.3-preview.1 to preview.5)
+// ---------------------------------------------------------------------------
+
+/// Extension discovery sources (`SessionConfig.extension_sources`, sent as the root-level
+/// `extensionSources`); only the set keys are sent. Selecting a source neither enables
+/// extensions nor grants trust, and warm resumes cannot change the overrides.
+pub const ExtensionSources = struct {
+    /// User-level extensions.
+    user: ?bool = null,
+    /// Project (repository) extensions.
+    project: ?bool = null,
+    /// Plugin extension processes; `false` excludes them.
+    plugins: ?bool = null,
+};
+
+/// A local (stdio) MCP server, sent with `type: "local"`.
+pub const McpLocalServerConfig = struct {
+    command: []const u8,
+    args: []const []const u8 = &.{},
+    /// Environment variables as a JSON object string.
+    env_json: ?[]const u8 = null,
+    /// Working directory of the server process (`cwd`).
+    working_directory: ?[]const u8 = null,
+    /// Tools to include; null or `"*"` includes all, an empty list none.
+    tools: ?[]const []const u8 = null,
+    /// Timeout for tool calls to this server, in milliseconds (`timeout`).
+    timeout_ms: ?u32 = null,
+    /// Tool search deferral (`deferTools`): `.never` keeps the server's tools in the
+    /// model's initial tool list even when tool search is enabled, `.auto` lets the
+    /// runtime defer them behind tool search, null uses the runtime default.
+    defer_tools: ?ToolDefer = null,
+};
+
+/// A remote MCP server (HTTP or SSE).
+pub const McpRemoteServerConfig = struct {
+    url: []const u8,
+    /// "http" (default) or "sse" (`type`).
+    transport: []const u8 = "http",
+    /// HTTP headers as a JSON object string.
+    headers_json: ?[]const u8 = null,
+    tools: ?[]const []const u8 = null,
+    timeout_ms: ?u32 = null,
+    /// Tool search deferral (`deferTools`); see `McpLocalServerConfig.defer_tools`.
+    defer_tools: ?ToolDefer = null,
+};
+
+pub const McpServerConfig = union(enum) {
+    local: McpLocalServerConfig,
+    remote: McpRemoteServerConfig,
+};
+
+/// A named MCP server of `SessionConfig.mcp_servers`.
+pub const McpServer = struct {
+    name: []const u8,
+    config: McpServerConfig,
+};
+
+/// Values of `HostPolicyPreCheckResult.decision`.
+pub const HostPolicyPreCheckDecision = enum {
+    /// The permission request proceeds.
+    approve,
+    /// The request goes to the normal Assisted Permissions flow.
+    @"defer",
+};
+
+/// Experimental: a host policy pre-check (`hostPolicy.preCheck`). Slices are valid only
+/// during the handler call.
+pub const HostPolicyPreCheckRequest = struct {
+    session_id: []const u8,
+    request_id: []const u8,
+    /// The runtime's permission request (any JSON).
+    permission_request: JsonValue,
+    /// The runtime's prompt description (any JSON).
+    prompt_request: JsonValue,
+    agent_mode: ?[]const u8 = null,
+    /// The policy revision the runtime expects in the answer.
+    policy_revision: i64,
+};
+
+pub const HostPolicyPreCheckResult = struct {
+    decision: HostPolicyPreCheckDecision,
+    policy_revision: i64,
+};
+
+/// Decides a host policy pre-check; it must decide without prompting or side effects.
+pub const HostPolicyPreCheckHandlerFn = *const fn (req: HostPolicyPreCheckRequest) anyerror!HostPolicyPreCheckResult;
+
+/// Experimental host policy pre-check (`SessionConfig.host_policy_pre_check`). Never sent
+/// in the session payload: after `session.create` / `session.resume` the client calls
+/// `session.permissions.getCapabilities` and, only when the runtime reports
+/// `hostPolicyPreCheck: true`, enables the pre-check with `session.permissions.configure`.
+/// The runtime then sends `hostPolicy.preCheck` requests to `on_request`: "approve" lets
+/// the request proceed and "defer" hands it to the normal Assisted Permissions flow.
+/// Re-supply the option on resume; unsupported and remote runtimes ignore it.
+pub const HostPolicyPreCheckOptions = struct {
+    /// Revision of the host's policy (0 to 2^53 - 1).
+    policy_revision: i64,
+    on_request: HostPolicyPreCheckHandlerFn,
+};
+
+/// Experimental: result of `CopilotSession.getPermissionCapabilities`.
+pub const PermissionsCapabilities = struct {
+    assisted_approval: bool = false,
+    bypass_permissions: bool = false,
+    /// True when the runtime supports the host policy pre-check.
+    host_policy_pre_check: ?bool = null,
+
+    pub fn fromJson(value: JsonValue) PermissionsCapabilities {
+        var out = PermissionsCapabilities{};
+        if (value != .object) return out;
+        if (value.object.get("assistedApproval")) |v| {
+            if (v == .bool) out.assisted_approval = v.bool;
+        }
+        if (value.object.get("bypassPermissions")) |v| {
+            if (v == .bool) out.bypass_permissions = v.bool;
+        }
+        if (value.object.get("hostPolicyPreCheck")) |v| {
+            if (v == .bool) out.host_policy_pre_check = v.bool;
+        }
+        return out;
+    }
+};
+
+/// Experimental: the `hostPolicyPreCheck` member of `PermissionsConfigureParams`.
+pub const PermissionsConfigureHostPolicyPreCheck = struct {
+    enabled: bool,
+    policy_revision: i64,
+};
+
+/// Experimental: params of `CopilotSession.configurePermissions`
+/// (`session.permissions.configure`). Only the set fields are sent.
+pub const PermissionsConfigureParams = struct {
+    approve_all_tool_permission_requests: ?bool = null,
+    approve_all_read_permission_requests: ?bool = null,
+    assisted_approval_instructions: ?[]const u8 = null,
+    host_policy_permission_handler: ?bool = null,
+    host_policy_pre_check: ?PermissionsConfigureHostPolicyPreCheck = null,
+    /// Any other `PermissionsConfigureParams` fields, as a JSON object string merged in.
+    extra_json: ?[]const u8 = null,
+};
+
+/// Experimental: options of `CopilotClient.listCommands` (`commands.list`); each key is
+/// sent only when set.
+pub const CommandListOptions = struct {
+    /// Include commands unavailable before session creation.
+    include_unavailable: ?bool = null,
+    /// Show Forge chronicle choices (metadata only).
+    forge_agent_enabled: ?bool = null,
+};
+
+// ---------------------------------------------------------------------------
 // Protocol constants
 // ---------------------------------------------------------------------------
 
@@ -1140,6 +1479,15 @@ test "default SessionConfig" {
 test "ToolResult defaults" {
     const r = ToolResult{};
     try std.testing.expectEqual(ToolResultType.success, r.result_type);
+}
+
+test "PermissionResult maps legacy kinds to protocol 4 decisions" {
+    try std.testing.expectEqual(PermissionDecision.approve_once, (PermissionResult{}).wireDecision());
+    try std.testing.expectEqual(PermissionDecision.reject, (PermissionResult{ .kind = .denied_interactively_by_user }).wireDecision());
+    try std.testing.expectEqual(PermissionDecision.reject, (PermissionResult{ .kind = .denied_by_policy }).wireDecision());
+    try std.testing.expectEqual(PermissionDecision.approve_for_session, (PermissionResult{ .kind = .denied_by_policy, .decision = .approve_for_session }).wireDecision());
+    try std.testing.expectEqualStrings("approve-once", PermissionDecision.approve_once.wireName());
+    try std.testing.expectEqualStrings("user-not-available", PermissionDecision.user_not_available.wireName());
 }
 
 test "ClientMode.parse accepts the legacy copilot-cli alias" {
