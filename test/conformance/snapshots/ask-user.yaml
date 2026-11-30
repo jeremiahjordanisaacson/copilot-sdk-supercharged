@@ -1,0 +1,24 @@
+# Conformance snapshot for the `ask-user` scenario.
+# Verbatim copy of test/snapshots/ask_user/should_invoke_user_input_handler_when_model_uses_ask_user_tool.yaml
+# (never edit the original; the conformance runner replays only files in this directory).
+models:
+  - claude-sonnet-4.5
+conversations:
+  - messages:
+      - role: system
+        content: ${system}
+      - role: user
+        content: Ask me to choose between 'Option A' and 'Option B' using the ask_user tool. Wait for my response before
+          continuing.
+      - role: assistant
+        tool_calls:
+          - id: toolcall_0
+            type: function
+            function:
+              name: ask_user
+              arguments: '{"question":"Please choose between the following options:","choices":["Option A","Option B"]}'
+      - role: tool
+        tool_call_id: toolcall_0
+        content: "User selected: Option A"
+      - role: assistant
+        content: You selected **Option A**. What would you like me to do next?
